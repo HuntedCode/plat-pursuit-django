@@ -45,13 +45,29 @@ and `recount_curated_list` runs after every trophy sync of a curated list and wh
 touches its base group. So a trophy PSN adds later (it lands in the base group) is counted, and the one race
 above repairs itself.
 
+**On the page, a curated group says so.** In the trophy grid (both hosts: the trophy list and the Game
+page), a curated group's header, nav chip and jump-menu row carry the **PP emblem** (the badge medallion's
+metal plate in the brand cyan with the maker's mark, never PSN art; the owner's pick of three options),
+and its header carries the **Split mark**: a small chip ("Split by Platinum Pursuit", "Split by PP" on
+phones) that opens, on tap, to the owner's copy: "PSN lists these trophies in the base game. We split into
+their respective DLCs so each trophy counts as it should." A native `<details>` like the jump menu, so it
+needs no JS to open and survives htmx swaps; `trophy-grid.js` gives both the same light-dismiss. A group
+PSN sent no icon for now gets a quiet trophy tile instead of a broken image.
+
+**There is no staff page, on purpose.** The worklist is about 30 PS3 lists and does not grow, so staff
+use `curate_trophy_groups` (dry run, reason, audit log) rather than a page built for a one-off job. The
+Game admin shows the lock read-only.
+
 ## File Map
 
 | File | Purpose |
 |------|---------|
 | `trophies/util_modules/curated_groups.py` | The `pp001` namespace: `is_curated_group_id`, `curated_group_id`, `curated_q`. No dependencies, so sync and the service both import it |
 | `trophies/services/curated_group_service.py` | `apply_split` / `preview_split` / `rebuild_group_standings` |
-| `trophies/management/commands/curate_trophy_groups.py` | Staff apply, edit or undo a split from the shell |
+| `trophies/management/commands/curate_trophy_groups.py` | Staff apply, edit or undo a split from the shell; other versions with the same list follow by default |
+| `templates/trophies/partials/trophy_grid/_group_icon.html` | A group's art: the PP emblem (curated), PSN's icon, or the no-icon tile |
+| `templates/trophies/partials/trophy_grid/group_card.html` | The group header, with the Split mark on a curated group |
+| `static/css/components/game-detail.css` | `.gd-emblem`, `.gd-split*`, `.gd-gicon-none` |
 | `trophies/services/merged_dlc_service.py` + `report_merged_dlc` | Finds lists that need a split |
 | `trophies/services/psn_api_service.py` | The three lock-respecting sync writers |
 
@@ -111,8 +127,11 @@ rated cannot be fully undone. A removed pack's roadmap cascades with it (owner's
 - **Splitting one version must not change its fingerprint.** `concept_anchor_service` counts groups;
   counting curated ones would make every other version of the game look different and send its joins
   to review.
-- **Give every version that shares the list the same packs** (BioShock's two PS3 lists). Concept groups
-  are the union of the versions' ids, and several readers use `concept.games.first()`.
+- **Every version that shares the list takes the same packs** (BioShock's two PS3 lists). Concept groups
+  are the union of the versions' ids, and several readers use `concept.games.first()`. The command does
+  this by default: versions of the game with the same trophy ids, grades and PSN grouping follow the list
+  named (names are not compared, since a regional list is often translated); `--no-siblings` turns it off,
+  and `--clear` passes over a version that was never split.
 - **A moved unobtainable trophy stops excusing the platinum.** In the base group, a staff-flagged
   unobtainable trophy excuses the platinum for badges (`excused_trophies`); the split reports any it moves.
 - **A trophy PSN adds later lands where PSN puts it.** The lock only stops sync writing PSN's `default`
@@ -123,14 +142,16 @@ rated cannot be fully undone. A removed pack's roadmap cascades with it (owner's
   rebuilds the standings and removes an empty pack (unless it is rated).
 - **Roadmaps are not handled.** A base-game roadmap with guides on moved trophies loses them (owner's
   call, 2026-11).
-- **Not shown yet:** the curated emblem and "Split by Platinum Pursuit" mark arrive with the page half.
-  Until then a curated group's header has no icon, so do not split lists in prod before it ships.
+- **The Split mark wraps under the pack name** when both do not fit (in practice on phones), and its
+  popover is anchored to the name row at every width: anchored at the chip, a 20rem box ran past the screen
+  whenever a long name pushed the chip right, which widens the whole layout. Never anchored to the header,
+  which must stay `position: static` (`test_pinned_chrome_browser` guards that it never pins).
 
 ## Management Commands
 
 | Command | Purpose | Typical Usage |
 |---------|---------|---------------|
-| `curate_trophy_groups` | Apply, edit (packs matched by name keep their id) or undo (`--clear`) a split on one or more lists | `python manage.py curate_trophy_groups NPWR00352_00 NPWR00607_00 --pack "Challenge Rooms=54-65" --reason "..." --dry-run` |
+| `curate_trophy_groups` | Apply, edit (packs matched by name keep their id) or undo (`--clear`) a split; same-list versions follow unless `--no-siblings` | `python manage.py curate_trophy_groups NPWR00352_00 --pack "Challenge Rooms=54-65" --reason "..." --dry-run` |
 | `report_merged_dlc` | Find lists whose platinum did not need some base trophies | `python manage.py report_merged_dlc --platform PS3` |
 
 ## Related Docs

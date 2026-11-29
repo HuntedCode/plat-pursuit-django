@@ -90,8 +90,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!menu) return;
         menu.removeAttribute('open');
     }
+    // The Split mark on a curated group's header (group_card.html) is the same kind of <details> and
+    // takes the same light-dismiss, so both close on an outside click and on Escape.
     function openMenus() {
-        return document.querySelectorAll('[data-gd-jumpmenu][open]');
+        return document.querySelectorAll('[data-gd-jumpmenu][open], [data-gd-split][open]');
     }
 
     // Picking a pack closes the menu (the jump itself is the anchor's / List detail's job).

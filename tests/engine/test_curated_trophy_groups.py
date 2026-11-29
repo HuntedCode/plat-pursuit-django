@@ -787,3 +787,194 @@ def test_the_command_reports_lists_it_could_not_split():
 def test_the_command_needs_packs_or_clear_not_both(args):
     with pytest.raises(CommandError, match='--pack'):
         _run(*args)
+
+
+# --- The trophy grid (page half) -------------------------------------------------------------------------
+
+SPLIT_COPY = ('PSN lists these trophies in the base game. We split into their respective DLCs so each '
+              'trophy counts as it should.')
+
+
+def _grid(groups, **over):
+    from django.template.loader import render_to_string
+    trophy = {'trophy_id': 1, 'trophy_type': 'bronze', 'trophy_name': 'T1', 'trophy_detail': '',
+              'trophy_icon_url': 'https://psn/t1.png', 'earn_rate': 0.5, 'trophy_earn_rate': '50.0',
+              'progress_target_value': None}
+    ctx = {'trophies': {gid: [dict(trophy)] for gid in groups}, 'groups': groups, 'earned': {},
+           'group_pct': {}, 'group_totals': {}, 'profile': None, 'show_group_nav': True, 'id_prefix': ''}
+    ctx.update(over)
+    return render_to_string('trophies/partials/trophy_grid/grid.html', ctx)
+
+
+def _group(name, icon='', curated=False):
+    return {'trophy_group_name': name, 'trophy_group_icon_url': icon, 'is_curated': curated,
+            'defined_trophies': {'bronze': 1, 'silver': 0, 'gold': 0, 'platinum': 0}}
+
+
+def _section(html, gid):
+    """One group's <section>, so an assertion cannot match another group's markup."""
+    start = html.index(f'id="trophy-group-{gid}"')
+    end = html.find('<section', start)
+    return html[start:end if end != -1 else len(html)]
+
+
+def test_a_curated_group_wears_the_pp_emblem_and_the_split_mark():
+    html = _grid({'default': _group('BioShock', icon='https://psn/base.png'),
+                  'pp001': _group('Challenge Rooms', curated=True)})
+
+    pack = _section(html, 'pp001')
+    assert 'gd-emblem' in pack and 'images/logo.png' in pack
+    assert 'data-gd-split' in pack and SPLIT_COPY in pack
+    assert 'Split by Platinum Pursuit' in pack and 'Split by PP' in pack
+    base = _section(html, 'default')
+    assert 'https://psn/base.png' in base and 'gd-emblem' not in base and 'data-gd-split' not in base
+
+
+def test_the_nav_chips_wear_the_emblem_too():
+    html = _grid({'default': _group('BioShock', icon='https://psn/base.png'),
+                  'pp001': _group('Challenge Rooms', curated=True)})
+
+    nav = html[html.index('gd-groupnav'):html.index('<section')]
+    chip = nav[nav.index('#trophy-group-pp001'):]
+    assert 'gd-groupnav__icon gd-emblem' in chip[:chip.index('</a>')]
+
+
+def test_the_jump_menu_wears_the_emblem_too():
+    groups = {'default': _group('Base', icon='https://psn/base.png')}
+    groups.update({f'00{i}': _group(f'Pack {i}', icon=f'https://psn/{i}.png') for i in range(1, 9)})
+    groups['pp001'] = _group('Curated', curated=True)
+
+    html = _grid(groups)
+
+    menu = html[html.index('data-gd-jumpmenu'):html.index('<section')]
+    row = menu[menu.index('#trophy-group-pp001'):]
+    assert 'gd-emblem' in row[:row.index('</a>')]
+
+
+def test_a_group_psn_sent_no_icon_for_is_never_a_broken_image():
+    html = _grid({'default': _group('BioShock', icon='')})
+
+    assert '<img src=""' not in html
+    assert 'gd-gicon-none' in _section(html, 'default')
+
+
+def test_the_page_marks_curated_groups_for_the_grid():
+    from trophies.views.game_views import build_trophy_groups
+    game, _ = _bioshock()
+    _split(game)
+
+    groups = build_trophy_groups(game)
+
+    assert groups['pp001']['is_curated'] is True and groups['default']['is_curated'] is False
+
+
+def test_the_split_mark_closes_like_the_jump_menu():
+    """No JS test runner: a source pin that trophy-grid.js light-dismisses the Split mark's <details>
+    (outside click, Escape) through the same selector as the jump menu."""
+    from pathlib import Path
+    js = (Path(__file__).resolve().parents[2] / 'static' / 'js' / 'trophy-grid.js').read_text(encoding='utf-8')
+    body = js[js.index('function openMenus()'):]
+    body = body[:body.index('}')]
+    assert '[data-gd-split][open]' in body and '[data-gd-jumpmenu][open]' in body
+
+
+# --- Versions with the same list (page half) -------------------------------------------------------------
+
+
+def test_versions_with_the_same_list_are_found_whatever_the_names():
+    from trophies.services.curated_group_service import same_list_versions
+    concept = ConceptFactory()
+    us, _ = _bioshock('NPWR00352_00', concept=concept)
+    jp, _ = _bioshock('NPWR00607_00', concept=concept)
+    Trophy.objects.filter(game=jp).update(trophy_name='Translated')   # a regional list's names differ
+    other, _ = _bioshock('NPWR09999_00', concept=concept, dlc=(5, 6))  # a different list
+
+    assert same_list_versions(us) == [jp]
+    assert same_list_versions(GameFactory(concept=None)) == []
+
+
+def test_the_command_splits_same_list_versions_by_default():
+    concept = ConceptFactory()
+    us, _ = _bioshock('NPWR00352_00', concept=concept)
+    jp, _ = _bioshock('NPWR00607_00', concept=concept)
+
+    out = _run('NPWR00352_00', '--pack', 'Challenge Rooms=5-7', '--reason', REASON)
+
+    assert _groups(jp)[5] == 'pp001'
+    assert 'NPWR00607_00 has the same list as NPWR00352_00' in out
+
+
+def test_the_command_can_skip_same_list_versions():
+    concept = ConceptFactory()
+    us, _ = _bioshock('NPWR00352_00', concept=concept)
+    jp, _ = _bioshock('NPWR00607_00', concept=concept)
+
+    _run('NPWR00352_00', '--pack', 'Challenge Rooms=5-7', '--reason', REASON, '--no-siblings')
+
+    assert _groups(us)[5] == 'pp001' and _groups(jp)[5] == 'default'
+
+
+def test_naming_both_versions_splits_each_once():
+    concept = ConceptFactory()
+    _bioshock('NPWR00352_00', concept=concept)
+    _bioshock('NPWR00607_00', concept=concept)
+
+    out = _run('NPWR00352_00', 'NPWR00607_00', '--pack', 'Challenge Rooms=5-7', '--reason', REASON)
+
+    assert out.count('Applied: BioShock') == 2
+    assert AdminAction.objects.filter(action='trophy_groups_curated').count() == 2
+
+
+def test_the_admin_shows_the_lock_but_cannot_set_it():
+    from django.contrib import admin
+    from trophies.models import Game as GameModel
+    model_admin = admin.site._registry[GameModel]
+
+    assert 'trophy_groups_curated' in model_admin.get_readonly_fields(None)
+    assert any('trophy_groups_curated' in opts['fields'] for _, opts in model_admin.fieldsets)
+
+
+def test_a_version_psn_groups_differently_is_not_the_same_list():
+    # Taking the split, it would be refused half-way: PSN already files trophy 7 in its own DLC there.
+    from trophies.services.curated_group_service import same_list_versions
+    concept = ConceptFactory()
+    us, _ = _bioshock('NPWR00352_00', concept=concept)
+    jp, _ = _bioshock('NPWR00607_00', concept=concept)
+    TrophyGroupFactory(game=jp, trophy_group_id='001', created_at=LONG_AGO)
+    Trophy.objects.filter(game=jp, trophy_id=7).update(trophy_group_id='001')
+
+    assert same_list_versions(us) == []
+
+
+def test_a_split_version_still_matches_one_not_yet_split():
+    from trophies.services.curated_group_service import same_list_versions
+    concept = ConceptFactory()
+    us, _ = _bioshock('NPWR00352_00', concept=concept)
+    jp, _ = _bioshock('NPWR00607_00', concept=concept)
+    _split(us)
+
+    assert same_list_versions(us) == [jp]
+
+
+def test_clearing_passes_over_a_version_that_was_never_split():
+    concept = ConceptFactory()
+    us, _ = _bioshock('NPWR00352_00', concept=concept)
+    _bioshock('NPWR00607_00', concept=concept)
+    _run('NPWR00352_00', '--pack', 'Challenge Rooms=5-7', '--reason', REASON, '--no-siblings')
+
+    out = _run('NPWR00352_00', '--clear', '--reason', 'undo')   # no CommandError
+
+    assert 'NPWR00607_00 has the same list but was never split: skipped.' in out
+    assert set(_groups(us).values()) == {'default'}
+
+
+def test_clearing_undoes_a_same_list_version_too():
+    concept = ConceptFactory()
+    _bioshock('NPWR00352_00', concept=concept)
+    jp, _ = _bioshock('NPWR00607_00', concept=concept)
+    _run('NPWR00352_00', '--pack', 'Challenge Rooms=5-7', '--reason', REASON)
+
+    out = _run('NPWR00352_00', '--clear', '--reason', 'undo')
+
+    assert 'it is undone too' in out
+    assert set(_groups(jp).values()) == {'default'}

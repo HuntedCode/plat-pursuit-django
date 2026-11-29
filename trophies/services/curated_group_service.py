@@ -104,6 +104,26 @@ def apply_split(game, packs, *, actor, reason):
     return result
 
 
+def same_list_versions(game):
+    """Other versions of this game (same concept) whose trophy list is the same list: the same trophy ids,
+    grades and PSN grouping (which trophies PSN files in its own DLC groups). Names are left out on purpose,
+    since a regional list is often translated (BioShock's Japanese PS3 list). These take the same split, so
+    the concept group stays one group; a version PSN groups differently would refuse it half-way through."""
+    if not game.concept_id:
+        return []
+    shape = _list_shape(game)
+    return [other for other in Game.objects.filter(concept_id=game.concept_id).exclude(pk=game.pk).order_by('id')
+            if other.trophies.count() == len(shape) and _list_shape(other) == shape]
+
+
+def _list_shape(game):
+    """(trophy id, grade, PSN group) per trophy, where a curated group counts as the base group it was
+    split from: two versions with the same shape can take the same split whatever either's state now."""
+    return {(trophy_id, trophy_type, BASE_GROUP if is_curated_group_id(gid) else gid)
+            for trophy_id, trophy_type, gid in
+            Trophy.objects.filter(game=game).values_list('trophy_id', 'trophy_type', 'trophy_group_id')}
+
+
 def preview_split(game, packs):
     """What apply_split would do, without keeping any of it: the same validation and the same moves inside
     a transaction that is rolled back. No audit entry, no standings rebuild."""

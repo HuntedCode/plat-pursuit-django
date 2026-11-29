@@ -3,11 +3,12 @@
 For lists where PSN files DLC in the base group (find them with report_merged_dlc). Each --pack is
 NAME=IDS, IDS being PSN trophy ids and ranges. The packs given are the list's WHOLE curated state:
 trophies in no pack go back to the base game, and an existing curated pack left out is removed. A pack
-named like an existing curated pack keeps its group (and its ratings). Several lists take the same
-packs, for versions of a game that share the list (BioShock's two PS3 lists).
+named like an existing curated pack keeps its group (and its ratings). Other versions of the game with
+the same list (same trophy ids and grades: BioShock's two PS3 lists) take the same packs automatically;
+--no-siblings turns that off.
 
 Examples:
-    python manage.py curate_trophy_groups NPWR00352_00 NPWR00607_00 \\
+    python manage.py curate_trophy_groups NPWR00352_00 \\
         --pack "Challenge Rooms=54-65" --reason "PSN lists the Challenge Rooms DLC in the base game" --dry-run
     python manage.py curate_trophy_groups NPWR00352_00 --clear --reason "undo"
 """
@@ -15,7 +16,9 @@ Examples:
 from django.core.management.base import BaseCommand, CommandError
 
 from trophies.models import Game, Trophy, TrophyGroup, clean_title_field
-from trophies.services.curated_group_service import CuratedGroupError, Pack, apply_split, preview_split
+from trophies.services.curated_group_service import (
+    CuratedGroupError, Pack, apply_split, preview_split, same_list_versions,
+)
 from trophies.util_modules.curated_groups import curated_q
 
 
@@ -57,18 +60,17 @@ class Command(BaseCommand):
         parser.add_argument('--clear', action='store_true', help='Undo the split: every trophy back to the base game.')
         parser.add_argument('--reason', default='', help='Required (the staff audit log keeps it).')
         parser.add_argument('--dry-run', action='store_true', help='Validate and show the result without saving.')
+        parser.add_argument('--no-siblings', action='store_true',
+                            help='Only the lists named, not other versions of the game with the same list.')
 
     def handle(self, *args, **options):
         specs = [parse_pack(p) for p in options['pack']]
         if bool(specs) == options['clear']:
             raise CommandError('Give the packs with --pack, or --clear to undo a split (not both).')
         failed = []
-        for np_id in options['games']:
-            game = Game.objects.filter(np_communication_id=np_id.strip()).first()
-            if game is None:
-                failed.append(np_id)
-                self.stderr.write(self.style.ERROR(f'{np_id}: no such list.'))
-                continue
+        for game in self._games(options['games'], failed, with_siblings=not options['no_siblings'],
+                                clearing=options['clear']):
+            np_id = game.np_communication_id
             packs = self._packs(game, specs)
             try:
                 if options['dry_run']:
@@ -82,6 +84,29 @@ class Command(BaseCommand):
             self._report(game, packs, result, dry_run=options['dry_run'])
         if failed:
             raise CommandError(f"Not applied: {', '.join(failed)}")
+
+    def _games(self, np_ids, failed, *, with_siblings, clearing):
+        """The lists named, each followed by the other versions of its game with the same list (unless
+        told not to), each once. Undoing, a version with nothing to undo is passed over, not failed."""
+        seen = set()
+        for np_id in np_ids:
+            game = Game.objects.filter(np_communication_id=np_id.strip()).first()
+            if game is None:
+                failed.append(np_id)
+                self.stderr.write(self.style.ERROR(f'{np_id}: no such list.'))
+                continue
+            for target in [game, *(same_list_versions(game) if with_siblings else [])]:
+                if target.pk in seen:
+                    continue
+                seen.add(target.pk)
+                if target.pk != game.pk:
+                    if clearing and not target.trophy_groups_curated:
+                        self.stdout.write(f'{target.np_communication_id} has the same list but was never split: skipped.')
+                        continue
+                    does = 'is undone too' if clearing else 'takes the same packs'
+                    self.stdout.write(f'{target.np_communication_id} has the same list as {game.np_communication_id}: '
+                                      f'it {does} (--no-siblings to skip).')
+                yield target
 
     @staticmethod
     def _packs(game, specs):

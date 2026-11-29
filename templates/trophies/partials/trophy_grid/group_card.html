@@ -3,15 +3,27 @@
 Group header for one trophy group. Contract (all include params, no page globals -- the
 predecessor read profile_group_pct/profile_group_totals from page context, which is exactly what
 broke two-grids-on-one-page): group, group_id, group_pct (mapping), group_total (this group's
-viewer counts), profile.
+viewer counts), profile. `group.is_curated` marks a staff-split group: the PP emblem and the Split mark.
 {% endcomment %}
 {% with pct=group_pct|dict_get:group_id %}
 <header class="gd-group__head">
-    <div class="gd-group__icon">
-        <img src="{{ group.trophy_group_icon_url }}" alt="{{ group.trophy_group_name }}" class="w-full h-full object-cover" loading="lazy" />
-    </div>
+    {% include 'trophies/partials/trophy_grid/_group_icon.html' with group=group cls='gd-group__icon' %}
     <div class="gd-group__meta">
-        <h3 class="gd-group__name">{{ group.trophy_group_name }}</h3>
+        <div class="gd-group__title">
+            <h3 class="gd-group__name">{{ group.trophy_group_name }}</h3>
+            {% if group.is_curated %}
+            {# PSN lists these trophies in the base game; staff split them out (curated_group_service). Said once, #}
+            {# behind a tap (depth on demand), in the owner's words. A native <details> like the jump menu: no JS #}
+            {# to open, htmx-swap safe; trophy-grid.js only adds light-dismiss. Short label on phones. #}
+            <details class="gd-split" data-gd-split>
+                <summary class="gd-split__chip">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3"/><path d="m15 9 6-6"/></svg>
+                    <span class="gd-split__long max-md:sr-only">Split by Platinum Pursuit</span><span class="md:hidden" aria-hidden="true">Split by PP</span>
+                </summary>
+                <p class="gd-split__pop">PSN lists these trophies in the base game. We split into their respective DLCs so each trophy counts as it should.</p>
+            </details>
+            {% endif %}
+        </div>
         {% if profile %}
             {# This group's own completion, at a glance -- so a user deep in a DLC doesn't have to sum the per-tier counts. Band tone: cool far from done, hot (with a pulse) near it. #}
             <div class="gd-group__progress">

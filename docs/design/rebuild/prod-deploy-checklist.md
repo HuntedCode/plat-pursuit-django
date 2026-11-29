@@ -1761,3 +1761,13 @@ rebuilds in that window keep labels as they are rather than improving them. That
       does, `curate_trophy_groups` with `--dry-run` first, then for real, per list (BioShock: both NPWR00352_00 and
       NPWR00607_00, `--pack "Challenge Rooms=54-65"`). The worklist is `report_merged_dlc --platform PS3`; rerun it
       after this deploy (copied-timestamp holders are now set aside, so the nine whole-list results should go).
+
+## 2026-11-29 - Curated trophy groups, page half (branch `feature/templates/curated-trophy-groups-page`)
+
+- [ ] **1. Nothing to migrate.** The grid now draws curated groups (PP emblem, Split mark), so lists can be split.
+- [ ] **2. Split the worklist** (`report_merged_dlc --platform PS3`, the clear DLC blocks), one list at a time:
+      `curate_trophy_groups <np_id> --pack "NAME=IDS" [--pack ...] --reason "..." --dry-run`, check the names and the
+      versions it says follow, then run it without `--dry-run`. Pack boundaries and names come from the game's real
+      DLC (the report's "holders without" counts step up at each pack's edge). BioShock first:
+      `curate_trophy_groups NPWR00352_00 --pack "Challenge Rooms=54-65" --reason "..."` (its Japanese list follows).
+      Badges award on the next nightly `evaluate_badges --all`.
