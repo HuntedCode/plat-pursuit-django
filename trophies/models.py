@@ -687,6 +687,12 @@ class Game(models.Model):
         default=False,
         help_text="Admin lock: prevents auto-detection from changing this game's shovelware status."
     )
+    trophy_groups_curated = models.BooleanField(
+        default=False,
+        help_text="Staff split this list's base group into curated DLC groups (pp001). Sync never "
+                  "writes PSN's default back onto its trophies, never copies PSN's base count onto it "
+                  "and keeps has_trophy_groups on. Set and cleared only by curated_group_service.",
+    )
     shovelware_updated_at = models.DateTimeField(null=True, blank=True)
     is_obtainable= models.BooleanField(default=True)
     is_delisted = models.BooleanField(default=False)

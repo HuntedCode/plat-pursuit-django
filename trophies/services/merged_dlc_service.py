@@ -6,12 +6,13 @@ some lists, mostly PS3, PSN puts a DLC pack's trophies in the `default` group on
 (BioShock PS3's Challenge Rooms, IDs 54 to 65), so sync cannot split them. This finds those lists
 for staff to split by hand. It only reads.
 
-Two blind spots: a list with no platinum, and a list with fewer dated platinums on the site than
-`min_holders`. And a list
-PSN grew after people platted (Flamecraft's 3 added base trophies, found Nov 2026) looks the same as
-merged DLC, which is why the result goes to staff rather than straight into the data.
+Two blind spots: a list with no platinum, and a list with fewer independent, dated platinums on the
+site than `min_holders`. And a list PSN grew after people platted (Flamecraft's 3 added base
+trophies, found Nov 2026) looks the same as merged DLC, which is why the result goes to staff rather
+than straight into the data.
 """
 
+from collections import Counter
 from dataclasses import dataclass
 
 from django.db.models import Count, F, Q
@@ -59,6 +60,13 @@ def find_merged_dlc(game, *, sample_size=DEFAULT_SAMPLE_SIZE, min_holders=DEFAUL
         .order_by(F('earned_date_time').desc(nulls_last=True))
         .values_list('profile_id', 'earned_date_time')[:sample_size]
     )
+    # Holders whose platinum shares its exact timestamp with another sampled holder are not
+    # independent witnesses: two hunters do not platinum the same list in the same second. Copied or
+    # edited trophy data does exactly that, dated before nearly every trophy the platinum required,
+    # and two copies cleared min_holders on their own: Tales of Symphonia, Dyad and Dungeon Siege III
+    # were flagged whole that way (Nov 2026, the same accounts across all three).
+    stamps = Counter(platinum_at for _, platinum_at in holders)
+    holders = [(profile_id, platinum_at) for profile_id, platinum_at in holders if stamps[platinum_at] == 1]
     if len(holders) < min_holders:
         return None
 

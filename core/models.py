@@ -191,6 +191,7 @@ class AdminAction(models.Model):
         ('subscription_force_deactivated', 'Subscription force-deactivated'),
         ('subscription_email_resent', 'Subscription email resent'),
         ('claim_status_changed', 'Badge claim status changed'),
+        ('trophy_groups_curated', 'Trophy groups curated'),
     ]
 
     #: What KIND of thing was acted on. A type plus an id rather than a content-type FK: this
@@ -201,6 +202,7 @@ class AdminAction(models.Model):
         ('restriction', 'Restriction'),
         ('badge_claim', 'Badge claim'),
         ('fundraiser', 'Fundraiser'),
+        ('game', 'Trophy list'),
         ('system', 'System'),
     ]
 

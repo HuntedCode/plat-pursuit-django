@@ -18,6 +18,7 @@ from requests.exceptions import ConnectionError, Timeout
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type, wait_fixed
 from .models import Profile, Game, Concept, TitleID, Trophy, TrophyGroup, ProfileGame, EarnedTrophy, ScoutAccount
 from .services.psn_api_service import PsnApiService, psn_trophy_total
+from .services.curated_group_service import recount_curated_list
 from .psn_manager import PSNManager
 from .psn_client import IP_ECHO_URL, ProxiedPSNAWP
 from trophies.util_modules.cache import redis_client, log_api_call, token_fingerprint
@@ -1797,6 +1798,9 @@ class TokenKeeper:
                     for trophy_data in batch:
                         trophy, _ = PsnApiService.create_or_update_trophy_from_trophy_data(game, trophy_data)
                         PsnApiService.create_or_update_earned_trophy_from_trophy_data(profile, trophy, trophy_data)
+        # A list staff split into curated groups keeps its group counts on its Trophy rows (sync never
+        # copies PSN's base count onto it), so a trophy PSN added to it just now is counted here.
+        recount_curated_list(game)
         # Diagnostic: compare what the trophies API returned vs what the
         # health check will see in the DB. Helps identify persistent mismatches
         # where trophy_titles reports a different count than the trophies endpoint.
