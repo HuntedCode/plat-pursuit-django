@@ -5,6 +5,7 @@ The case it exists for is BioShock PS3: PSN lists the Challenge Rooms DLC (IDs 5
 group on every endpoint, so its hunters got the platinum first and the Challenge Rooms after, or never.
 """
 
+import itertools
 from datetime import timedelta
 from io import StringIO
 
@@ -24,6 +25,11 @@ pytestmark = pytest.mark.django_db
 PLAT_AT = timezone.now() - timedelta(days=30)
 BEFORE = PLAT_AT - timedelta(days=1)
 AFTER = PLAT_AT + timedelta(days=1)
+# Stands in for "the same moment as this holder's own platinum" in an `earned` map.
+SAME_AS_PLATINUM = object()
+# Each holder's platinum is a second apart by default: holders sharing an exact platinum timestamp
+# are treated as copies of one another and set aside (see the copied-data tests).
+_STAGGER = itertools.count()
 
 
 def _list(np='NPWR00352_00', base=3, extra_groups=(), plats=0):
@@ -38,11 +44,15 @@ def _list(np='NPWR00352_00', base=3, extra_groups=(), plats=0):
     return game, trophies
 
 
-def _holder(trophies, earned, platinum_at=PLAT_AT):
-    """A profile with the platinum at `platinum_at` and each trophy id in `earned` at the given time."""
+def _holder(trophies, earned, platinum_at=None):
+    """A profile with the platinum at `platinum_at` (default: a second-staggered moment near PLAT_AT,
+    unique per holder) and each trophy id in `earned` at the given time."""
+    if platinum_at is None:
+        platinum_at = PLAT_AT - timedelta(seconds=next(_STAGGER))
     profile = ProfileFactory()
     EarnedTrophyFactory(profile=profile, trophy=trophies[0], earned_date_time=platinum_at)
     for trophy_id, at in earned.items():
+        at = platinum_at if at is SAME_AS_PLATINUM else at
         EarnedTrophyFactory(profile=profile, trophy=trophies[trophy_id], earned_date_time=at)
     return profile
 
@@ -93,7 +103,7 @@ def test_earned_at_the_same_moment_as_the_platinum_was_needed():
     # The last base trophy and the platinum pop together.
     game, trophies = _list(base=3)
     for _ in range(2):
-        _holder(trophies, {**_all_base(trophies), 3: PLAT_AT})
+        _holder(trophies, {**_all_base(trophies), 3: SAME_AS_PLATINUM})
 
     assert find_merged_dlc(game) is None
 
@@ -130,6 +140,33 @@ def test_each_holder_is_judged_against_their_own_platinum():
     assert [(t.trophy_id, t.holders_without) for t in finding.trophies] == [(3, 1)]
 
 
+def test_holders_sharing_a_platinum_timestamp_are_not_witnesses():
+    # Nov 2026: copied or edited trophy data put the same platinum second on several accounts, dated
+    # before nearly every trophy it required, and flagged Tales of Symphonia, Dyad and Dungeon Siege
+    # III whole. Two copies are one witness at most, and here not even that.
+    game, trophies = _list(base=3)
+    copied_at = PLAT_AT - timedelta(days=3000)
+    for _ in range(3):
+        _holder(trophies, {1: AFTER, 2: AFTER, 3: AFTER}, platinum_at=copied_at)
+    _holder(trophies, _all_base(trophies))
+
+    assert find_merged_dlc(game, min_holders=1) is None
+
+
+def test_independent_holders_still_count_beside_copies():
+    game, trophies = _list(base=3)
+    copied_at = PLAT_AT - timedelta(days=3000)
+    for _ in range(2):
+        _holder(trophies, {1: AFTER, 2: AFTER, 3: AFTER}, platinum_at=copied_at)
+    for _ in range(2):
+        _holder(trophies, _all_base(trophies, skip={3}))
+
+    finding = find_merged_dlc(game)
+
+    assert _flagged(finding) == [3]
+    assert finding.holders_checked == 2  # the copies are set aside, not counted
+
+
 def test_trophies_psn_already_puts_in_a_dlc_group_are_ignored():
     game, trophies = _list(base=2, extra_groups=[(3, '001')])
     for _ in range(2):
@@ -157,8 +194,9 @@ def test_a_list_with_no_platinum_cannot_be_judged():
 def test_the_sample_takes_the_most_recent_holders():
     game, trophies = _list(base=3)
     long_ago = PLAT_AT - timedelta(days=400)
-    for _ in range(2):  # older holders, who skipped trophy 3
-        _holder(trophies, _all_base(trophies, at=long_ago - timedelta(days=1), skip={3}), platinum_at=long_ago)
+    for i in range(2):  # older holders, who skipped trophy 3
+        _holder(trophies, _all_base(trophies, at=long_ago - timedelta(days=1), skip={3}),
+                platinum_at=long_ago - timedelta(seconds=i))
     for _ in range(2):  # recent holders, who have everything
         _holder(trophies, _all_base(trophies))
 
