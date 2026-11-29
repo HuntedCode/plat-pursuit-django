@@ -109,6 +109,136 @@ def test_create_or_update_game_flags_trophy_update_on_version_change():
     assert needs_trophy_update is True  # version bumped -> trophies must refresh
 
 
+def test_an_all_zero_psn_total_never_wipes_a_real_one():
+    # PSN's blank-payload flake: six games had their totals copied over with zeros (Nov 2026).
+    game = GameFactory(np_communication_id="NPWR00001_00",
+                       defined_trophies={"bronze": 10, "silver": 3, "gold": 1, "platinum": 1})
+
+    PsnApiService.create_or_update_game(fake_trophy_title(defined_trophies=_counts()))
+
+    game.refresh_from_db()
+    assert game.defined_trophies == {"bronze": 10, "silver": 3, "gold": 1, "platinum": 1}
+
+
+def test_a_wiped_total_is_restored_by_the_next_good_walk():
+    game = GameFactory(np_communication_id="NPWR00001_00",
+                       defined_trophies={"bronze": 0, "silver": 0, "gold": 0, "platinum": 0})
+
+    PsnApiService.create_or_update_game(fake_trophy_title())
+
+    game.refresh_from_db()
+    assert game.defined_trophies == {"bronze": 10, "silver": 5, "gold": 2, "platinum": 1}
+
+
+def test_a_changed_real_total_is_still_written():
+    game = GameFactory(np_communication_id="NPWR00001_00",
+                       defined_trophies={"bronze": 24, "silver": 12, "gold": 3, "platinum": 1})
+
+    PsnApiService.create_or_update_game(fake_trophy_title(defined_trophies=_counts(bronze=24, silver=13, gold=3, platinum=1)))
+
+    game.refresh_from_db()
+    assert game.defined_trophies == {"bronze": 24, "silver": 13, "gold": 3, "platinum": 1}
+
+
+# --- Short-list re-fetch (needs_list_refetch) ------------------------------------
+
+
+@pytest.fixture
+def refetch_store(fake_redis, monkeypatch):
+    # The real store behind the cooldown, faked whole: patching the method would hide WHICH key it claims.
+    monkeypatch.setattr('trophies.services.psn_api_service.redis_client', fake_redis)
+    return fake_redis
+
+
+def test_a_list_longer_than_our_rows_is_refetched(refetch_store):
+    # Grime II, Nov 2026: PSN lists 41 trophies (a 1-trophy DLC pack, version still 01.00); we held 40 rows.
+    assert PsnApiService.needs_list_refetch(7, psn_defined_total=41, stored_trophy_rows=40) is True
+    assert 0 < refetch_store.ttl('list_refetch:7') <= 24 * 60 * 60
+
+
+def test_a_short_list_refetches_once_per_cooldown(refetch_store):
+    assert PsnApiService.needs_list_refetch(7, 41, 40) is True
+    # The next walk inside the window must not re-queue, or a list one fetch cannot complete
+    # would re-fetch on every walk.
+    assert PsnApiService.needs_list_refetch(7, 41, 40) is False
+
+
+def test_the_cooldown_is_per_game(refetch_store):
+    assert PsnApiService.needs_list_refetch(7, 41, 40) is True
+    assert PsnApiService.needs_list_refetch(8, 18, 17) is True
+
+
+def test_a_short_list_is_retried_after_the_cooldown(refetch_store):
+    # A failed job or an aborted walk leaves the rows short, so the list flags again: the signal is
+    # never used up, which is why it compares rows, not the stored total.
+    PsnApiService.needs_list_refetch(7, 41, 40)
+    refetch_store.delete('list_refetch:7')  # the window expiring
+
+    assert PsnApiService.needs_list_refetch(7, 41, 40) is True
+
+
+@pytest.mark.parametrize('psn_total, rows', [
+    (66, 66),  # complete: BioShock PS3
+    (40, 41),  # a hunter reporting an older, smaller copy of the list
+    (0, 23),   # PSN's blank payload
+])
+def test_a_list_we_already_hold_is_left_alone_and_spends_no_cooldown(refetch_store, psn_total, rows):
+    assert PsnApiService.needs_list_refetch(7, psn_total, rows) is False
+    assert not refetch_store.exists('list_refetch:7')
+
+
+def test_the_library_walk_refetches_groups_and_trophies_for_a_short_list():
+    """`_profile_refresh_slow_path` must ask needs_list_refetch with the rows we hold and route the
+    answer into BOTH the group sync and the trophy sync. Read as an AST, never imported: importing
+    token_keeper builds a live TokenKeeper at module level (tokens, worker threads, Redis)."""
+    import ast
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[2] / 'trophies' / 'token_keeper.py').read_text(encoding='utf-8')
+    walks = [n for n in ast.walk(ast.parse(source))
+             if isinstance(n, ast.FunctionDef) and n.name == '_profile_refresh_slow_path']
+    assert len(walks) == 1, '_profile_refresh_slow_path is gone or duplicated: repoint this test'
+    walk = walks[0]
+
+    def loads(node, name):
+        return any(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load) for n in ast.walk(node))
+
+    def assigned(name):
+        found = [n for n in ast.walk(walk) if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == name for t in n.targets)]
+        assert len(found) == 1, f'expected one assignment to {name} in the walk, found {len(found)}'
+        return found[0]
+
+    short = assigned('list_short')
+    assert loads(short.value, 'game_created'), 'a new game must skip the check (it is fetched anyway)'
+    calls = [n for n in ast.walk(short.value) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute) and n.func.attr == 'needs_list_refetch']
+    assert calls, 'list_short no longer asks needs_list_refetch'
+    kwargs = {k.arg: k.value for k in calls[0].keywords}
+    # By keyword, so a swap (which inverts the check) cannot pass silently.
+    assert 'psn_defined_total' in kwargs and loads(kwargs['psn_defined_total'], 'title'), (
+        "psn_defined_total must be PSN's total for the walked title"
+    )
+    assert 'stored_trophy_rows' in kwargs and loads(kwargs['stored_trophy_rows'], 'db_trophy_rows_by_game'), (
+        'stored_trophy_rows must be the Trophy rows we hold'
+    )
+    # Counted over the walk's titles: a profile-scoped count misses every game new to this hunter
+    # (no ProfileGame yet), reads 0 rows, and flagged each one as short on an initial sync.
+    rows = assigned('db_trophy_rows_by_game').value
+    assert loads(rows, 'trophy_titles') and not loads(rows, 'profile'), (
+        "the row count must cover the walk's titles, not the profile's existing games"
+    )
+
+    assert loads(assigned('needs_groups').value, 'list_short'), 'a short list no longer re-fetches its groups'
+
+    # The branch that queues sync_trophies: the If whose own body appends to games_to_resync.
+    resync = [n for n in ast.walk(walk) if isinstance(n, ast.If) and any(
+        isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Attribute)
+        and s.value.func.attr == 'append' and loads(s.value.func.value, 'games_to_resync') for s in n.body)]
+    assert len(resync) == 1, 'expected one branch queueing sync_trophies in the walk'
+    assert loads(resync[0].test, 'list_short'), 'a short list no longer re-fetches its trophies'
+
+
 def test_create_or_update_game_respects_lock_title():
     game = GameFactory(
         np_communication_id="NPWR00001_00", title_name="Curated Name", lock_title=True

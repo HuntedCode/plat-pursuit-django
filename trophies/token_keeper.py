@@ -16,7 +16,7 @@ from psnawp_api.models.trophies.trophy_constants import PlatformType
 from requests import HTTPError
 from requests.exceptions import ConnectionError, Timeout
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type, wait_fixed
-from .models import Profile, Game, Concept, TitleID, TrophyGroup, ProfileGame, EarnedTrophy, ScoutAccount
+from .models import Profile, Game, Concept, TitleID, Trophy, TrophyGroup, ProfileGame, EarnedTrophy, ScoutAccount
 from .services.psn_api_service import PsnApiService, psn_trophy_total
 from .psn_manager import PSNManager
 from .psn_client import IP_ECHO_URL, ProxiedPSNAWP
@@ -2510,6 +2510,16 @@ class TokenKeeper:
             .annotate(total=_Count('id'))
             .values_list('trophy__game_id', 'total')
         )
+        # ...and the Trophy rows we hold per game, for the short-list check below. Keyed on the
+        # walk's own titles, NOT the profile's ProfileGames: a game we already have that is new to
+        # this hunter has no ProfileGame yet, so a profile-scoped count read 0 and flagged every
+        # such game as short on an initial sync. One grouped aggregate, whale-safe like the one above.
+        db_trophy_rows_by_game = dict(
+            Trophy.objects.filter(game__np_communication_id__in={t.np_communication_id.strip() for t in trophy_titles})
+            .values('game_id')
+            .annotate(rows=_Count('id'))
+            .values_list('game_id', 'rows')
+        )
 
         # FIRST PASS: per-title processing, build PSN visible set, classify work
         touched_profilegame_ids = []
@@ -2571,19 +2581,24 @@ class TokenKeeper:
             db_earned_total = db_earned_by_game.get(game.id, 0)
             has_drift = (title_earned_total != db_earned_total)
 
-            # TrophyGroup completeness: new games or games whose defined_trophies
-            # total disagrees with DB, or which simply have no TrophyGroup rows yet.
-            title_defined_total = psn_trophy_total(title.defined_trophies)
+            # A list PSN says is longer than the Trophy rows we hold re-fetches both its groups
+            # and its trophies (needs_list_refetch says why it compares ROWS). A new game is
+            # already fetched below, so it skips the check and does not spend the cooldown.
+            list_short = not game_created and PsnApiService.needs_list_refetch(
+                game.id,
+                psn_defined_total=psn_trophy_total(title.defined_trophies),
+                stored_trophy_rows=db_trophy_rows_by_game.get(game.id, 0),
+            )
             needs_groups = (
                 game_created
-                or game.get_total_defined_trophies() != title_defined_total
+                or list_short
                 or not TrophyGroup.objects.filter(game=game).exists()
             )
             if needs_groups:
                 games_needing_groups.append(game)
                 job_counter += 1
 
-            if has_drift or pgame_created:
+            if has_drift or pgame_created or list_short:
                 games_to_resync.append(game)
                 job_counter += 2  # sync_trophies = +2 (one without progress, one with)
                 # Only games whose EarnedTrophy aggregates need recomputation are

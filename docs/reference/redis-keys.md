@@ -67,8 +67,9 @@ Workers consume from all 5 queues via priority-ordered `brpop`.
 | `trophy_completeness_check:{profile_id}` | String | 21600s (6h) | Prevents repeated re-queuing when games have 0 Trophy records |
 | `group_completeness_check:{profile_id}` | String | 21600s (6h) | Prevents repeated re-queuing when games have 0 TrophyGroup records |
 | `orphan_group_check:{profile_id}` | String | 21600s (6h) | Prevents repeated re-queuing when a game's trophies reference a `trophy_group_id` with no matching TrophyGroup row (orphaned/missing DLC groups) |
+| `list_refetch:{game_id}` | String (NX) | 86400s (24h) | Per GAME, not per profile: the library walk re-fetches a list PSN says is longer than our Trophy rows at most once a day (`PsnApiService.needs_list_refetch`), so a list one fetch cannot complete never re-fetches on every walk |
 
-**Files**: `trophies/token_keeper.py`
+**Files**: `trophies/token_keeper.py`, `trophies/services/psn_api_service.py`
 
 ### Locks
 
