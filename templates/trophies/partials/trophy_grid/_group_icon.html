@@ -1,0 +1,10 @@
+{% load static %}{% comment %}
+One trophy group's art, as a single element carrying `cls` (the host's size class: gd-group__icon for the
+header, gd-groupnav__icon for the nav chips and jump rows). Contract: group, cls.
+
+- A CURATED group (a staff split, curated_group_service) never had PSN art: it gets the Platinum Pursuit
+  emblem, the badge medallion's metal plate with the PP maker's mark (owner's pick, option A, 2026-11).
+- A group PSN sent no icon gets a quiet trophy tile. It was a broken <img src=""> before.
+- Everything else is PSN's own icon, as it always was.
+Decorative everywhere (alt=""): the group's name sits right beside it.
+{% endcomment %}{% if group.is_curated %}<span class="{{ cls }} gd-emblem" aria-hidden="true"><img src="{% static 'images/logo.png' %}" alt="" class="gd-emblem__mark" loading="lazy" /></span>{% elif group.trophy_group_icon_url %}<img src="{{ group.trophy_group_icon_url }}" alt="" class="{{ cls }}" loading="lazy" />{% else %}<span class="{{ cls }} gd-gicon-none" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg></span>{% endif %}

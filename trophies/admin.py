@@ -359,7 +359,13 @@ class GameAdmin(admin.ModelAdmin):
         ),
         (
             "Trophy Data",
-            {"fields": ("trophy_set_version", "has_trophy_groups", "defined_trophies", "played_count")},
+            {
+                "fields": ("trophy_set_version", "has_trophy_groups", "trophy_groups_curated", "defined_trophies", "played_count"),
+                # Read-only: the lock's rules (pp001 groups exist, base counts follow the rows) only hold
+                # when curated_group_service sets it. Split, edit or undo with `curate_trophy_groups`.
+                "description": "Trophy groups curated: staff split this list's base group into DLC groups. "
+                               "Change it with the curate_trophy_groups command, never here.",
+            },
         ),
         (
             "Community Stats",
@@ -377,7 +383,8 @@ class GameAdmin(admin.ModelAdmin):
             {"fields": ("shovelware_status", "shovelware_lock", "shovelware_updated_at")},
         ),
     )
-    readonly_fields = ('shovelware_updated_at', 'plats_earned_count', 'full_completion_count', 'avg_completion')
+    readonly_fields = ('shovelware_updated_at', 'plats_earned_count', 'full_completion_count', 'avg_completion',
+                       'trophy_groups_curated')
     actions = ['toggle_is_regional', 'add_psvr_platform', 'add_psvr2_platform', 'mark_concepts_stale', 'copy_concept_icon', 'lock_concept', 'unlock_concept', 'mark_as_shovelware', 'clear_shovelware_flag', 'reset_shovelware_auto', 'mark_unobtainable', 'mark_obtainable', 'mark_has_online_trophies', 'mark_no_online_trophies', 'mark_has_buggy_trophies', 'mark_no_buggy_trophies']
     autocomplete_fields=['concept']
 

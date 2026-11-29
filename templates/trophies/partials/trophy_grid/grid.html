@@ -9,7 +9,8 @@ EXPLICIT CONTRACT -- every read below uses ONLY these include params (a source-g
 the predecessor read page globals, so a second grid on one page showed the first grid's numbers):
   trophies       mapping: group_id -> list of trophy dicts (the ORM-decoupled rows built in
                  game_views; any host can feed this from any source)
-  groups         mapping: group_id -> {trophy_group_name, trophy_group_icon_url, defined_trophies}
+  groups         mapping: group_id -> {trophy_group_name, trophy_group_icon_url, defined_trophies,
+                 is_curated} (is_curated: a staff split, drawn with the PP emblem; see _group_icon.html)
   earned         mapping: trophy_id -> earned-state dict ({} for anonymous)
   group_pct      mapping: group_id -> int viewer completion percent
   group_totals   mapping: group_id -> {bronze, silver, gold, platinum} viewer counts
@@ -44,7 +45,7 @@ pills-then-dropdown idiom.{% endcomment %}
                 {% for group_id, group_trophies in trophies.items %}
                     {% with groups|dict_get:group_id as group %}
                         <a href="#{{ id_prefix }}trophy-group-{{ group_id }}" class="gd-jumpmenu__row" data-gd-groupjump="{{ id_prefix }}trophy-group-{{ group_id }}">
-                            <img src="{{ group.trophy_group_icon_url }}" class="gd-groupnav__icon" alt="" loading="lazy" />
+                            {% include 'trophies/partials/trophy_grid/_group_icon.html' with group=group cls='gd-groupnav__icon' %}
                             <span class="gd-groupnav__name">{{ group.trophy_group_name }}</span>
                             {% if profile %}{% with group_pct|dict_get:group_id as pct %}<span class="gd-jumpmenu__pct">{{ pct|default:0 }}%</span>{% endwith %}{% endif %}
                             <span class="gd-groupnav__count">{{ group_trophies|length }}</span>
@@ -60,7 +61,7 @@ pills-then-dropdown idiom.{% endcomment %}
         {% for group_id, group_trophies in trophies.items %}
             {% with groups|dict_get:group_id as group %}
                 <a href="#{{ id_prefix }}trophy-group-{{ group_id }}" class="gd-groupnav__chip" data-gd-groupjump="{{ id_prefix }}trophy-group-{{ group_id }}">
-                    <img src="{{ group.trophy_group_icon_url }}" class="gd-groupnav__icon" alt="" loading="lazy" />
+                    {% include 'trophies/partials/trophy_grid/_group_icon.html' with group=group cls='gd-groupnav__icon' %}
                     <span class="gd-groupnav__name">{{ group.trophy_group_name }}</span>
                     <span class="gd-groupnav__count">{{ group_trophies|length }}</span>
                 </a>

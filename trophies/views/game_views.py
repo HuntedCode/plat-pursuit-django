@@ -23,7 +23,7 @@ from ..models import SHOVELWARE_FLAGGED_STATUSES, Game, Trophy, Profile, EarnedT
 from ..forms import GameSearchForm, GameDetailForm, GuideSearchForm
 from trophies.util_modules.constants import ALL_PLATFORMS
 from trophies.util_modules.trophy_progress import psn_progress
-from trophies.util_modules.curated_groups import curated_q
+from trophies.util_modules.curated_groups import curated_q, is_curated_group_id
 from trophies.services.excused_trophies import excused_trophy_ids
 from trophies.views.hero_context import has_platinum, list_status, plat_rarity
 from .browse_helpers import (
@@ -592,6 +592,7 @@ def build_trophy_groups(game):
             'trophy_group_name': g.trophy_group_name,
             'trophy_group_icon_url': g.trophy_group_icon_url,
             'defined_trophies': g.defined_trophies,
+            'is_curated': is_curated_group_id(g.trophy_group_id),
         } for g in TrophyGroup.objects.filter(game=game)
     }
 

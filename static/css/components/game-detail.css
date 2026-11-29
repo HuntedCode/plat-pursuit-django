@@ -656,7 +656,7 @@
     0%, 100% { background-color: var(--head-bg); box-shadow: 0 0 0 0 transparent; }
     22% { background-color: var(--flash-wash); box-shadow: 0 0 20px -2px var(--flash-glow); }
 }
-.gd-group__icon { width: 36px; height: 36px; border-radius: 8px; overflow: hidden; flex-shrink: 0; border: 1px solid var(--pp-border); }
+.gd-group__icon { width: 36px; height: 36px; border-radius: 8px; overflow: hidden; flex-shrink: 0; border: 1px solid var(--pp-border); object-fit: cover; }
 .gd-group__meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
 .gd-group__name { font-weight: 700; font-style: italic; font-size: 0.95rem; color: var(--pp-text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gd-group__progress { display: flex; align-items: center; gap: 8px; }
@@ -677,6 +677,72 @@
     .gd-group__head { flex-wrap: nowrap; }
     .gd-group__counts { flex-basis: auto; padding-left: 0; margin-top: 0; gap: 14px; }
 }
+
+/* A group's art (_group_icon.html) is ONE element carrying the host's size class (.gd-group__icon,
+   .gd-groupnav__icon): PSN's <img>, the curated emblem, or the no-icon tile. */
+/* A group PSN sent no icon for: a quiet trophy tile (was a broken <img src="">). */
+.gd-gicon-none { display: inline-flex; align-items: center; justify-content: center; color: var(--pp-text-mute); background: color-mix(in oklab, var(--pp-bg-2) 70%, transparent); }
+.gd-gicon-none svg { width: 55%; height: 55%; }
+/* A curated group's emblem (a staff split, never PSN art): the badge medallion's plate recipe
+   (badge-medallion.css .pp-med__plate) in the brand cyan with the PP maker's mark, the "made by Platinum
+   Pursuit" stamp on a badge's underside (owner's pick A, 2026-11). The recipe is copied, not the class:
+   .pp-med__plate is absolutely positioned inside a medallion and reads --med-c / --med-glow from it.
+   After the size classes, so its radius and border win at equal specificity. */
+.gd-emblem {
+    --em-c: var(--pp-primary);
+    position: relative; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box;
+    border-radius: 26%; overflow: hidden;
+    background: radial-gradient(circle at 50% 36%, color-mix(in oklab, var(--em-c) 24%, #161b24), #0a0d13 82%);
+    border: 1px solid color-mix(in oklab, var(--em-c) 40%, transparent);
+    box-shadow: inset 0 2px 4px rgba(255, 255, 255, 0.1), inset 0 -4px 14px rgba(0, 0, 0, 0.5);
+}
+.gd-emblem::after {   /* specular rim, the machined-bevel cue */
+    content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+    box-shadow: inset 0 0 5px rgba(255, 255, 255, 0.16), inset 0 0 0 1px color-mix(in oklab, var(--em-c) 20%, transparent);
+}
+.gd-emblem__mark {
+    width: 62%; height: auto; object-fit: contain; -webkit-user-drag: none; user-select: none;
+    filter: drop-shadow(0 1px 0 rgba(255, 255, 255, 0.2)) drop-shadow(0 2px 3px rgba(0, 0, 0, 0.6));
+}
+.gd-groupnav__icon.gd-emblem .gd-emblem__mark { width: 70%; filter: none; }   /* 18px: the shadow only muddies it */
+
+/* The Split mark (group_card.html): a curated group says, once and behind a tap, that we split it. A
+   native <details> like the jump menu; trophy-grid.js adds the same light-dismiss. Tone and shape follow
+   the staff-flag label beside trophy names (.gd-trophy__unob), in the brand cyan. */
+/* Wraps: when the name and the mark do not both fit, the mark drops under the name rather than cutting it
+   short (a phone truncated "Metal Gear Solid Pack" to "Metal Gear Solid ..." beside it). */
+/* The name row also anchors the Split popover, at every width: anchored at the chip, a 20rem box ran past
+   the screen whenever a long name pushed the chip right (a 375px phone, a narrow tablet column), and that
+   overflow widens the whole layout viewport. Never the header: it must stay position: static
+   (test_pinned_chrome_browser guards that it never pins). */
+.gd-group__title { position: relative; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
+.gd-split { flex-shrink: 0; }
+.gd-split__chip {
+    display: inline-flex; align-items: center; gap: 4px; cursor: pointer; list-style: none;
+    font-size: 0.6rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; line-height: 1.4;
+    padding: 1px 7px; border-radius: 999px; color: var(--pp-primary);
+    border: 1px solid color-mix(in oklab, var(--pp-primary) 45%, transparent);
+    transition: background-color var(--pp-dur-fast) var(--pp-ease), border-color var(--pp-dur-fast) var(--pp-ease);
+}
+.gd-split__chip::-webkit-details-marker { display: none; }
+.gd-split__chip:hover, .gd-split[open] .gd-split__chip {
+    background: color-mix(in oklab, var(--pp-primary) 12%, transparent);
+    border-color: color-mix(in oklab, var(--pp-primary) 70%, transparent);
+}
+.gd-split__chip:focus-visible { outline: 2px solid var(--pp-primary); outline-offset: 2px; }
+.gd-split__chip svg { width: 11px; height: 11px; flex-shrink: 0; }
+.gd-split__pop {
+    position: absolute; z-index: 30; top: calc(100% + 6px); left: 0; width: min(20rem, 100%); margin: 0;
+    padding: 10px 12px; font-size: 0.78rem; line-height: 1.45; color: var(--pp-text-dim);
+    background: var(--pp-bg-1); border: 1px solid var(--pp-border); border-radius: var(--pp-radius-md);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+}
+/* Phones: the short label shows (the template keeps the long one for screen readers with max-md:sr-only)
+   and the chip grows to a comfortable tap target. */
+@media (max-width: 767px) {
+    .gd-split__chip { padding: 7px 10px; }
+}
+@media (prefers-reduced-motion: reduce) { .gd-split__chip { transition: none; } }
 
 /* Trophy cards */
 .gd-trophies { display: flex; flex-direction: column; gap: 7px; }
