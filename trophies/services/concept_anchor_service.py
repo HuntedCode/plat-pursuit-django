@@ -33,6 +33,7 @@ import re
 from typing import Optional
 
 from trophies.services.igdb_service import IGDBService
+from trophies.util_modules.curated_groups import curated_q
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,13 @@ MATCH_CONFIDENCE_FLAG_THRESHOLD = 0.60
 RELEASE_DATE_PROXIMITY_FLAG_YEARS = 5
 
 
+def _psn_group_count(game):
+    """The trophy groups PSN gives this list. Curated groups (a staff split, ppNN) are left out: they
+    describe our correction, not the list, so splitting one version must not make every other version of
+    the game look different and send its joins to review."""
+    return game.trophy_groups.exclude(curated_q()).count() if game.pk else 0
+
+
 def trophy_fingerprint(game) -> str:
     """Short stable hash of a Game's trophy metrics.
 
@@ -93,7 +101,7 @@ def trophy_fingerprint(game) -> str:
         int(counts.get('gold') or 0),
         int(counts.get('silver') or 0),
         int(counts.get('bronze') or 0),
-        int(game.trophy_groups.count() if game.pk else 0),
+        int(_psn_group_count(game)),
     ]
     payload = json.dumps(parts, separators=(',', ':')).encode('utf-8')
     return hashlib.sha1(payload).hexdigest()[:16]
@@ -118,8 +126,8 @@ def compare_trophy_metrics(game_a, game_b) -> dict:
     """
     counts_a = game_a.defined_trophies or {}
     counts_b = game_b.defined_trophies or {}
-    groups_a = game_a.trophy_groups.count() if game_a.pk else 0
-    groups_b = game_b.trophy_groups.count() if game_b.pk else 0
+    groups_a = _psn_group_count(game_a)
+    groups_b = _psn_group_count(game_b)
 
     diff = {}
     flag_reasons = []

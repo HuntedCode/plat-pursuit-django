@@ -13,6 +13,7 @@ from psnawp_api.models.title_stats import TitleStats
 from psnawp_api.models.trophies import TrophyTitle, TrophyGroupSummary
 from trophies.discord_utils.discord_notifications import PLATINUM_NEWS_WINDOW, queue_platinum_announcement
 from trophies.util_modules.cache import redis_client
+from trophies.util_modules.curated_groups import BASE_GROUP
 
 logger = logging.getLogger("psn_api")
 
@@ -246,7 +247,11 @@ class PsnApiService:
             game.np_service_name = trophy_title.np_service_name
             game.title_detail = trophy_title.title_detail
             game.title_icon_url = trophy_title.title_icon_url
-            game.has_trophy_groups = trophy_title.has_trophy_groups
+            # A list staff split into curated groups has groups whatever PSN says (PSN calls these PS3
+            # lists group-less), and False would hide the group nav, the DLC toggle and the DLC chip. Read
+            # from the row loaded above, so a walk that loaded it while a split was committing writes PSN's
+            # False once; the next walk puts it back. Not worth an extra UPDATE per title on every walk.
+            game.has_trophy_groups = trophy_title.has_trophy_groups or game.trophy_groups_curated
             game.save(update_fields=update_fields)
         return game, created, needs_trophy_update
 
@@ -298,13 +303,25 @@ class PsnApiService:
             trophy_group.trophy_group_name = summary.trophy_group_name
             trophy_group.trophy_group_detail = summary.trophy_group_detail
             trophy_group.trophy_group_icon_url = summary.trophy_group_icon_url
-            trophy_group.defined_trophies = {
+            trophy_group.save(update_fields=['trophy_group_name', 'trophy_group_detail', 'trophy_group_icon_url'])
+            # The counts are written on their own, and never onto the base group of a list staff split:
+            # PSN's base count still includes the trophies moved into curated groups, and copying it back
+            # would leave the base header unable to reach 100%. There the base count comes from its Trophy
+            # rows instead (recount_curated_list), which also heals the one race the lock in this UPDATE
+            # cannot close: a split committing between this statement's snapshot and its write.
+            defined = {
                 'bronze': summary.defined_trophies.bronze,
                 'silver': summary.defined_trophies.silver,
                 'gold': summary.defined_trophies.gold,
                 'platinum': summary.defined_trophies.platinum
             }
-            trophy_group.save()
+            if TrophyGroup.objects.filter(pk=trophy_group.pk).exclude(
+                trophy_group_id=BASE_GROUP, game__trophy_groups_curated=True,
+            ).update(defined_trophies=defined):
+                trophy_group.defined_trophies = defined
+            if trophy_group.trophy_group_id == BASE_GROUP:
+                from trophies.services.curated_group_service import recount_curated_list
+                recount_curated_list(game)
         return trophy_group, created
     
     @classmethod
@@ -625,7 +642,6 @@ class PsnApiService:
             trophy.trophy_name = trophy_data.trophy_name
             trophy.trophy_detail = trophy_data.trophy_detail
             trophy.trophy_icon_url = trophy_data.trophy_icon_url
-            trophy.trophy_group_id = trophy_data.trophy_group_id
             trophy.progress_target_value = trophy_data.trophy_progress_target_value
             trophy.reward_name = trophy_data.trophy_reward_name
             trophy.reward_img_url = trophy_data.trophy_reward_img_url
@@ -635,9 +651,22 @@ class PsnApiService:
             # between the read above and this write (`is_unobtainable`) would be silently undone.
             trophy.save(update_fields=[
                 'trophy_set_version', 'trophy_type', 'trophy_name', 'trophy_detail', 'trophy_icon_url',
-                'trophy_group_id', 'progress_target_value', 'reward_name', 'reward_img_url', 'trophy_rarity',
+                'progress_target_value', 'reward_name', 'reward_img_url', 'trophy_rarity',
                 'trophy_earn_rate',
             ])
+            # The group is written on its own, and only when PSN moved the trophy. On a list staff split
+            # into curated groups, PSN's `default` is never written back: PSN files those trophies in the
+            # base group, and writing it would undo the split (and every badge and standing built on it).
+            # A move into one of PSN's real DLC groups is still taken, since then PSN has split it itself.
+            # A row read before a split committed still says `default`, equal to PSN's value, so no write
+            # is attempted; the lock in the UPDATE covers a row read after.
+            psn_group = trophy_data.trophy_group_id
+            if trophy.trophy_group_id != psn_group:
+                move = Trophy.objects.filter(pk=trophy.pk)
+                if psn_group == BASE_GROUP:
+                    move = move.filter(game__trophy_groups_curated=False)
+                if move.update(trophy_group_id=psn_group):
+                    trophy.trophy_group_id = psn_group
         
         if trophy.trophy_type == 'platinum':
             from trophies.services.shovelware_detection_service import ShovelwareDetectionService

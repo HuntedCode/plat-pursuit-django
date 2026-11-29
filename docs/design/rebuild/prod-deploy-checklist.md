@@ -1752,3 +1752,12 @@ rebuilds in that window keep labels as they are rather than improving them. That
       `defined_trophies` total). Expect those three gone, and the six games whose totals PSN had wiped to zero
       restored by their next walk with real numbers. Anything still listed with FEWER rows than its total has had
       no owner walk since the deploy, or a fetch that cannot complete it; look at it by hand.
+
+## 2026-11-29 - Curated trophy groups, engine (branch `feature/trophies/curated-trophy-groups`)
+
+- [ ] **1. `migrate`** (trophies 0358: `Game.trophy_groups_curated`, a boolean defaulting False; core 0025: two
+      AdminAction choices, no schema change in Postgres).
+- [ ] **2. Do NOT split lists in prod yet.** Until the page half ships, a curated group's header has no icon. When it
+      does, `curate_trophy_groups` with `--dry-run` first, then for real, per list (BioShock: both NPWR00352_00 and
+      NPWR00607_00, `--pack "Challenge Rooms=54-65"`). The worklist is `report_merged_dlc --platform PS3`; rerun it
+      after this deploy (copied-timestamp holders are now set aside, so the nine whole-list results should go).

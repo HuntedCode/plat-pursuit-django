@@ -23,6 +23,7 @@ from ..models import SHOVELWARE_FLAGGED_STATUSES, Game, Trophy, Profile, EarnedT
 from ..forms import GameSearchForm, GameDetailForm, GuideSearchForm
 from trophies.util_modules.constants import ALL_PLATFORMS
 from trophies.util_modules.trophy_progress import psn_progress
+from trophies.util_modules.curated_groups import curated_q
 from trophies.services.excused_trophies import excused_trophy_ids
 from trophies.views.hero_context import has_platinum, list_status, plat_rarity
 from .browse_helpers import (
@@ -1504,8 +1505,9 @@ class RecentlyAddedView(HtmxListMixin, ListView):
 
         if category == 'dlc':
             # DLC packs discovered within the window (most-recent first), ceilinged at POOL_SIZE.
+            # Curated groups are a staff split of trophies the list always had, not newly found DLC.
             recent_ids = list(
-                TrophyGroup.objects.exclude(trophy_group_id='default')
+                TrophyGroup.objects.exclude(trophy_group_id='default').exclude(curated_q())
                 .filter(created_at__gte=cutoff)
                 .order_by('-created_at')
                 .values_list('id', flat=True)[:self.POOL_SIZE]
@@ -1580,7 +1582,7 @@ class RecentlyAddedView(HtmxListMixin, ListView):
         # the header on an htmx history-restore, which renders the full page.
         if not self.is_partial_render():
             window_start = self.get_window_start()
-            dlc_qs = TrophyGroup.objects.exclude(trophy_group_id='default')
+            dlc_qs = TrophyGroup.objects.exclude(trophy_group_id='default').exclude(curated_q())
             context['category_counts'] = {
                 'base_games': Game.objects.filter(created_at__gte=window_start).count(),
                 'dlc': dlc_qs.filter(created_at__gte=window_start).count(),

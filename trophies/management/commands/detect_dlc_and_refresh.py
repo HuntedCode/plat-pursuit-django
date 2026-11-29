@@ -31,6 +31,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from trophies.models import Concept, Stage, TrophyGroup, Game, GroupBadge, Profile, ProfileGame
+from trophies.util_modules.curated_groups import curated_q
 from trophies.services.badge_apply import evaluate_and_apply_batch
 from trophies.services.stage_membership import in_series_q, stage_has_concept_q
 from trophies.util_modules.cache import redis_client
@@ -70,7 +71,13 @@ class Command(BaseCommand):
         affected = set()
         affected_game_ids = set()
         scanned = dlc_groups = 0
-        new_groups = TrophyGroup.objects.filter(created_at__gt=watermark).select_related('game__concept')
+        # Curated groups (staff splitting a list PSN files as one group) are not new DLC: the trophies
+        # were already on the list, so nothing grew. Counted as DLC, the recompute below would overwrite
+        # every owner's PSN-weighted ProfileGame.progress, and contracts read that next.
+        new_groups = (
+            TrophyGroup.objects.filter(created_at__gt=watermark).exclude(curated_q())
+            .select_related('game__concept')
+        )
         for tg in new_groups:
             scanned += 1
             concept = tg.game.concept
