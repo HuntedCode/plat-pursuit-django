@@ -1742,3 +1742,13 @@ rebuilds in that window keep labels as they are rather than improving them. That
 - [ ] **4. Check the error pages on prod once** (`DEBUG` is on in dev, so dev shows Django's debug pages): any
       unknown URL for the 404, and the expired-form page by opening the sign-in page, clearing the site's cookies
       and submitting it. The 500 and 400 pages are pinned by tests only.
+
+## 2026-11-29 - Trophy lists that change without a version bump (branch `fix/sync-error-backoff-and-concept-protect`)
+
+- [ ] **1. Nothing to run at deploy.** The three lists that went short before the fix (Grime II NPWR58182_00,
+      Flamecraft NPWR56969_00, Frutz NPWR62742_00) re-fetch on the next full walk by an owner whose copy of the list carries
+      the larger total, because the check compares PSN's total with the rows we hold.
+- [ ] **2. A few days later, re-run the row-count check** (every game whose `Trophy` row count differs from its
+      `defined_trophies` total). Expect those three gone, and the six games whose totals PSN had wiped to zero
+      restored by their next walk with real numbers. Anything still listed with FEWER rows than its total has had
+      no owner walk since the deploy, or a fetch that cannot complete it; look at it by hand.

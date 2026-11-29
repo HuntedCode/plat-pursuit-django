@@ -12,6 +12,7 @@ from trophies.models import Profile, Game, ProfileGame, ProfileTrophyGroup, Trop
 from psnawp_api.models.title_stats import TitleStats
 from psnawp_api.models.trophies import TrophyTitle, TrophyGroupSummary
 from trophies.discord_utils.discord_notifications import PLATINUM_NEWS_WINDOW, queue_platinum_announcement
+from trophies.util_modules.cache import redis_client
 
 logger = logging.getLogger("psn_api")
 
@@ -26,6 +27,11 @@ _CJK_PATTERN = re.compile(
     '\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F\uFF00-\uFFEF'
     ']'
 )
+
+
+# needs_list_refetch's per-game cooldown: one re-fetch a day for a list that stays short.
+LIST_REFETCH_KEY_PREFIX = 'list_refetch:'
+LIST_REFETCH_COOLDOWN_SECONDS = 24 * 60 * 60
 
 
 def psn_trophy_total(counts) -> int:
@@ -192,6 +198,12 @@ class PsnApiService:
         model-level default. Do NOT hardcode values here just to mirror model defaults,
         the list will rot every time a new field is added to Game.
         """
+        psn_defined = {
+            "bronze": trophy_title.defined_trophies.bronze,
+            "silver": trophy_title.defined_trophies.silver,
+            "gold": trophy_title.defined_trophies.gold,
+            "platinum": trophy_title.defined_trophies.platinum,
+        }
         game, created = Game.objects.get_or_create(
             np_communication_id=trophy_title.np_communication_id.strip(),
             defaults={
@@ -204,12 +216,7 @@ class PsnApiService:
                 "title_icon_url": trophy_title.title_icon_url,
                 "title_platform": [platform.value for platform in trophy_title.title_platform],
                 "has_trophy_groups": trophy_title.has_trophy_groups,
-                "defined_trophies": {
-                    "bronze": trophy_title.defined_trophies.bronze,
-                    "silver": trophy_title.defined_trophies.silver,
-                    "gold": trophy_title.defined_trophies.gold,
-                    "platinum": trophy_title.defined_trophies.platinum
-                },
+                "defined_trophies": psn_defined,
             },
         )
         needs_trophy_update = created
@@ -220,8 +227,13 @@ class PsnApiService:
                 logger.warning(f"TROPHIES NEED TO BE UPDATED FOR {game.title_name}")
             update_fields = [
                 'trophy_set_version', 'np_service_name', 'title_detail',
-                'title_icon_url', 'has_trophy_groups', 'defined_trophies',
+                'title_icon_url', 'has_trophy_groups',
             ]
+            # A trophy list never has zero trophies, so an all-zero total is a blank payload, the
+            # same flake as the blank titles below. Copying it wiped six games' totals (Nov 2026).
+            if psn_trophy_total(trophy_title.defined_trophies) > 0:
+                game.defined_trophies = psn_defined
+                update_fields.append('defined_trophies')
             # PSN intermittently sends a BLANK trophyTitleName for a title it names correctly on
             # other syncs (all 86 blank-title Games in Nov 2026 had both on record). A blank is
             # never a rename: copying it wiped good titles, and every stub minted after that was
@@ -235,14 +247,35 @@ class PsnApiService:
             game.title_detail = trophy_title.title_detail
             game.title_icon_url = trophy_title.title_icon_url
             game.has_trophy_groups = trophy_title.has_trophy_groups
-            game.defined_trophies = {
-                "bronze": trophy_title.defined_trophies.bronze,
-                "silver": trophy_title.defined_trophies.silver,
-                "gold": trophy_title.defined_trophies.gold,
-                "platinum": trophy_title.defined_trophies.platinum
-            }
             game.save(update_fields=update_fields)
         return game, created, needs_trophy_update
+
+    @staticmethod
+    def needs_list_refetch(game_id: int, psn_defined_total: int, stored_trophy_rows: int) -> bool:
+        """Whether the library walk should re-fetch this game's trophies AND trophy groups because
+        PSN's list holds more trophies than we have rows for.
+
+        PSN adds DLC packs and base-game trophies without bumping trophySetVersion (Grime II, Frutz,
+        Flamecraft, Nov 2026), and a new trophy nobody has earned causes no earned-count drift, so
+        nothing else re-fetches it. The comparison is against the ROWS we hold, not the total we last
+        stored, on purpose: the stored total is overwritten during the walk, so a walk or job that
+        failed afterwards would leave no trace. Each hunter's walk also reports that hunter's own
+        copy of the total, and if two copies differ, comparing against the last one stored would
+        re-fetch on every alternating walk. Rows only grow when trophies really arrive, so a list
+        stays flagged until it is complete, and a smaller total never flags it.
+
+        A per-game cooldown caps it at one re-fetch a day, so a list one fetch cannot complete
+        cannot re-fetch on every walk (psnawp pairs the title's trophies with the hunter's
+        progress by position and stops at the shorter of the two lists). A True answer claims the
+        cooldown, and the walk claims it in its first pass but queues the jobs at its end, so a walk
+        that aborts in between delays that list by up to a day. Rows stay short, so it is never
+        lost. Claiming at queue time instead would mean unwinding job counts game by game.
+        """
+        if psn_defined_total <= stored_trophy_rows:
+            return False
+        return bool(redis_client.set(
+            f"{LIST_REFETCH_KEY_PREFIX}{game_id}", 1, nx=True, ex=LIST_REFETCH_COOLDOWN_SECONDS,
+        ))
     
     @classmethod
     def create_or_update_trophy_groups_from_summary(cls, game: Game, summary: TrophyGroupSummary):
