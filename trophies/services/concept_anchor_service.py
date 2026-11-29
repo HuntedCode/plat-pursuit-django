@@ -76,7 +76,7 @@ RELEASE_DATE_PROXIMITY_FLAG_YEARS = 5
 
 
 def _psn_group_count(game):
-    """The trophy groups PSN gives this list. Curated groups (a staff split, ppNN) are left out: they
+    """The trophy groups PSN gives this list. Curated groups (a staff split, pp001) are left out: they
     describe our correction, not the list, so splitting one version must not make every other version of
     the game look different and send its joins to review."""
     return game.trophy_groups.exclude(curated_q()).count() if game.pk else 0

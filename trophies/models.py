@@ -689,9 +689,9 @@ class Game(models.Model):
     )
     trophy_groups_curated = models.BooleanField(
         default=False,
-        help_text="Staff split this list's base group into curated DLC groups (ppNN). Sync never moves "
-                  "its trophies between groups, never resets the base group's counts and keeps "
-                  "has_trophy_groups on. Set and cleared only by curated_group_service.",
+        help_text="Staff split this list's base group into curated DLC groups (pp001). Sync never "
+                  "writes PSN's default back onto its trophies, never copies PSN's base count onto it "
+                  "and keeps has_trophy_groups on. Set and cleared only by curated_group_service.",
     )
     shovelware_updated_at = models.DateTimeField(null=True, blank=True)
     is_obtainable= models.BooleanField(default=True)

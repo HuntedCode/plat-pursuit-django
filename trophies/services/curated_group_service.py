@@ -5,7 +5,7 @@ PSN files some DLC (mostly early PS3: BioShock's Challenge Rooms, Fallout 3's fi
 never reads base-complete. `report_merged_dlc` finds these lists; this applies the split staff decide on.
 
 The split is REAL, not a display layer: the moved trophies' `trophy_group_id` becomes a curated id
-(`ppNN`, see util_modules/curated_groups.py) and each curated group is a real `TrophyGroup`. So badges,
+(`pp001`, see util_modules/curated_groups.py) and each curated group is a real `TrophyGroup`. So badges,
 per-group standings, ratings, leaderboards, plat cards and the trophy grid treat it as DLC with no
 special cases. `Game.trophy_groups_curated` then stops sync from undoing it (psn_api_service: the
 trophy writer, the base group's counts, has_trophy_groups).
@@ -13,13 +13,14 @@ trophy writer, the base group's counts, has_trophy_groups).
 `apply_split` takes the WHOLE desired state of a list's curated groups. Trophies in no pack go back to
 the base group, and a curated group no pack names is removed, so the same call creates, edits and
 undoes a split. It refuses to remove a group whose concept group holds ratings, reviews or badge-stage
-membership, since the cascade would take them. Roadmaps are deliberately not handled (owner's call,
+membership, since the cascade would take them (such a pack can be renamed or shrunk, never deleted). Roadmaps are deliberately not handled (owner's call,
 2026-11): a removed group's roadmap cascades with it.
 
-Ids are allocated across the WHOLE concept, not per list: concept groups, ratings, badge stages and
-Concept.absorb all match groups by id string across every version of a game, so `pp01` must mean the
-same pack on every version. A new pack reuses the id a sibling version already gives a pack of that
-name, and otherwise takes a number no version uses.
+Each id belongs to ONE pack site-wide: concept groups, ratings, badge stages and Concept.absorb all
+match groups by id string, so two different packs sharing an id could be merged by a concept merge or a
+game moving concepts. A new pack reuses the id another version of the same game gives a pack of that
+name (so the versions share one concept group), and otherwise takes a number no list uses. Splits are
+serialized by an advisory lock so two at once cannot mint the same number.
 
 Badges award on the nightly `evaluate_badges --all`; this does not re-evaluate them.
 """
@@ -27,13 +28,15 @@ Badges award on the nightly `evaluate_badges --all`; this does not re-evaluate t
 import logging
 from dataclasses import dataclass, field
 
-from django.db import transaction
-from django.db.models import Count, Q
+from dataclasses import replace
+
+from django.db import connection, transaction
+from django.db.models import Count, Exists, OuterRef, Q
 
 from core.models import AdminAction
 from core.services import audit
 from trophies.models import (
-    ConceptTrophyGroup, Game, ProfileGame, ProfileTrophyGroup, Trophy, TrophyGroup,
+    ConceptTrophyGroup, Game, ProfileGame, ProfileTrophyGroup, Trophy, TrophyGroup, clean_title_field,
 )
 from trophies.util_modules.curated_groups import (
     BASE_GROUP, CURATED_PREFIX, MAX_CURATED_GROUPS, curated_group_id, curated_q, is_curated_group_id,
@@ -45,6 +48,10 @@ logger = logging.getLogger(__name__)
 # aggregate each), so a popular list never builds one unbounded IN list.
 STANDINGS_BATCH = 500
 TIERS = ('bronze', 'silver', 'gold', 'platinum')
+# pg_advisory_xact_lock key serializing splits site-wide: ids are allocated site-wide, so two splits at
+# once must not both see a number as free. Splits are rare staff acts; waiting costs nothing.
+SPLIT_LOCK_KEY = 7461_2026
+NAME_MAX_LENGTH = TrophyGroup._meta.get_field('trophy_group_name').max_length
 
 
 class CuratedGroupError(Exception):
@@ -80,8 +87,9 @@ def apply_split(game, packs, *, actor, reason):
     starts again.
     """
     reason = audit.require_reason(reason, CuratedGroupError)
-    packs = list(packs)
+    packs = _cleaned(packs)
     with transaction.atomic():
+        _lock_splits()
         game = Game.objects.select_for_update().get(pk=game.pk)
         result = _apply(game, packs)
         _record(game, packs, result, actor, reason)
@@ -90,9 +98,6 @@ def apply_split(game, packs, *, actor, reason):
     if game.concept_id:
         from trophies.services.concept_trophy_group_service import ConceptTrophyGroupService
         ConceptTrophyGroupService.sync_for_concept(game.concept)
-    # Again after the commit: a group sync that read the list as unlocked can have written PSN's base
-    # count between our recount and the commit. Cheap, and it closes that window.
-    recount_curated_list(game)
     result.owners_rebuilt = rebuild_group_standings(game)
     logger.info('Curated groups applied to %s: %s (removed %s)', game.np_communication_id,
                 result.group_ids, result.removed_group_ids)
@@ -103,10 +108,23 @@ def preview_split(game, packs):
     """What apply_split would do, without keeping any of it: the same validation and the same moves inside
     a transaction that is rolled back. No audit entry, no standings rebuild."""
     with transaction.atomic():
+        _lock_splits()
         game = Game.objects.select_for_update().get(pk=game.pk)
-        result = _apply(game, list(packs))
+        result = _apply(game, _cleaned(packs))
         transaction.set_rollback(True)
     return result
+
+
+def _cleaned(packs):
+    """Pack names as TrophyGroup.save will store them (clean_title_field strips trademark symbols and
+    normalizes numerals), so every name comparison (duplicates, keeping a pack, a sibling's id) compares
+    what is actually stored. Comparing the raw input re-minted a pack typed with a stray symbol."""
+    return [replace(p, name=clean_title_field(p.name.strip())) for p in packs]
+
+
+def _lock_splits():
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT pg_advisory_xact_lock(%s)', [SPLIT_LOCK_KEY])
 
 
 def _apply(game, packs):
@@ -116,6 +134,8 @@ def _apply(game, packs):
     if base is None:
         raise CuratedGroupError('This list has no base group to split. Sync its trophy groups first.')
     current = {gid: g for gid, g in groups.items() if is_curated_group_id(gid)}
+    if not packs and not current:
+        raise CuratedGroupError('This list has no curated groups to undo.')
     _validate(packs, trophies, current)
 
     result = SplitResult(before={gid: g.trophy_group_name for gid, g in current.items()})
@@ -124,9 +144,9 @@ def _apply(game, packs):
         _refuse_if_in_use(game, gid)
 
     sibling_ids = _sibling_curated_ids(game)   # casefolded name -> id, on other versions of the game
-    taken = {int(gid[len(CURATED_PREFIX):]) for gid in (*current, *sibling_ids.values())}
+    taken = _numbers_in_use()
     for pack in packs:
-        name = pack.name.strip()
+        name = pack.name
         gid = pack.group_id or _id_for_new_pack(name, sibling_ids, current, kept, taken)
         kept.add(gid)
         group = current.get(gid) or TrophyGroup(game=game, trophy_group_id=gid, created_at=base.created_at)
@@ -164,9 +184,11 @@ def _validate(packs, trophies, current):
         raise CuratedGroupError(f'A list can hold at most {MAX_CURATED_GROUPS} curated groups.')
     seen, names = {}, set()
     for pack in packs:
-        name = pack.name.strip()
+        name = pack.name
         if not name:
             raise CuratedGroupError('Every pack needs a name.')
+        if len(name) > NAME_MAX_LENGTH:
+            raise CuratedGroupError(f'Pack names run to {NAME_MAX_LENGTH} characters at most.')
         if name.casefold() in names:
             raise CuratedGroupError(f'Two packs are named "{name}".')
         names.add(name.casefold())
@@ -196,6 +218,16 @@ def _validate(packs, trophies, current):
         raise CuratedGroupError('Every base-game trophy would leave the base game. Something is off.')
 
 
+def _numbers_in_use():
+    """Every curated number any list uses: a new pack never takes one, so each number is one pack."""
+    taken = set()
+    for gid in TrophyGroup.objects.filter(curated_q()).values_list('trophy_group_id', flat=True).distinct():
+        suffix = gid[len(CURATED_PREFIX):]
+        if suffix.isdigit():
+            taken.add(int(suffix))
+    return taken
+
+
 def _sibling_curated_ids(game):
     """Curated ids other versions of this game already use, by casefolded pack name."""
     if not game.concept_id:
@@ -207,13 +239,13 @@ def _sibling_curated_ids(game):
 
 def _id_for_new_pack(name, sibling_ids, current, kept, taken):
     """The id a sibling version gives a pack of this name (so the versions share one concept group),
-    else the lowest number no version of the game uses."""
+    else the lowest number no list uses."""
     gid = sibling_ids.get(name.casefold())
     if gid and gid not in kept and gid not in current:
         return gid
     number = next((n for n in range(1, MAX_CURATED_GROUPS + 1) if n not in taken), None)
     if number is None:
-        raise CuratedGroupError(f'This game already uses all {MAX_CURATED_GROUPS} curated group ids.')
+        raise CuratedGroupError(f'All {MAX_CURATED_GROUPS} curated group ids are in use.')
     taken.add(number)
     return curated_group_id(number)
 
@@ -229,11 +261,11 @@ def _refuse_if_in_use(game, group_id):
         return
     if ctg.user_ratings.exists() or ctg.reviews.exists():
         raise CuratedGroupError(
-            f'"{ctg.display_name}" has hunters\' ratings or reviews. Keep the pack (move its trophies '
-            f'instead) rather than deleting them with it.')
+            f'"{ctg.display_name}" has hunters\' ratings or reviews, which deleting it would delete too. '
+            f'Keep it: it can be renamed or given fewer trophies, but not removed.')
     if ctg.stages.exists():
         raise CuratedGroupError(
-            f'"{ctg.display_name}" counts toward a badge stage. Take it off the stage first, or keep the pack.')
+            f'"{ctg.display_name}" counts toward a badge stage. Take it off the stage first, or keep it.')
 
 
 def _siblings_with_group(game, group_id):
@@ -268,9 +300,11 @@ def _recount(game):
     for gid, tier, n in (Trophy.objects.filter(game=game).values('trophy_group_id', 'trophy_type')
                          .annotate(n=Count('id')).values_list('trophy_group_id', 'trophy_type', 'n')):
         counts.setdefault(gid, dict.fromkeys(TIERS, 0))[tier] = n
-    for group in TrophyGroup.objects.filter(game=game).filter(curated_q() | Q(trophy_group_id=BASE_GROUP)):
-        group.defined_trophies = counts.get(group.trophy_group_id, dict.fromkeys(TIERS, 0))
-        group.save(update_fields=['defined_trophies'])
+    groups = TrophyGroup.objects.filter(game=game).filter(curated_q() | Q(trophy_group_id=BASE_GROUP))
+    for pk, gid in groups.values_list('pk', 'trophy_group_id'):
+        # A plain UPDATE, not save(update_fields): a group a concurrent split just deleted updates no
+        # rows instead of raising "did not affect any rows" and failing the sync job that called this.
+        TrophyGroup.objects.filter(pk=pk).update(defined_trophies=counts.get(gid, dict.fromkeys(TIERS, 0)))
 
 
 def rebuild_group_standings(game):
@@ -289,7 +323,11 @@ def rebuild_group_standings(game):
         with transaction.atomic():
             ProfileTrophyGroup.objects.filter(trophy_group__game=game, profile_id__in=batch).delete()
             PsnApiService.update_trophy_group_stats(batch, [game.id])
-    ProfileTrophyGroup.objects.filter(trophy_group__game=game).exclude(profile_id__in=owner_ids).delete()
+    # As a correlated NOT EXISTS, not NOT IN of every owner: a popular list's id list would be huge, and a
+    # hunter who started the list during the rebuild (not in owner_ids) keeps the rows their sync just wrote.
+    ProfileTrophyGroup.objects.filter(trophy_group__game=game).exclude(
+        Exists(ProfileGame.objects.filter(game=game, profile_id=OuterRef('profile_id')))
+    ).delete()
     return len(owner_ids)
 
 

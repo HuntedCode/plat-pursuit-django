@@ -65,12 +65,12 @@ def _groups(game):
 
 
 def test_curated_ids_are_namespaced_and_ordered():
-    assert curated_group_id(1) == 'pp01' and curated_group_id(12) == 'pp12'
-    assert curated_group_id(2) < curated_group_id(10)  # zero-padded: string order is numeric order
-    assert is_curated_group_id('pp01')
+    assert curated_group_id(1) == 'pp001' and curated_group_id(12) == 'pp012'
+    assert curated_group_id(2) < curated_group_id(10) < curated_group_id(100)  # zero-padded: numeric order
+    assert is_curated_group_id('pp001')
     assert not any(is_curated_group_id(g) for g in ('default', '001', '', None))
     with pytest.raises(ValueError):
-        curated_group_id(100)
+        curated_group_id(1000)
 
 
 # --- Applying a split ------------------------------------------------------------------------------------
@@ -81,10 +81,10 @@ def test_a_split_moves_the_trophies_into_a_real_backdated_group():
 
     result = _split(game)
 
-    assert result.group_ids == {'Challenge Rooms': 'pp01'}
+    assert result.group_ids == {'Challenge Rooms': 'pp001'}
     assert _groups(game) == {0: 'default', 1: 'default', 2: 'default', 3: 'default', 4: 'default',
-                             5: 'pp01', 6: 'pp01', 7: 'pp01'}
-    group = TrophyGroup.objects.get(game=game, trophy_group_id='pp01')
+                             5: 'pp001', 6: 'pp001', 7: 'pp001'}
+    group = TrophyGroup.objects.get(game=game, trophy_group_id='pp001')
     assert group.trophy_group_name == 'Challenge Rooms'
     assert group.trophy_group_icon_url is None  # the page draws the PP emblem; never a PSN icon
     # Backdated to the base group: the trophies were always on the list, so it is not "new DLC".
@@ -100,7 +100,7 @@ def test_a_split_recounts_the_base_group_and_locks_the_list():
     assert game.trophy_groups_curated is True and game.has_trophy_groups is True
     counts = dict(TrophyGroup.objects.filter(game=game).values_list('trophy_group_id', 'defined_trophies'))
     assert counts['default'] == {'platinum': 1, 'gold': 0, 'silver': 0, 'bronze': 4}  # was PSN's 7
-    assert counts['pp01'] == {'platinum': 0, 'gold': 0, 'silver': 0, 'bronze': 3}
+    assert counts['pp001'] == {'platinum': 0, 'gold': 0, 'silver': 0, 'bronze': 3}
 
 
 def test_a_split_is_audited_with_its_reason():
@@ -110,7 +110,7 @@ def test_a_split_is_audited_with_its_reason():
 
     entry = AdminAction.objects.get(action='trophy_groups_curated')
     assert (entry.target_type, entry.target_id, entry.reason) == ('game', 'NPWR00352_00', REASON)
-    assert entry.changed == {'curated_groups': [{}, {'pp01': 'Challenge Rooms'}]}
+    assert entry.changed == {'curated_groups': [{}, {'pp001': 'Challenge Rooms'}]}
     assert entry.evidence['packs'] == [{'name': 'Challenge Rooms', 'trophy_ids': [5, 6, 7]}]
 
 
@@ -128,7 +128,7 @@ def test_several_packs_take_ids_in_order():
 
     result = _split(game, [Pack(name='Zombie Island', trophy_ids=(5, 6)), Pack(name='Moxxi', trophy_ids=(7, 8))])
 
-    assert result.group_ids == {'Zombie Island': 'pp01', 'Moxxi': 'pp02'}
+    assert result.group_ids == {'Zombie Island': 'pp001', 'Moxxi': 'pp002'}
 
 
 def test_the_same_packs_give_every_version_the_same_ids():
@@ -140,9 +140,9 @@ def test_the_same_packs_give_every_version_the_same_ids():
     _split(us)
     _split(jp)
 
-    assert TrophyGroup.objects.filter(trophy_group_id='pp01').count() == 2
+    assert TrophyGroup.objects.filter(trophy_group_id='pp001').count() == 2
     assert list(ConceptTrophyGroup.objects.filter(concept=concept).values_list('trophy_group_id', flat=True)
-                .order_by('trophy_group_id')) == ['default', 'pp01']
+                .order_by('trophy_group_id')) == ['default', 'pp001']
 
 
 def test_a_moved_unobtainable_trophy_is_reported():
@@ -158,9 +158,9 @@ def test_preview_keeps_nothing():
 
     result = preview_split(game, [Pack(name='Challenge Rooms', trophy_ids=(5, 6, 7))])
 
-    assert result.group_ids == {'Challenge Rooms': 'pp01'}
+    assert result.group_ids == {'Challenge Rooms': 'pp001'}
     assert _groups(game)[5] == 'default'
-    assert not TrophyGroup.objects.filter(game=game, trophy_group_id='pp01').exists()
+    assert not TrophyGroup.objects.filter(game=game, trophy_group_id='pp001').exists()
     assert not Game.objects.get(pk=game.pk).trophy_groups_curated
     assert not AdminAction.objects.exists()
 
@@ -172,18 +172,18 @@ def test_editing_keeps_a_packs_id_and_moves_trophies_between_packs():
     game, _ = _bioshock(dlc=(5, 6, 7, 8))
     _split(game, [Pack(name='Zombie Island', trophy_ids=(5, 6, 7, 8))])
 
-    result = _split(game, [Pack(name='Zombie Island', trophy_ids=(5, 6), group_id='pp01'),
+    result = _split(game, [Pack(name='Zombie Island', trophy_ids=(5, 6), group_id='pp001'),
                            Pack(name='Moxxi', trophy_ids=(7, 8))])
 
-    assert result.group_ids == {'Zombie Island': 'pp01', 'Moxxi': 'pp02'}
-    assert [_groups(game)[t] for t in (5, 6, 7, 8)] == ['pp01', 'pp01', 'pp02', 'pp02']
+    assert result.group_ids == {'Zombie Island': 'pp001', 'Moxxi': 'pp002'}
+    assert [_groups(game)[t] for t in (5, 6, 7, 8)] == ['pp001', 'pp001', 'pp002', 'pp002']
 
 
 def test_a_trophy_left_out_goes_back_to_the_base_game():
     game, _ = _bioshock()
     _split(game)
 
-    result = _split(game, [Pack(name='Challenge Rooms', trophy_ids=(5, 6), group_id='pp01')])
+    result = _split(game, [Pack(name='Challenge Rooms', trophy_ids=(5, 6), group_id='pp001')])
 
     assert result.returned_to_base == [7]
     assert _groups(game)[7] == 'default'
@@ -196,10 +196,10 @@ def test_undoing_a_split_restores_the_list():
 
     result = _split(game, [])
 
-    assert result.removed_group_ids == ['pp01']
+    assert result.removed_group_ids == ['pp001']
     assert set(_groups(game).values()) == {'default'}
-    assert not TrophyGroup.objects.filter(game=game, trophy_group_id='pp01').exists()
-    assert not ConceptTrophyGroup.objects.filter(concept=game.concept, trophy_group_id='pp01').exists()
+    assert not TrophyGroup.objects.filter(game=game, trophy_group_id='pp001').exists()
+    assert not ConceptTrophyGroup.objects.filter(concept=game.concept, trophy_group_id='pp001').exists()
     game.refresh_from_db()
     assert game.trophy_groups_curated is False and game.has_trophy_groups is False
 
@@ -207,12 +207,12 @@ def test_undoing_a_split_restores_the_list():
 def test_a_pack_with_ratings_cannot_be_removed():
     game, _ = _bioshock()
     _split(game)
-    ctg = ConceptTrophyGroup.objects.get(concept=game.concept, trophy_group_id='pp01')
+    ctg = ConceptTrophyGroup.objects.get(concept=game.concept, trophy_group_id='pp001')
     UserConceptRatingFactory(concept=game.concept, concept_trophy_group=ctg)
 
     with pytest.raises(CuratedGroupError, match='ratings or reviews'):
         _split(game, [])
-    assert _groups(game)[5] == 'pp01'  # nothing half-applied
+    assert _groups(game)[5] == 'pp001'  # nothing half-applied
 
 
 def test_a_pack_another_version_still_has_can_be_removed_from_one_list():
@@ -222,16 +222,16 @@ def test_a_pack_another_version_still_has_can_be_removed_from_one_list():
     _split(us)
     _split(jp)
     UserConceptRatingFactory(concept=concept,
-                             concept_trophy_group=ConceptTrophyGroup.objects.get(concept=concept, trophy_group_id='pp01'))
+                             concept_trophy_group=ConceptTrophyGroup.objects.get(concept=concept, trophy_group_id='pp001'))
 
     _split(jp, [])
 
     assert set(_groups(jp).values()) == {'default'}
-    assert not TrophyGroup.objects.filter(game=jp, trophy_group_id='pp01').exists()
-    assert ConceptTrophyGroup.objects.filter(concept=concept, trophy_group_id='pp01').exists()  # US still has it
+    assert not TrophyGroup.objects.filter(game=jp, trophy_group_id='pp001').exists()
+    assert ConceptTrophyGroup.objects.filter(concept=concept, trophy_group_id='pp001').exists()  # US still has it
 
 
-def _ctg(game, gid='pp01'):
+def _ctg(game, gid='pp001'):
     return ConceptTrophyGroup.objects.get(concept=game.concept, trophy_group_id=gid)
 
 
@@ -252,7 +252,7 @@ def test_a_pack_a_badge_stage_counts_cannot_be_removed():
 
     with pytest.raises(CuratedGroupError, match='badge stage'):
         _split(game, [])
-    assert _groups(game)[5] == 'pp01'
+    assert _groups(game)[5] == 'pp001'
 
 
 def test_undoing_keeps_a_list_with_psns_own_dlc_grouped():
@@ -271,14 +271,14 @@ def test_a_new_pack_never_reuses_an_id_being_removed():
 
     result = _split(game, [Pack(name='New', trophy_ids=(5, 6, 7))])
 
-    assert result.group_ids == {'New': 'pp02'} and result.removed_group_ids == ['pp01']
+    assert result.group_ids == {'New': 'pp002'} and result.removed_group_ids == ['pp001']
 
 
 def test_renaming_a_pack_renames_its_concept_group():
     game, _ = _bioshock()
     _split(game)
 
-    _split(game, [Pack(name='The Challenge Rooms', trophy_ids=(5, 6, 7), group_id='pp01')])
+    _split(game, [Pack(name='The Challenge Rooms', trophy_ids=(5, 6, 7), group_id='pp001')])
 
     assert _ctg(game).display_name == 'The Challenge Rooms'
 
@@ -287,10 +287,10 @@ def test_an_edit_is_audited_with_its_before_state():
     game, _ = _bioshock()
     _split(game)
 
-    _split(game, [Pack(name='Rooms', trophy_ids=(5, 6, 7), group_id='pp01')])
+    _split(game, [Pack(name='Rooms', trophy_ids=(5, 6, 7), group_id='pp001')])
 
     latest = AdminAction.objects.filter(action='trophy_groups_curated').order_by('-id').first()
-    assert latest.changed == {'curated_groups': [{'pp01': 'Challenge Rooms'}, {'pp01': 'Rooms'}]}
+    assert latest.changed == {'curated_groups': [{'pp001': 'Challenge Rooms'}, {'pp001': 'Rooms'}]}
 
 
 def test_an_unobtainable_trophy_returned_to_the_base_game_is_reported():
@@ -298,7 +298,7 @@ def test_an_unobtainable_trophy_returned_to_the_base_game_is_reported():
     _split(game)
     Trophy.objects.filter(pk=trophies[7].pk).update(is_unobtainable=True)
 
-    result = _split(game, [Pack(name='Challenge Rooms', trophy_ids=(5, 6), group_id='pp01')])
+    result = _split(game, [Pack(name='Challenge Rooms', trophy_ids=(5, 6), group_id='pp001')])
 
     assert result.unobtainable_returned == [7]
 
@@ -307,7 +307,7 @@ def test_an_unobtainable_trophy_returned_to_the_base_game_is_reported():
 
 
 def test_a_pack_takes_the_id_another_version_gives_it():
-    # US split [Zombie Island, Moxxi]; JP split [Moxxi] alone. Numbered per list, JP's Moxxi would be pp01
+    # US split [Zombie Island, Moxxi]; JP split [Moxxi] alone. Numbered per list, JP's Moxxi would be pp001
     # and merge with US's Zombie Island in the concept group (ratings, stages, absorb all match by id).
     concept = ConceptFactory()
     us, _ = _bioshock('NPWR00352_00', concept=concept, dlc=(5, 6, 7, 8))
@@ -316,7 +316,7 @@ def test_a_pack_takes_the_id_another_version_gives_it():
 
     result = _split(jp, [Pack(name='moxxi', trophy_ids=(7, 8))])
 
-    assert result.group_ids == {'moxxi': 'pp02'}
+    assert result.group_ids == {'moxxi': 'pp002'}
 
 
 def test_a_new_pack_skips_ids_other_versions_use():
@@ -327,7 +327,79 @@ def test_a_new_pack_skips_ids_other_versions_use():
 
     result = _split(jp, [Pack(name='Something Else', trophy_ids=(5, 6, 7))])
 
-    assert result.group_ids == {'Something Else': 'pp02'}
+    assert result.group_ids == {'Something Else': 'pp002'}
+
+
+def test_each_id_is_one_pack_site_wide():
+    # A concept merge or a game moving concepts matches groups by id: two packs must never share one.
+    first, _ = _bioshock('NPWR00352_00')
+    other, _ = _bioshock('NPWR00745_00')  # an unrelated game
+
+    _split(first)
+    result = _split(other, [Pack(name='Trials of St. Lucia', trophy_ids=(5, 6, 7))])
+
+    assert result.group_ids == {'Trials of St. Lucia': 'pp002'}
+
+
+def test_a_list_with_no_concept_can_be_split():
+    game, _ = _bioshock()
+    Game.objects.filter(pk=game.pk).update(concept=None)
+    game.refresh_from_db()
+
+    assert _split(game).group_ids == {'Challenge Rooms': 'pp001'}
+    assert _groups(game)[5] == 'pp001'
+
+
+def test_a_siblings_id_this_list_gives_another_pack_is_not_reused():
+    concept = ConceptFactory()
+    us, _ = _bioshock('NPWR00352_00', concept=concept)
+    jp, _ = _bioshock('NPWR00607_00', concept=concept)
+    _split(us, [Pack(name='Rooms', trophy_ids=(5, 6, 7))])             # pp001 = Rooms on US
+    TrophyGroup.objects.create(game=jp, trophy_group_id='pp001', trophy_group_name='Other', created_at=LONG_AGO)
+    Trophy.objects.filter(game=jp, trophy_id=7).update(trophy_group_id='pp001')   # JP's pp001 is another pack
+
+    result = _split(jp, [Pack(name='Other', trophy_ids=(7,), group_id='pp001'), Pack(name='Rooms', trophy_ids=(5, 6))])
+
+    assert result.group_ids == {'Other': 'pp001', 'Rooms': 'pp002'}
+
+
+def test_running_out_of_ids_is_a_clean_refusal(monkeypatch):
+    from trophies.services import curated_group_service
+    monkeypatch.setattr(curated_group_service, 'MAX_CURATED_GROUPS', 2)
+    first, _ = _bioshock('NPWR00352_00')
+    other, _ = _bioshock('NPWR00745_00')
+    _split(first)   # pp001
+
+    with pytest.raises(CuratedGroupError, match='ids are in use'):
+        _split(other, [Pack(name='A', trophy_ids=(5,)), Pack(name='B', trophy_ids=(6,))])
+
+
+def test_a_name_is_compared_as_it_is_stored():
+    # TrophyGroup.save cleans names (trademark symbols out): re-typed with one, the pack is the same pack.
+    game, _ = _bioshock()
+    _split(game, [Pack(name='Rooms', trophy_ids=(5, 6, 7))])
+
+    out = _run('NPWR00352_00', '--pack', 'Rooms™=5-7', '--reason', REASON)
+
+    assert 'pp001  Rooms' in out
+    assert set(TrophyGroup.objects.filter(game=game).values_list('trophy_group_id', flat=True)) == {'default', 'pp001'}
+    with pytest.raises(CuratedGroupError, match='named'):
+        _split(game, [Pack(name='Rooms', trophy_ids=(5,)), Pack(name='Rooms™', trophy_ids=(6,))])
+
+
+def test_a_name_too_long_to_store_is_refused():
+    game, _ = _bioshock()
+
+    with pytest.raises(CuratedGroupError, match='characters'):
+        _split(game, [Pack(name='x' * 256, trophy_ids=(5,))])
+
+
+def test_undoing_a_list_that_was_never_split_is_refused():
+    game, _ = _bioshock()
+
+    with pytest.raises(CuratedGroupError, match='no curated groups'):
+        _split(game, [])
+    assert not AdminAction.objects.exists()
 
 
 # --- What a split refuses --------------------------------------------------------------------------------
@@ -341,7 +413,7 @@ def test_a_new_pack_skips_ids_other_versions_use():
     ([Pack(name='  ', trophy_ids=(5,))], 'needs a name'),
     ([Pack(name='Rooms', trophy_ids=())], 'no trophies'),
     ([Pack(name='Rooms', trophy_ids=(5,)), Pack(name='rooms', trophy_ids=(6,))], 'named'),
-    ([Pack(name='Rooms', trophy_ids=(5,), group_id='pp07')], 'not a curated group'),
+    ([Pack(name='Rooms', trophy_ids=(5,), group_id='pp007')], 'not a curated group'),
     ([Pack(name='Rooms', trophy_ids=(1, 2, 3, 4, 5, 6, 7))], 'Every base-game trophy'),
 ])
 def test_bad_splits_are_refused_before_anything_moves(packs, message):
@@ -407,14 +479,17 @@ def test_the_rebuild_clears_standings_the_split_made_stale():
 
     _split(game)
 
-    assert set(_progress(hunter, game)) == {'pp01'}
+    assert set(_progress(hunter, game)) == {'pp001'}
 
 
-def test_the_rebuild_covers_every_owner_not_just_one_who_syncs():
+def test_the_rebuild_covers_every_owner_not_just_one_who_syncs(monkeypatch):
     game, trophies = _bioshock()
     hunters = [_owner(game, trophies, earned_ids=(0, 1, 2, 3, 4)) for _ in range(3)]
     stray = ProfileTrophyGroupFactory(trophy_group=TrophyGroup.objects.get(game=game, trophy_group_id='default'),
                                       progress=40)  # a non-owner's leftover row for this list
+
+    from trophies.services import curated_group_service
+    monkeypatch.setattr(curated_group_service, 'STANDINGS_BATCH', 1)   # every owner its own batch
 
     assert rebuild_group_standings(game) == 3
     assert all(set(_progress(h, game)) == {'default'} for h in hunters)  # each owner rebuilt, none synced
@@ -441,7 +516,7 @@ def test_sync_never_moves_a_curated_lists_trophies_back():
     trophy, _ = PsnApiService.create_or_update_trophy_from_trophy_data(stale, _psn_trophy(5, trophy_name='Renamed'))
 
     trophy.refresh_from_db()
-    assert trophy.trophy_group_id == 'pp01'
+    assert trophy.trophy_group_id == 'pp001'
     assert trophy.trophy_name == 'Renamed'  # everything else still follows PSN
 
 
@@ -451,6 +526,18 @@ def test_sync_takes_psns_own_split_on_a_curated_list():
     _split(game)
 
     trophy, _ = PsnApiService.create_or_update_trophy_from_trophy_data(game, _psn_trophy(5, group_id='001'))
+
+    trophy.refresh_from_db()
+    assert trophy.trophy_group_id == '001'
+
+
+def test_sync_never_moves_a_trophy_back_to_the_base_group_of_a_curated_list():
+    game, trophies = _bioshock()
+    TrophyGroupFactory(game=game, trophy_group_id='001', created_at=LONG_AGO)
+    Trophy.objects.filter(pk=trophies[4].pk).update(trophy_group_id='001')
+    _split(game)
+
+    trophy, _ = PsnApiService.create_or_update_trophy_from_trophy_data(game, _psn_trophy(4, group_id='default'))
 
     trophy.refresh_from_db()
     assert trophy.trophy_group_id == '001'
@@ -476,8 +563,10 @@ def test_group_sync_never_resets_a_curated_lists_base_counts():
     stale = Game.objects.get(pk=game.pk)
     _split(game)
 
-    PsnApiService.create_or_update_trophy_groups_from_summary(stale, _summary('default', bronze=7, name='BioShock (PSN)'))
+    returned, _ = PsnApiService.create_or_update_trophy_groups_from_summary(
+        stale, _summary('default', bronze=7, name='BioShock (PSN)'))
 
+    assert returned.defined_trophies['bronze'] == 4  # the lock itself, not the recount after it
     base = TrophyGroup.objects.get(game=game, trophy_group_id='default')
     assert base.defined_trophies['bronze'] == 4  # not PSN's 7, which still counts the Challenge Rooms
     assert base.trophy_group_name == 'BioShock (PSN)'  # name and icon still follow PSN
@@ -583,7 +672,7 @@ def test_the_dlc_detector_ignores_curated_groups():
     # Counted as DLC, the detector rewrites every owner's PSN-weighted progress count-based.
     game, _ = _bioshock()
     _split(game)
-    TrophyGroup.objects.filter(game=game, trophy_group_id='pp01').update(created_at=timezone.now())  # not backdated
+    TrophyGroup.objects.filter(game=game, trophy_group_id='pp001').update(created_at=timezone.now())  # not backdated
     out = StringIO()
 
     call_command('detect_dlc_and_refresh', '--since', (timezone.now() - timedelta(days=1)).isoformat(),
@@ -604,7 +693,7 @@ def _recently_added_dlc():
 def test_recently_added_does_not_list_curated_groups_as_new_dlc():
     game, _ = _bioshock()
     _split(game)
-    TrophyGroup.objects.filter(game=game, trophy_group_id='pp01').update(created_at=timezone.now())
+    TrophyGroup.objects.filter(game=game, trophy_group_id='pp001').update(created_at=timezone.now())
     TrophyGroupFactory(game=game, trophy_group_id='001', created_at=timezone.now())
 
     assert _recently_added_dlc() == ['001']
@@ -655,7 +744,7 @@ def test_the_command_splits_every_version_named():
 
     out = _run('NPWR00352_00', 'NPWR00607_00', '--pack', 'Challenge Rooms=5-7', '--reason', REASON)
 
-    assert _groups(us)[5] == _groups(jp)[5] == 'pp01'
+    assert _groups(us)[5] == _groups(jp)[5] == 'pp001'
     assert out.count('Applied: BioShock') == 2
     assert AdminAction.objects.filter(action='trophy_groups_curated').count() == 2
 
@@ -665,7 +754,7 @@ def test_the_command_dry_run_saves_nothing():
 
     out = _run('NPWR00352_00', '--pack', 'Challenge Rooms=5-7', '--dry-run')
 
-    assert 'Would apply: BioShock' in out and 'pp01' in out
+    assert 'Would apply: BioShock' in out and 'pp001' in out
     assert _groups(game)[5] == 'default'
 
 
@@ -675,7 +764,7 @@ def test_the_command_keeps_a_packs_id_by_name_when_editing():
 
     _run('NPWR00352_00', '--pack', 'Moxxi=7-8', '--pack', 'zombie island=5-6', '--reason', REASON)
 
-    assert [_groups(game)[t] for t in (5, 6, 7, 8)] == ['pp01', 'pp01', 'pp02', 'pp02']
+    assert [_groups(game)[t] for t in (5, 6, 7, 8)] == ['pp001', 'pp001', 'pp002', 'pp002']
 
 
 def test_the_command_clear_undoes_a_split():

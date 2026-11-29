@@ -14,7 +14,7 @@ Examples:
 
 from django.core.management.base import BaseCommand, CommandError
 
-from trophies.models import Game, Trophy, TrophyGroup
+from trophies.models import Game, Trophy, TrophyGroup, clean_title_field
 from trophies.services.curated_group_service import CuratedGroupError, Pack, apply_split, preview_split
 from trophies.util_modules.curated_groups import curated_q
 
@@ -89,15 +89,16 @@ class Command(BaseCommand):
         (and the concept group's ratings) rather than minting a new one."""
         existing = {g.trophy_group_name.casefold(): g.trophy_group_id
                     for g in TrophyGroup.objects.filter(game=game).filter(curated_q())}
-        return [Pack(name=name, trophy_ids=ids, group_id=existing.get(name.casefold())) for name, ids in specs]
+        return [Pack(name=name, trophy_ids=ids, group_id=existing.get(clean_title_field(name).casefold()))
+                for name, ids in specs]
 
     def _report(self, game, packs, result, *, dry_run):
         names = dict(Trophy.objects.filter(game=game).values_list('trophy_id', 'trophy_name'))
         verb = 'Would apply' if dry_run else 'Applied'
         self.stdout.write(self.style.SUCCESS(f'\n{verb}: {game.title_name} ({game.np_communication_id})'))
         for pack in packs:
-            gid = result.group_ids[pack.name.strip()]
-            self.stdout.write(f'  {gid}  {pack.name.strip()}: {len(pack.trophy_ids)} trophies')
+            gid = result.group_ids[clean_title_field(pack.name.strip())]
+            self.stdout.write(f'  {gid}  {clean_title_field(pack.name.strip())}: {len(pack.trophy_ids)} trophies')
             for trophy_id in pack.trophy_ids:
                 self.stdout.write(f'        {trophy_id:>4}  {names.get(trophy_id, "?")}')
         if result.returned_to_base:
