@@ -571,16 +571,19 @@ def test_the_series_is_drawn_by_a_main_edition(crash):
     assert crash['series'].representative_group_badge == crash['mainline']
 
 
-def test_no_surface_names_a_badge_by_its_platform_group():
-    """Every curated badge would read "Curated". A badge is told apart by `GroupBadge.label` and `.key`."""
-    allowed = {
+@pytest.mark.parametrize('pattern, allowed', [
+    (r'platform_group\.(name|key)\b', {                # read off a badge
         'trophies/models.py',                          # where `label` and `key` are made
-        # About the platform group itself: per-edition tallies, filters and order.
-        'trophies/services/collection_service.py', 'trophies/services/badge_list_service.py',
-        'trophies/services/badge_xp.py', 'trophies/views/badge_views.py',
-    }
+        'trophies/services/collection_service.py',     # its per-edition tallies
+    }),
+    (r'platform_group__(name|key)', {                  # in a query: filters, tallies and order by platform group
+        'trophies/services/badge_list_service.py', 'trophies/services/badge_xp.py', 'trophies/views/badge_views.py',
+    }),
+])
+def test_no_surface_names_a_badge_by_its_platform_group(pattern, allowed):
+    """Every curated badge would read "Curated". A badge is told apart by `GroupBadge.label` and `.key`."""
     found = {rel for path, rel in source_files(suffixes={'.py', '.html'}, skip_dirs=('migrations', 'tests'))
-             if re.search(r'platform_group(\.|__)(name|key)(\b|__)', path.read_text(encoding='utf-8'))}
+             if re.search(pattern, path.read_text(encoding='utf-8'))}
     assert found == allowed
 
 

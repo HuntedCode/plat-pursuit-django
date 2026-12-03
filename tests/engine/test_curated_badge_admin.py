@@ -145,7 +145,8 @@ def test_a_live_badge_that_lost_its_stages_never_blocks_other_edits(owner, serie
         'form-TOTAL_FORMS': 2, 'form-INITIAL_FORMS': 2, '_save': 'Save', 'form-0-id': hollow.pk,
         'form-0-is_live': 'on', 'form-1-id': other.pk, 'form-1-is_live': 'on'})
     assert response.status_code == 302
-    owner.post(listing, {'action': 'mark_live', '_selected_action': [hollow.pk]})
+    response = owner.post(listing, {'action': 'mark_live', '_selected_action': [hollow.pk]}, follow=True)
+    assert 'Left hidden' not in response.content.decode()           # it is live already: nothing to refuse
     assert GroupBadge.objects.filter(is_curated=True, is_live=True).count() == 2
 
 

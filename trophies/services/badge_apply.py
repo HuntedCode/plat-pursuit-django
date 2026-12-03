@@ -219,13 +219,14 @@ def _plan_with_catalog(profile, catalog):
     return diff(desired, current), desired
 
 
-def plan(profile, group_badges=None):
+def plan(profile, group_badges=None, catalog=None):
     """Evaluate + diff WITHOUT writing (no XP recompute either). Returns (changes, gb_map). Public so a
-    --dry-run runner can preview what apply would do."""
-    group_badges = resolve_group_badges(group_badges)
+    --dry-run runner can preview what apply would do. A runner over many profiles passes one `catalog` for all of
+    them (it decides the badges), as `evaluate_and_apply_batch` takes one."""
+    group_badges = catalog['group_badges'] if catalog else resolve_group_badges(group_badges)
     if not group_badges:
         return [], {}
-    catalog = build_catalog(group_badges)
+    catalog = catalog or build_catalog(group_badges)
     gb_map = {gb.id: gb for gb in group_badges}
     changes, _ = _plan_with_catalog(profile, catalog)
     return changes, gb_map

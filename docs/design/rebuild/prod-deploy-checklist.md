@@ -1784,25 +1784,40 @@ rebuilds in that window keep labels as they are rather than improving them. That
       (`<slug>`, deleting `<slug>-fr`):
       1. **The curated badge.** On the series' admin page: every current stage picked, the series' CURRENT title on it,
          live. Then `evaluate_badges --series <slug>`. It asks for every stage on every platform, so a hunter who holds
-         only Ultra HD or only Legacy HD gets it only if they cleared the other one's stages too. Where the two ask
-         for different stages and those hunters should keep something, make one curated badge per edition's stages,
-         each giving the title.
+         only Ultra HD or only Legacy HD gets it only if they cleared the other one's stages too. Compare its "earned
+         count" with the two editions'. Much lower: they ask for different stages, and the hunters between the two
+         lose their badge and title below. To keep them, make one curated badge per edition's stages instead, each
+         giving the title, and evaluate again. **Settle this here.** From step 2 on, any hunter who syncs is judged by
+         the new stages, and a title given back later comes back not worn and dated that day.
       2. **The stages.** Set the franchise on the series, `generate_badge_stages <slug> --append --dry-run`, then for
          real. The generator copies nothing from the `-fr` badge, so compare the two stage lists by eye and set by
          hand what it cannot know: bonus stages, trophy groups (DLC) and episodic bundles.
       3. **The editions.** `convert_series_to_groups <slug>` adds a hidden edition for a platform the new stages reach
          (an `-fr` Legacy HD the series never had). Make it live.
-      4. **Look before it counts.** `evaluate_badges --series <slug> --dry-run` and read every `revoke`. Those hunters
-         lose that edition, and the title unless the curated badge gives it to them. Too many: go back to step 1.
+      4. **Check the stages.** `evaluate_badges --series <slug> --dry-run` lists who would gain and lose each edition. A
+         `revoke` is a hunter who has not done the new stages. Far more than expected usually means a stage that should
+         be a bonus one is required: fix it and look again.
       5. `evaluate_badges --series <slug>`.
       6. **The title for Ultra HD and Legacy HD,** if they are to give a new one: change it on the series now, then
-         `sync_series_titles --series <slug>`, which gives it to the hunters who already hold an edition.
+         `sync_series_titles --series <slug>`, which gives it to the hunters who already hold an edition. They keep the
+         old title too. Those still without the curated badge show as "orphaned" in that command from then on: that is
+         expected, so never run it with `--prune` unless the old title is meant to be taken from them.
       7. `delete_badge <slug>-fr --replaced-by <slug>`. It shows, per edition, how many holders would lack it on the
          kept series: near 0 means the stages match. Then again with `--confirm`.
 
-      For a pair kept on the Franchise row (`spider-man`, `red-dead`, and `final-fantasy-vii` into `final-fantasy`),
-      the stages are already there: make the curated badge on the kept series from the stages the Series badge had,
-      give it that badge's title and art, live, `evaluate_badges --series <kept>`, then step 7 with
-      `delete_badge <series badge> --replaced-by <kept>`. Final Fantasy's own pair goes first, so its stages exist.
+      **For a pair kept on the Franchise row** (`spider-man` over `marvels-spider-man`, `red-dead` over
+      `red-dead-redemption`, and `final-fantasy-vii` into `final-fantasy`, after Final Fantasy's own pair):
+      1. Compare the two stage lists first. A stage that is a bonus stage, a bundle or a trophy group on the Series badge
+         must be the same on the kept one, or the curated badge is harder than the badge it replaces.
+      2. On the kept series, make the curated badge from the stages the Series badge had, with that badge's title, live.
+         `evaluate_badges --series <kept>`. The same warning as above: one badge asks for both editions' stages, so
+         compare its earned count with the Series badge's, and make one per edition's stages if it is much lower.
+      3. `delete_badge <series badge> --replaced-by <kept>`. Here "lack Ultra HD" is high by design, since the kept Ultra
+         HD asks for the whole franchise. Read "hold no badge at all" and the title's "lose it": those are the hunters
+         left with nothing. Then again with `--confirm`.
 
-      After the last pair: `evaluate_badges --all`, then `sync_series_titles --dry-run`.
+      If a delete is refused because the kept series shows the other one's artwork, put the image, the holo image and
+      "funded by" on the kept series itself, clear its "Shared artwork", and run it again.
+
+      After the last pair: `evaluate_badges --all`, then `sync_series_titles --dry-run` to see what is left (not
+      `--prune`, see step 6).
