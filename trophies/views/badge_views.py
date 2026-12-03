@@ -34,7 +34,7 @@ from django.core.exceptions import ObjectDoesNotExist
 from django.core.paginator import Paginator
 from django.db.models import Q, F, Exists, OuterRef, Count, Sum
 from django.db.models.functions import Lower
-from django.http import Http404, HttpResponseRedirect, HttpResponseNotFound, JsonResponse
+from django.http import Http404, HttpResponseNotFound, HttpResponsePermanentRedirect, HttpResponseRedirect, JsonResponse
 from urllib.parse import urlencode
 from django.shortcuts import get_object_or_404, render
 from django.urls import reverse_lazy, reverse
@@ -533,6 +533,19 @@ class BadgeDetailView(DetailView):
             return HttpResponseRedirect(f'{canonical}?{urlencode(params)}{suffix}')
         return super().dispatch(request, *args, **kwargs)
 
+    def get(self, request, *args, **kwargs):
+        try:
+            return super().get(request, *args, **kwargs)
+        except Http404:
+            # A series merged into another (`delete_badge --replaced-by`): its old links, and anything that indexed
+            # them, go to the one that took its place.
+            successor = BadgeSeries.objects.live().filter(former_slugs__contains=[kwargs['series_slug']]).first()
+            if successor is None:
+                raise
+            url = reverse(request.resolver_match.view_name, kwargs={**kwargs, 'series_slug': successor.series_slug})
+            query = request.META.get('QUERY_STRING', '')
+            return HttpResponsePermanentRedirect(f'{url}?{query}' if query else url)
+
     def get_object(self, queryset=None):
         series = get_object_or_404(
             BadgeSeries.objects.select_related(
@@ -571,7 +584,7 @@ class BadgeDetailView(DetailView):
 
         # Deep-link the platform-group tab: the list page's medallions/cells link to ?group=<key> so a click
         # lands on that edition directly. Validate against the series' live groups; default to the first.
-        group_keys = [gv.platform_group.key for gv in detail.groups]
+        group_keys = [gv.group_badge.key for gv in detail.groups]
         requested = self.request.GET.get('group')
         context['active_group_key'] = requested if requested in group_keys else (group_keys[0] if group_keys else None)
 
@@ -735,14 +748,15 @@ class BadgeRanksPanelView(View):
         A single-edition series gets an EMPTY map rather than one option: a picker with one choice plus
         "all editions" is two ways to see the same hunters, which is a control that cannot do anything.
         """
+        # Main editions only: a curated badge pays nothing per stage, so it has no board of its own to slice.
         groups = list(
-            series.group_badges.filter(is_live=True)
+            series.group_badges.filter(is_live=True, is_curated=False)
             .select_related('platform_group')
             .order_by('platform_group__sort_order', 'platform_group__name')
         )
         if len(groups) < 2:
             return {}
-        return {g.platform_group.key: {'name': g.platform_group.name} for g in groups}
+        return {g.key: {'name': g.label} for g in groups}
 
     @staticmethod
     def _edition(request, editions):

@@ -653,7 +653,7 @@ def _desired_for(profile, gb, cleared, gating):
     return {gb.id: SimpleNamespace(
         base_earned=cleared >= gating, holo=False, earned_date=None,
         base_satisfied_count=cleared, gating_count=gating, stages=[],
-        xp_stage_count=cleared,
+        xp_stage_count=cleared, curated=False,
     )}
 
 

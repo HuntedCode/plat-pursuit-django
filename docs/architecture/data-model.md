@@ -102,6 +102,9 @@ shared visual identity every medallion of that edition draws with (`medallion_sh
 Key fields: `key` (unique), `name`, `platforms` (ArrayField of PSN `title_platform` values),
 `exclude_delisted` (Ultra HD counts delisting; Legacy HD does not), `sort_order`, `is_active`.
 
+One seeded row is not an edition: `curated` (`PlatformGroup.CURATED_KEY`, inactive), which gives every curated badge
+its medallion look and the platforms its pages name. A platform added to an edition goes on this row too.
+
 #### BadgeSeries
 The abstract series-level definition, one row per `series_slug`. Holds the shared identity and the
 DEFAULTS each edition inherits. **No `is_live` and no `tier`** -- liveness is per-edition. "Series with a
@@ -116,10 +119,19 @@ Key relationships:
 - `franchise` / `collection` FK to `Franchise`, `developer` FK to `Company` (drives the coverage audit)
 - `submitted_by` FK to `Profile` (credited on `user` badges; their avatar is the art fallback)
 - `funded_by` FK to `Profile` (donor credited for the artwork -- what the fundraiser writes)
-- `title` FK to `Title` (granted on earning ANY edition of the series)
+- `title` FK to `Title` (granted on earning ANY main edition of the series, never by a curated badge)
+
+`former_slugs`: the slugs of deleted series this one replaced (`delete_badge --replaced-by`); their badge page links
+redirect here.
 
 #### GroupBadge
-**The earnable thing**: one row per (`BadgeSeries` x `PlatformGroup`), `unique_together`.
+**The earnable thing**, of two kinds. A **main edition** is one row per (`BadgeSeries` x `PlatformGroup`). A
+**curated badge** (`is_curated`) is hand-made over some of the series' stages: `name`, `stages` (M2M to `Stage`) and
+an optional `title` of its own. See [badge-system.md](badge-system.md#curated-badges-owner-2026-12).
+
+`key` says which badge of the series a row is (`ultra-hd`, `mainline`): unique per series, filled by `save()` and
+never changed after. Read `key` and the `label` property, not the platform group's key and name, which every
+curated badge of a series shares.
 
 Key fields: `is_live` (default False -- hidden until released) and the engine-owned denorms
 `earned_count`, `required_stages`, `rarity_pct`, `rarity_rank`, `rarity_class`.

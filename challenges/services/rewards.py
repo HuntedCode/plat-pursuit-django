@@ -79,7 +79,7 @@ XP_SOURCE = 'challenge'
 #: correctness requirement rather than a style one: `UserTitle.unique_together` is `(profile, title)` with
 #: NO `source_type`, so `Title.objects.get_or_create(name=...)` against a name some other system already
 #: owns hands back THAT row, and the grant silently attaches a hunter to a badge title they did not earn.
-#: `badge_adapters.grant_series_title` carries the scar from the one time this happened.
+#: `badge_adapters.grant_badge_title` carries the scar from the one time this happened.
 #: `test_challenge_rewards` proves the grant NOTICES a collision rather than reporting a false success;
 #: whether these names are free in PROD data is a question only prod can answer, and was asked there.
 TITLE_NAMES = {
@@ -736,7 +736,7 @@ def grant_completion_title(challenge):
     IT ALSO NOTICES A COLLISION RATHER THAN CELEBRATING IT. `UserTitle.unique_together` carries no
     `source_type`, so if a hunter already holds a title of this name from another system, `get_or_create`
     hands that row back and every caller reads a successful grant. That is the failure
-    `badge_adapters.grant_series_title` carries the scar from, and the only honest thing to do about it
+    `badge_adapters.grant_badge_title` carries the scar from, and the only honest thing to do about it
     here is say so loudly: the row is left exactly as it is (it is not ours to re-point) and the mismatch
     is logged as an error, because it means one of our four names has been taken by something else.
 
@@ -817,7 +817,7 @@ def _ensure_title(challenge, name):
     THE PART BOTH GRANT PATHS SHARE, and only that part. `UserTitle.unique_together` carries no
     `source_type`, so if a hunter already holds a title of this name from another system, `get_or_create`
     hands that row back and a naive caller reads a successful grant -- the failure
-    `badge_adapters.grant_series_title` carries the scar from. The row is left exactly as it is (it is not
+    `badge_adapters.grant_badge_title` carries the scar from. The row is left exactly as it is (it is not
     ours to re-point) and the mismatch is logged as an error, because it means one of our names has been
     taken by something else.
 

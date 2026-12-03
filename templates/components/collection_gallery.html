@@ -96,7 +96,7 @@ collection-gallery.css, wired by collection.js (initGallery).
     <div class="pp-gallery__grid" data-gallery-grid>
         {% for badge in list_badges %}
         <a class="pp-gallery__card" data-gallery-cell data-tier="{{ badge.tier }}"
-           data-edition="{{ badge.group_key }}"
+           data-edition="{{ badge.edition_key }}"
            data-state="{{ badge.state }}"
            data-theme="{{ badge.theme|slugify }}"
            data-series="{{ badge.series_name|lower }}"

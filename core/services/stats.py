@@ -65,9 +65,9 @@ def compute_community_stats():
         stages__series_slug__isnull=False
     ).distinct().count()
 
-    # Badges held across all hunters. Editions do NOT overlap (a group badge belongs to exactly one
-    # platform group), so a flat row count is the honest total -- no per-user DISTINCT needed, unlike the
-    # legacy tier model where four tiers of one series had to collapse to one.
+    # Badges held across all hunters. One row is one badge earned (an edition, or a curated badge), so a flat
+    # row count is the honest total -- no per-user DISTINCT needed, unlike the legacy tier model where four
+    # tiers of one series had to collapse to one.
     #
     # `weekly` reads created_at (when WE awarded it), NOT earned_at (when the hunter finished the games).
     # The legacy column meant award time, so repointing onto `earned_at` silently changed the question:
@@ -100,17 +100,19 @@ def compute_community_stats():
     # catalog, which is far too heavy for an hourly cron. A stage that reaches no game in an edition is
     # over-counted here. The legacy figure approximated too (it trusted `required_stages`), and this
     # is a headline ribbon number, not an accounting figure.
-    live_groups_by_series = dict(
+    #
+    # A CURATED badge adds its finishing bonus and no stages: the main editions already pay for those.
+    live_groups = list(
         GroupBadge.objects.filter(is_live=True)
         .values('series__series_slug')
-        .annotate(n=Count('id'))
-        .values_list('series__series_slug', 'n')
+        .annotate(editions=Count('id', filter=Q(is_curated=False)), badges=Count('id'))
+        .values_list('series__series_slug', 'editions', 'badges')
     )
     # Both dicts are keyed by series and bounded by CATALOG size (hundreds), never by user data, so this
     # loop is not the profile-scoped Python aggregation the performance rule forbids.
     badge_earnable_xp = sum(
-        editions * (stages_by_series.get(slug, 0) * XP_PER_STAGE + XP_BADGE_COMPLETION_BONUS)
-        for slug, editions in live_groups_by_series.items()
+        editions * stages_by_series.get(slug, 0) * XP_PER_STAGE + badges * XP_BADGE_COMPLETION_BONUS
+        for slug, editions, badges in live_groups
     )
 
     return {

@@ -23,7 +23,7 @@ import json
 import logging
 
 from django.core.cache import cache
-from django.db.models import Case, IntegerField, Prefetch, Subquery, Value, When
+from django.db.models import Case, IntegerField, Prefetch, Q, Subquery, Value, When
 from django.db.models.functions import Lower
 from django.urls import reverse
 from django.utils import timezone
@@ -242,6 +242,7 @@ class ConceptContextMixin:
         engine uses: title_platform overlaps the group's platforms --
         badge_detail_service._group_journey), so show exactly those editions: usually one per
         series, both for a cross-generation game. Each links to its edition tab (?group=<key>).
+        A curated badge is shown only when the game is on one of the stages PICKED for it.
         build_list_cards gives the SAME whale-safe showcase frame the badge list uses.
         """
         if not game.concept:
@@ -252,17 +253,20 @@ class ConceptContextMixin:
         # Every membership path (`stage_has_concept_q`): a direct member, a bundle member, or the list
         # holding a trophy-group member (a collection's DLC group counts toward its own game's badge).
         from trophies.services.stage_membership import stage_has_concept_q
-        series_slugs = (
+        stages = (
             Stage.objects.filter(stage_has_concept_q([game.concept_id]))
             .exclude(series_slug__isnull=True).exclude(series_slug='')
-            .values_list('series_slug', flat=True).distinct()
         )
+        series_slugs = stages.values_list('series_slug', flat=True).distinct()
+        picked_for = GroupBadge.stages.through.objects.filter(
+            stage_id__in=Subquery(stages.order_by().values('pk'))).values('groupbadge_id')
         game_platforms = set(game.title_platform or [])
         badges = []
         if game_platforms:
             gbs = [
                 gb for gb in (
                     GroupBadge.objects.filter(series__series_slug__in=Subquery(series_slugs), is_live=True)
+                    .filter(Q(is_curated=False) | Q(pk__in=picked_for))
                     .select_related('series', 'series__artwork_source', 'series__franchise', 'series__collection', 'series__developer',
                                     'series__submitted_by', 'platform_group')
                     .order_by('series__name', 'platform_group__sort_order', 'id')
@@ -275,8 +279,8 @@ class ConceptContextMixin:
                     'series_slug': c['series'].series_slug,
                     'name': c['series'].name,
                     'type_display': c['series'].get_badge_type_display(),
-                    'group_key': c['platform_group'].key,
-                    'group_name': c['platform_group'].name,
+                    'group_key': c['group_badge'].key,
+                    'group_name': c['group_badge'].label,
                 }
                 for c in build_list_cards(gbs, None)
             ]

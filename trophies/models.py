@@ -10,6 +10,7 @@ from django.core.validators import RegexValidator, MinValueValidator, MaxValueVa
 from django.db import transaction
 from django.db.models import Count, F, IntegerField, Max, Min, OuterRef, Q, Subquery
 from django.db.models.functions import Cast, Coalesce, Substr
+from django.utils.text import slugify
 import logging
 
 logger = logging.getLogger("psn_api")
@@ -1240,7 +1241,6 @@ class Concept(models.Model):
         if self.unified_title:
             self.unified_title = clean_title_field(self.unified_title)
         if not self.slug and self.unified_title:
-            from django.utils.text import slugify
             base_slug = slugify(self.unified_title)[:280]
             if not base_slug:
                 base_slug = f"concept-{self.concept_id}"
@@ -3453,7 +3453,13 @@ class PlatformGroup(models.Model):
     """A backward-compatibility platform grouping that a series' games route into (e.g. Legacy HD = PS3/Vita,
     Ultra HD = PS4/PS5). Each group is its own earnable badge per series. The group owns the shared medallion
     look (shape + backing + background) across every series, plus the delisted policy. Config-driven/extensible:
-    adding a group (e.g. a future PS6 tier) is a row, not a schema change."""
+    adding a group (e.g. a future PS6 tier) is a row, not a schema change.
+
+    One seeded row is not an edition: CURATED_KEY, which every curated badge points at for its medallion's look.
+    It is inactive, so everything that offers or creates editions (they read `is_active=True`) passes over it. Its
+    `platforms` are what pages say a curated badge covers: a platform added to an edition goes on it too."""
+    CURATED_KEY = 'curated'
+
     key = models.SlugField(max_length=40, unique=True, help_text="Stable key, e.g. 'legacy-hd', 'ultra-hd'.")
     name = models.CharField(max_length=60, help_text="Display name, e.g. 'Legacy HD'.")
     platforms = ArrayField(
@@ -3478,6 +3484,14 @@ class PlatformGroup(models.Model):
 
     def __str__(self):
         return self.name
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+
+        super().clean()
+        if self.key == self.CURATED_KEY and self.is_active:
+            raise ValidationError("The 'curated' row only holds the look of curated badges. It is not an edition, "
+                                  "so it must stay inactive.")
 
     def matches_platforms(self, title_platform):
         """True if a Game's title_platform list intersects this group's platforms."""
@@ -3520,12 +3534,17 @@ class BadgeSeries(models.Model):
     submitted_by = models.ForeignKey('Profile', on_delete=models.SET_NULL, null=True, blank=True, related_name='submitted_badge_series', help_text="Credited submitter for 'user' badges; also the source of the badge art (their avatar) when no image is set.")
 
     # Series-level defaults (each overrideable per GroupBadge).
-    title = models.ForeignKey('Title', on_delete=models.SET_NULL, null=True, blank=True, related_name='badge_series', help_text="One title per series; granted when the profile earns ANY of the series' group badges.")
+    title = models.ForeignKey('Title', on_delete=models.SET_NULL, null=True, blank=True, related_name='badge_series', help_text="Given for earning ANY of the series' main editions (Legacy HD, Ultra HD). A curated badge gives its own title, or none.")
     badge_image = models.ImageField(upload_to='badges/series/', null=True, blank=True, help_text="Default subject artwork for the series (sits on the group background).")
     holo_badge_image = models.ImageField(upload_to='badges/series/', null=True, blank=True, help_text="Default upgraded subject artwork shown when a badge is holo.")
     # The 512px WebP display copy of badge_image (trophies/services/badge_thumbs.py). Written by save(), never by hand.
     badge_thumb = models.ImageField(upload_to='badges/thumbs/', blank=True, default='', editable=False)
     funded_by = models.ForeignKey('Profile', on_delete=models.SET_NULL, null=True, blank=True, related_name='funded_badge_series', help_text="Donor credited for the default artwork.")
+    former_slugs = ArrayField(
+        models.SlugField(max_length=100), default=list, blank=True,
+        help_text="Slugs of deleted series this one replaced. Their old badge links redirect here. Written by "
+                  "`delete_badge --replaced-by`.",
+    )
     artwork_source = models.ForeignKey(
         'self', on_delete=models.SET_NULL, null=True, blank=True, related_name='artwork_dependents',
         help_text=(
@@ -3646,7 +3665,8 @@ class BadgeSeries(models.Model):
         duplicated again.
 
         Prefers a LIVE edition in the group's own display order, then any edition, then None for a series
-        whose editions have not been created yet.
+        whose editions have not been created yet. A curated badge only stands in when no main edition is live: it
+        covers part of the series, and it may carry art of its own.
 
         Sorts in PYTHON off `group_badges.all()` deliberately. A `.filter()` or `.order_by()` on a
         related manager bypasses `_prefetched_objects_cache` and issues a fresh query, so the obvious
@@ -3655,7 +3675,7 @@ class BadgeSeries(models.Model):
         """
         def order(gb):
             pg = gb.platform_group
-            return (pg.sort_order, pg.name)
+            return (gb.is_curated, pg.sort_order, pg.name, gb.id or 0)
 
         editions = sorted(self.group_badges.all(), key=order)
         if not editions:
@@ -3664,13 +3684,31 @@ class BadgeSeries(models.Model):
 
 
 class GroupBadge(models.Model):
-    """The earnable per-group badge: one row per (BadgeSeries x PlatformGroup). Carries group-specific state and
-    denorm, plus optional overrides of the series defaults (art + funder). No `tier` field."""
+    """One earnable badge of a series. Two kinds share this model, its holds and its whole earn lifecycle:
+
+    - A MAIN EDITION (Legacy HD, Ultra HD): one per (BadgeSeries x PlatformGroup), over every stage of the series
+      its platforms cover.
+    - A CURATED badge (`is_curated`): staff pick which of the series' stages it covers and name it ("Mainline").
+      One badge across every platform. It pays no points per stage (the main editions already pay for those),
+      only the flat finishing bonus, and never counts toward Full Set or Series Master. Its `platform_group` is
+      the inactive 'curated' row (`PlatformGroup.CURATED_KEY`), which only supplies the medallion's look.
+
+    Read `key` and `label`, never `platform_group.key` / `.name`, to tell a series' badges apart: every curated
+    badge of a series shares one platform group. Carries denorm plus optional overrides of the series defaults."""
     RARITY_CLASSES = [('common', 'Common'), ('uncommon', 'Uncommon'), ('rare', 'Rare'), ('mythic', 'Mythic')]
 
     series = models.ForeignKey(BadgeSeries, on_delete=models.CASCADE, related_name='group_badges')
     platform_group = models.ForeignKey(PlatformGroup, on_delete=models.PROTECT, related_name='group_badges')
     is_live = models.BooleanField(default=False, help_text="Hidden until released. Dormant grouping badges stay False until the cutover flip.")
+    # Stored, not derived: progress maps (`SeriesBadgeStanding.group_progress`) and `?group=` links are keyed on
+    # it, so it is set once and a rename never moves it. `save()` fills it.
+    key = models.SlugField(max_length=60, editable=False, help_text="Which badge of the series this is: the platform group's key, or the curated badge's slugified name. Set once.")
+
+    # Curated badges only.
+    is_curated = models.BooleanField(default=False, editable=False, help_text="A hand-picked badge over some of the series' stages, across every platform.")
+    name = models.CharField(max_length=60, blank=True, default='', help_text="Curated badges only: what it is called inside its series, e.g. 'Mainline'.")
+    stages = models.ManyToManyField('Stage', blank=True, related_name='curated_badges', help_text="Curated badges only: the stages it asks for. None picked means it cannot be earned.")
+    title = models.ForeignKey('Title', on_delete=models.SET_NULL, null=True, blank=True, related_name='curated_group_badges', help_text="Curated badges only: the title earning it gives. Blank gives none; the series title comes from its main editions only.")
 
     # Per-group denormalization (owned by the evaluator's apply() step, not signals).
     earned_count = models.PositiveIntegerField(default=0, help_text="Active earners (status='earned'). Rarity uses the same count.")
@@ -3690,14 +3728,34 @@ class GroupBadge(models.Model):
 
     class Meta:
         ordering = ['series', 'platform_group']
-        unique_together = ['series', 'platform_group']
         indexes = [
             models.Index(fields=['series', 'platform_group'], name='groupbadge_series_group_idx'),
             models.Index(fields=['is_live'], name='groupbadge_is_live_idx'),
         ]
+        constraints = [
+            models.UniqueConstraint(fields=['series', 'platform_group'], condition=Q(is_curated=False),
+                                    name='groupbadge_one_per_edition'),
+            models.UniqueConstraint(fields=['series', 'key'], name='groupbadge_key_once_per_series'),
+            models.CheckConstraint(condition=Q(is_curated=False) | ~Q(name=''), name='groupbadge_curated_is_named'),
+        ]
 
     def __str__(self):
-        return f"{self.series.name} - {self.platform_group.name}"
+        return f"{self.series.name} - {self.label}"
+
+    @property
+    def label(self):
+        """What this badge is called inside its series: 'Ultra HD', or a curated badge's own name."""
+        return self.name if self.is_curated else self.platform_group.name
+
+    @property
+    def granted_title(self):
+        """The title earning this badge gives, or None. A main edition gives its series' title; a curated badge
+        gives its own or none, never the series'."""
+        return self.title if self.is_curated else self.series.title
+
+    @property
+    def granted_title_id(self):
+        return self.title_id if self.is_curated else self.series.title_id
 
     @classmethod
     def from_db(cls, db, field_names, values):
@@ -3709,6 +3767,8 @@ class GroupBadge(models.Model):
     def save(self, *args, **kwargs):
         # The display copy of the override art (trophies/services/badge_thumbs.py): re-rendered only when it changed.
         from trophies.services.badge_thumbs import art_changed, sync_thumb
+        if not self.key:
+            self.key = self.curated_key(self.name) if self.is_curated else self.platform_group.key
         update_fields = kwargs.get('update_fields')
         if update_fields is not None and 'badge_image_override' not in update_fields:
             return super().save(*args, **kwargs)     # the art was not written, so neither is its copy
@@ -3716,6 +3776,18 @@ class GroupBadge(models.Model):
         super().save(*args, **kwargs)
         sync_thumb(self, 'badge_image_override', 'badge_override_thumb', render=changed)
         self._loaded_badge_image_override = self.badge_image_override.name or ''
+
+    @staticmethod
+    def stages_make_a_badge(stages):
+        """Can a curated badge over these stages be earned at all? A bonus stage is never required, so it takes at
+        least one other. Asked by every way staff have of making one live."""
+        return any(not stage.is_bonus for stage in stages)
+
+    @classmethod
+    def curated_key(cls, name):
+        """The key a curated badge called `name` gets. Empty when the name holds nothing a slug can (the admin
+        form refuses it)."""
+        return slugify(name)[:cls._meta.get_field('key').max_length]
 
     def _artwork_origin(self):
         """(series_holding_the_art, is_borrowed) for the MAIN subject image, shared by the properties
@@ -4242,9 +4314,10 @@ class ProfileEditionStanding(models.Model):
       engine's rule is platform INTERSECTION. So the same playthrough can advance a hunter in two editions
       at once, and can earn them the same series' badge twice.
 
-      BADGES do not. A `GroupBadge` belongs to exactly ONE `PlatformGroup`, so every row here partitions
+      BADGES do not. A main edition belongs to exactly ONE `PlatformGroup`, so every row here partitions
       cleanly: `badges_held` and `total_xp` across a profile's editions SUM to the ProfileBadgeStanding
-      row. `badge_xp.badges_held_counts` states the same rule from the write side.
+      row, less its curated badges and their bonuses, which are in no edition. `badge_xp.badges_held_counts`
+      states the same rule from the write side.
 
     This docstring previously claimed the opposite ("per-edition figures do not sum to the all-editions
     row"), describing per-edition TROPHY columns that no longer exist. Left standing beside the current
@@ -4522,11 +4595,12 @@ class ProfileRarityStanding(models.Model):
 class SeriesBadgeStanding(models.Model):
     """Sealed per-(profile, series) standing -- backs the per-series XP + progress ("chasers") leaderboards and a
     profile's per-series breakdown. Recomputed from scratch on every evaluation; a row exists only while the
-    profile has progress in the series. progress_bp is the furthest-along fraction (basis points, 0-10000) over
-    the series' group badges; stages_cleared/total describe that best group for display.
+    profile has points or progress in the series. progress_bp is the furthest-along fraction (basis points, 0-10000)
+    over the series' MAIN editions (a curated badge covers part of the series, so it speaks for it only when nothing
+    else is live); stages_cleared/total describe that best edition for display.
 
-    group_progress is the per-EDITION read-model: {platform_group_key: [stages_cleared, gating_count]} for every
-    EARNABLE edition of the series -- started or not. An untouched edition is stored as [0, gating] rather than
+    group_progress is the per-BADGE read-model: {GroupBadge.key: [stages_cleared, gating_count]} for every
+    EARNABLE badge of the series, curated ones included -- started or not. An untouched edition is stored as [0, gating] rather than
     omitted, because the Collection needs its DENOMINATOR to offer "0 / 5 stages"; gating is per edition, so no
     series-level count can stand in for it. Editions with gating_count == 0 (not offered in that platform group)
     stay out: an unearnable edition must advertise no chase. Presence never means "started" -- only cleared > 0
@@ -4544,9 +4618,9 @@ class SeriesBadgeStanding(models.Model):
     stages_total = models.PositiveIntegerField(default=0)
     group_progress = models.JSONField(
         default=dict, blank=True,
-        help_text="Per-edition read-model {platform_group_key: [stages_cleared, gating_count]} for every EARNABLE "
-                  "edition (gating_count > 0), started or not -- so an untouched edition still carries its "
-                  "denominator. Lets the Collection show each edition's own progress without a live eval.",
+        help_text="Per-badge read-model {GroupBadge.key: [stages_cleared, gating_count]} for every EARNABLE badge "
+                  "(gating_count > 0), started or not, so an untouched one still carries its denominator. Lets the "
+                  "Collection show each badge's own progress without a live eval.",
     )
     # Per-edition XP for THIS series: {platform_group_key: xp}. Kept beside group_progress rather than folded
     # into it, because the two answer different questions and group_progress is a documented shape the
@@ -4572,8 +4646,8 @@ class SeriesBadgeStanding(models.Model):
     # chasers with whoever got there first ahead. Same rule the earners board always used, applied the
     # whole way down.
     #
-    # A row only exists once xp > 0, i.e. at least one stage cleared, so there is no "tied at zero" cohort
-    # to rank at all -- and no row without an `advanced_at` in practice (the null is defensive).
+    # The board reads only rows with points, so there is no "tied at zero" cohort to rank at all. A row with no points
+    # is a curated badge's progress and nothing else, and may have no `advanced_at`.
     advanced_at = models.DateField(null=True, blank=True)
     # max_length MATCHES Profile.country_code (5), not the 2 that ISO alpha-2 implies. A denormalized
     # column narrower than its source turns any over-long value into a DataError on the propagating

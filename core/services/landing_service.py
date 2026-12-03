@@ -45,7 +45,7 @@ def _build_badge_showcase():
     from trophies.services.badge_detail_service import group_medallion_layers
 
     rows = (
-        GroupBadge.objects.filter(is_live=True, series__badge_type='series')
+        GroupBadge.objects.filter(is_live=True, is_curated=False, series__badge_type='series')
         .exclude(badge_image_override='', series__badge_image='')
         .select_related('platform_group', 'series', 'series__submitted_by')
         .order_by('-earned_count', 'id')[:BADGE_SHOWCASE_CAP * 3]
@@ -64,7 +64,7 @@ def _build_badge_showcase():
             'is_avatar': is_avatar,
             'art_layers': layers,
             'series_name': gb.series.name,
-            'badge_name': gb.platform_group.name,
+            'badge_name': gb.label,
             # The inspect modal's key: the anon-safe quick-peek endpoint takes a GroupBadge id.
             'badge_id': gb.id,
         })

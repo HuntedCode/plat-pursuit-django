@@ -649,7 +649,8 @@ def series_board_count(series_slug, country=None):
 
 
 def _series_board_qs(series_slug, country):
-    return _slice(_linked(SeriesBadgeStanding.objects.filter(series_slug=series_slug)), country)
+    # `xp__gt=0`: a row can carry curated progress and no points (badge_xp.recompute_standing), and this ranks points.
+    return _slice(_linked(SeriesBadgeStanding.objects.filter(series_slug=series_slug, xp__gt=0)), country)
 
 
 #: The per-edition series board. IDENTICAL to `SERIES_BOARD_KEYS` -- same column names, same directions --

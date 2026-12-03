@@ -14,7 +14,7 @@ detail page, deep-linked to this edition's tab; omitted on the badge-detail peek
     <div class="pp-bdetail__info">
         {% if viewing_other %}<div class="pp-bdetail__viewing">{{ viewing_other }}'s progress</div>{% endif %}
         <div class="pp-bdetail__eyebrow">{{ series.name }}</div>
-        <h2 class="pp-bdetail__title">{{ gv.platform_group.name }}</h2>
+        <h2 class="pp-bdetail__title">{{ gv.group_badge.label }}</h2>
         <div class="pp-bdetail__state">
             {% if showcase %}Showcase
             {% elif gv.mastered_at %}Mastered &middot; since {{ gv.mastered_at|date:"M j, Y" }}
@@ -40,7 +40,7 @@ detail page, deep-linked to this edition's tab; omitted on the badge-detail peek
         {% comment %} Collection only: jump to the full badge detail page, deep-linked to THIS edition's tab
         (?group=<key>). The badge-detail peek omits this -- you're already on that page. {% endcomment %}
         {% if show_detail_link and series.series_slug %}
-        <a class="pp-bdetail__link" href="{% url 'badge_detail' series.series_slug %}?group={{ gv.platform_group.key }}">
+        <a class="pp-bdetail__link" href="{% url 'badge_detail' series.series_slug %}?group={{ gv.group_badge.key }}">
             <span>View full badge</span>
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
         </a>

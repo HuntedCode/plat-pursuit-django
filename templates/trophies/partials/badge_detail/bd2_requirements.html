@@ -10,7 +10,7 @@ new per-group data. Expects: g (GroupView), target_profile. The base bar is the 
     {% comment %} The edition panel's heading (h2): the studio and retired-stage headings below are h3s under it. {% endcomment %}
     <h2 class="bd-req__ask">
         <span class="bd-req__ask-ico" aria-hidden="true"><img src="{% static 'images/plat.png' %}" alt="" loading="lazy" /></span>
-        <span class="bd-req__ask-text">Platinum every stage on <b>{{ g.platform_group.name }}</b></span>
+        <span class="bd-req__ask-text">Platinum every stage {% if g.group_badge.is_curated %}of{% else %}on{% endif %} <b>{{ g.group_badge.label }}</b></span>
     </h2>
 
     <p class="bd-req__meta">
@@ -25,7 +25,7 @@ new per-group data. Expects: g (GroupView), target_profile. The base bar is the 
 
     <div class="bd-req__grid">
         {% for s in g.stages %}
-        <a href="#bd2-stage-{{ g.platform_group.key }}-{{ s.display_number }}" data-stage-jump
+        <a href="#bd2-stage-{{ g.group_badge.key }}-{{ s.display_number }}" data-stage-jump
            title="Stage {{ s.display_number }}{% if s.stage.title %}: {{ s.stage.title }}{% endif %}{% if s.completion_state == 'complete' %}{% if s.is_mastered %} (100%){% else %} (platinum, not 100%){% endif %}{% endif %}"
            class="bd-req__tile{% if s.completion_state == 'complete' %} is-done{% endif %}{% if s.is_mastered %} is-mastered{% endif %}">
             {% if s.icon_url %}<img src="{{ s.icon_url }}" alt="" class="bd-req__tile-ico" loading="lazy" />{% endif %}

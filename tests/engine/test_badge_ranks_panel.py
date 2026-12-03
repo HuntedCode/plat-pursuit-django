@@ -549,7 +549,7 @@ def _in(slug, name, *, code, country, bp, on=dt.date(2025, 1, 1)):
     it, exactly as the Global Boards fixtures do.
     """
     p = ProfileFactory(display_psn_username=name, country_code=code, country=country, is_linked=True)
-    SeriesBadgeStanding.objects.create(profile=p, series_slug=slug, country_code=code, progress_bp=bp,
+    SeriesBadgeStanding.objects.create(profile=p, series_slug=slug, country_code=code, xp=bp // 100, progress_bp=bp,
                                        advanced_at=on, is_linked=True)
     return p
 

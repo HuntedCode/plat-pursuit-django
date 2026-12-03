@@ -194,7 +194,7 @@ def preview_moments(profile):
         moments.append(Moment(id=-6, profile=profile, kind=Moment.KIND_MASTERED, group_badge=badge, occurred_at=now))
     # A series with 2+ live editions for the set beats: the viewer's latest badge's, else any, else (a catalogue
     # with no such series, like a dev database) the latest badge's own series, so the beats can still be seen.
-    pair = (GroupBadge.objects.filter(is_live=True).values('series_id').annotate(n=Count('id')).filter(n__gte=2))
+    pair = (GroupBadge.objects.filter(is_live=True, is_curated=False).values('series_id').annotate(n=Count('id')).filter(n__gte=2))
     series_id = badge.series_id if badge and pair.filter(series_id=badge.series_id).exists() else \
         pair.order_by('series_id').values_list('series_id', flat=True).first() or (badge.series_id if badge else None)
     if series_id:
@@ -228,7 +228,7 @@ def for_request(request):
             # Every relation the badge medallion's art and caption read (GroupBadge.art_layers, badge_frame),
             # so a page with several waiting badges does not pay a query per relation per badge.
             moments = list(pending(profile).select_related(
-                'group_badge__platform_group', 'group_badge__series__title', 'group_badge__series__artwork_source',
+                'group_badge__platform_group', 'group_badge__title', 'group_badge__series__title', 'group_badge__series__artwork_source',
                 'group_badge__series__submitted_by', 'group_badge__series__franchise',
                 'group_badge__series__collection', 'group_badge__series__developer', 'series',
             ))
@@ -251,8 +251,8 @@ def _badge_card(moment, holo, mastered, participants):
     frame = badge_frame(gb, {gb.id: holo}, {}, participants, {gb.id} if mastered else frozenset())
     frame['dom_id'] = f'moment-{moment.id}'
     return {
-        'frame': frame, 'series': gb.series, 'edition': gb.platform_group.name,
-        'title': gb.series.title.name if gb.series.title_id else None,
+        'frame': frame, 'series': gb.series, 'edition': gb.label,
+        'title': gb.granted_title.name if gb.granted_title_id else None,
         'bonus_xp': XP_BADGE_COMPLETION_BONUS,
     }
 
@@ -273,7 +273,7 @@ def _set_card(moment, editions, holds, participants):
         frame = badge_frame(gb, {gb.id: holo}, {}, participants, {gb.id} if mastered else frozenset())
         frame['dom_id'] = f'moment-{moment.id}-{gb.id}'
         frames.append(frame)
-    names = [gb.platform_group.name for gb in shown]
+    names = [gb.label for gb in shown]
     label = names[0] if len(names) == 1 else ', '.join(names[:-1]) + ' and ' + names[-1]
     return {'series': moment.series, 'frames': frames, 'editions_label': label}
 
@@ -330,12 +330,12 @@ def build_view(profile, moments, autoplay=True):
     from trophies.services.badge_leaderboards import masters_counts   # (local: badge_leaderboards imports models)
 
     participants = community_size()
-    # The series' live editions for the set beats, then the holds behind EVERY medallion on screen in ONE read
+    # The series' live main editions for the set beats (a curated badge is no part of a Full Set), then the holds behind EVERY medallion on screen in ONE read
     # (each badge is held: `pending` filtered the rest out).
     series_ids = {m.series_id for m in moments if m.kind in SERIES_KINDS}
     editions = {}
     if series_ids:
-        for gb in (GroupBadge.objects.filter(series_id__in=series_ids, is_live=True)
+        for gb in (GroupBadge.objects.filter(series_id__in=series_ids, is_live=True, is_curated=False)
                    .select_related('platform_group', 'series', 'series__artwork_source', 'series__submitted_by',
                                    'series__franchise', 'series__collection', 'series__developer')
                    .order_by('platform_group__sort_order', 'id')):

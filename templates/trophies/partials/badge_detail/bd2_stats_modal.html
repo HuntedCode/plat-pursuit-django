@@ -31,12 +31,12 @@ whale-safe). Rendered only when a profile is on display.
     <div class="bd2-groupswitch bd2ms-switch" role="tablist" aria-label="Platform group stats">
         {% for g in detail.groups %}
         <button type="button" class="bd2-gbtn{% if forloop.first %} is-active{% endif %}" data-tier="{{ g.frame.tier }}"
-                id="bd2ms-tab-{{ g.platform_group.key }}" data-ms-group="{{ g.platform_group.key }}" role="tab"
-                aria-controls="bd2ms-panel-{{ g.platform_group.key }}"
+                id="bd2ms-tab-{{ g.group_badge.key }}" data-ms-group="{{ g.group_badge.key }}" role="tab"
+                aria-controls="bd2ms-panel-{{ g.group_badge.key }}"
                 aria-selected="{% if forloop.first %}true{% else %}false{% endif %}">
             <span class="bd2-gbtn__med" aria-hidden="true">{% include 'components/badge_medallion.html' with frame=g.frame no_id=True %}</span>
             <span class="bd2-gbtn__body">
-                <span class="bd2-gbtn__name">{{ g.platform_group.name }}</span>
+                <span class="bd2-gbtn__name">{{ g.group_badge.label }}</span>
                 <span class="bd2-gbtn__plats">{{ g.platform_group.platforms|join:" &middot; " }}</span>
             </span>
             <svg class="bd2-gbtn__check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
@@ -50,8 +50,8 @@ whale-safe). Rendered only when a profile is on display.
     <div class="bd2ms-panels">
     {% for g in detail.groups %}
     {% with us=g.user_stats %}
-    <div class="bd2ms-panel{% if not forloop.first %} is-hidden{% endif %}" data-ms-group="{{ g.platform_group.key }}"
-         id="bd2ms-panel-{{ g.platform_group.key }}"{% if detail.has_multiple_groups %} role="tabpanel" aria-labelledby="bd2ms-tab-{{ g.platform_group.key }}"{% endif %}>
+    <div class="bd2ms-panel{% if not forloop.first %} is-hidden{% endif %}" data-ms-group="{{ g.group_badge.key }}"
+         id="bd2ms-panel-{{ g.group_badge.key }}"{% if detail.has_multiple_groups %} role="tabpanel" aria-labelledby="bd2ms-tab-{{ g.group_badge.key }}"{% endif %}>
         {# The badge's investment: play time, trophies pulled, and platted games out of its set. #}
         <div class="bd-mystats__hero">
             <div class="bd-mystats__big">
@@ -116,7 +116,7 @@ whale-safe). Rendered only when a profile is on display.
 
         {# Quiet per-badge context footer. #}
         <div class="bd-mystats__context">
-            <span class="bd-mystats__ctx-label">{{ g.platform_group.name }}</span>
+            <span class="bd-mystats__ctx-label">{{ g.group_badge.label }}</span>
             <span class="bd-mystats__ctx-items">
                 <span>{{ us.games_hundred|default:0 }} 100%'d</span>
                 <span>{{ g.stages_cleared }}/{{ g.gating_count }} stages cleared</span>

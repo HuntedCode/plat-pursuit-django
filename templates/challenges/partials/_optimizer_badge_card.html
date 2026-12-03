@@ -17,11 +17,11 @@ The medallion's own alt text is hidden with it, so a screen reader hears the nam
         {% if selectable %}
         <button type="button" class="pp-cplan__badge-hit" aria-pressed="false" data-cplan-badge="{{ gb.id }}"
                 data-name="{{ card.pick_name }}"
-                aria-label="{{ card.series.name }}, {{ card.type_label }}, {{ card.platform_group.name }}">{{ card.series.name }}</button>
+                aria-label="{{ card.series.name }}, {{ card.type_label }}, {{ card.group_badge.label }}">{{ card.series.name }}</button>
         {% else %}
         <span class="pp-cplan__badge-name">{{ card.series.name }}</span>
         {% endif %}
-        <span class="pp-cplan__badge-edition">{{ card.type_label }}&nbsp;<span aria-hidden="true">&middot;</span> {{ card.platform_group.name }}</span>
+        <span class="pp-cplan__badge-edition">{{ card.type_label }}&nbsp;<span aria-hidden="true">&middot;</span> {{ card.group_badge.label }}</span>
         <span class="pp-cplan__badge-progress">
             {% if frame.stages_done %}{{ frame.stages_done }} of {{ frame.stages_total }} stages{% elif frame.stages_total %}{{ frame.stages_total }} stage{{ frame.stages_total|pluralize }} to go{% endif %}
         </span>

@@ -1924,7 +1924,7 @@ def test_a_title_from_another_system_is_still_never_re_pointed():
     """The pre-existing guard has to survive the new branch. `UserTitle.unique_together` carries no
     `source_type`, so a badge- or milestone-granted title of the same name hands itself back from
     `get_or_create` -- and it is not ours to re-point. It logs and is left exactly as it is, which is the
-    scar `badge_adapters.grant_series_title` carries."""
+    scar `badge_adapters.grant_badge_title` carries."""
     from challenges.services import rewards
 
     profile = _hunter('donehunter')

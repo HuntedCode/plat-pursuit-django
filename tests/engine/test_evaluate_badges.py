@@ -1,12 +1,15 @@
 """Integration tests for the evaluate_badges management command (the manual trigger + verifier)."""
 import datetime as dt
 from io import StringIO
+from unittest.mock import patch
 
 import pytest
 from django.core.management import call_command
 from django.utils import timezone
 
+from trophies.management.commands import evaluate_badges
 from trophies.models import UserGroupBadge, ProfileGame, TrophyGroup, ProfileTrophyGroup
+from trophies.services import badge_apply, badge_orchestrator
 from tests.factories import (
     ProfileFactory, ConceptFactory, GameFactory, StageFactory,
     PlatformGroupFactory, BadgeSeriesFactory, GroupBadgeFactory,
@@ -50,6 +53,17 @@ def test_dry_run_previews_without_writing():
     call_command('evaluate_badges', 'hunter01', '--dry-run', stdout=out)
     assert 'award' in out.getvalue().lower()
     assert not UserGroupBadge.objects.filter(profile=profile).exists()   # preview wrote nothing
+
+
+def test_a_dry_run_reads_the_catalog_once_however_many_hunters():
+    """It is the same for every hunter, and a big series has thousands of them."""
+    gb, game = _series_badge('gow')
+    for _ in range(3):
+        _complete(ProfileFactory(), game)
+    out = StringIO()
+    with patch.object(badge_orchestrator, 'build_catalog', wraps=badge_orchestrator.build_catalog) as built,             patch.object(evaluate_badges, 'build_catalog', built), patch.object(badge_apply, 'build_catalog', built):
+        call_command('evaluate_badges', '--series', 'gow', '--dry-run', stdout=out)
+    assert built.call_count == 1 and 'Would: 3 awarded' in out.getvalue()
 
 
 def test_write_applies_the_earn():

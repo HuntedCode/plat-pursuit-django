@@ -382,6 +382,23 @@ class GroupBadgeFactory(factory.django.DjangoModelFactory):
     is_live = True
 
 
+class CuratedBadgeFactory(GroupBadgeFactory):
+    """A curated badge over `stages` (a list of Stage). Its platform group is the seeded look-only row, remade here
+    because a transactional test wipes migration-seeded rows."""
+
+    platform_group = factory.SubFactory(
+        PlatformGroupFactory, key=PlatformGroup.CURATED_KEY, name='Curated',
+        platforms=['PS3', 'PSVITA', 'PS4', 'PS5'], sort_order=100, is_active=False,
+    )
+    is_curated = True
+    name = factory.Sequence(lambda n: f"Curated {n}")
+
+    @factory.post_generation
+    def stages(self, create, extracted, **kwargs):
+        if create and extracted:
+            self.stages.set(extracted)
+
+
 class ProfileTrophyGroupFactory(factory.django.DjangoModelFactory):
     """A profile's standing in a game trophy group. progress=100 = base list finished (the base bar)."""
 

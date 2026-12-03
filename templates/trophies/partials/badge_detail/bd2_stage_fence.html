@@ -25,8 +25,9 @@ they carry no number. Two kinds share the markup, set by the includer:
             {% else %}
             <h3 class="bd-fence__title">No longer obtainable &middot; {{ stages|length }} stage{{ stages|length|pluralize }}</h3>
             <p class="bd-fence__note">
-                These don&rsquo;t count toward the badge. There&rsquo;s no way left to get them on
-                {{ g.platform_group.name }}, but if you cleared one while you still could, it kept its points.
+                These don&rsquo;t count toward the badge. {% if g.group_badge.is_curated %}There&rsquo;s no way left to get
+                them.{% else %}There&rsquo;s no way left to get them on {{ g.group_badge.label }}, but if you cleared one
+                while you still could, it kept its points.{% endif %}
                 They do count toward Mastery, which takes every stage at 100%.
             </p>
             {% endif %}

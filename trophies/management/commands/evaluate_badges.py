@@ -123,14 +123,17 @@ class Command(BaseCommand):
 
         totals = Counter()
         if dry:
+            # One catalog for every profile, as the write run has: it is the same for all of them, and the dry run of
+            # a big series is something a curator waits for.
+            catalog = build_catalog(resolve_group_badges(group_badges), whole_catalogue=bool(opts['all']))
             for profile in profiles:
-                changes, gb_map = plan(profile, group_badges)
+                changes, gb_map = plan(profile, catalog=catalog)
                 if not changes:
                     continue
                 self.stdout.write(f"  {profile.psn_username}:")
                 for ch in changes:
                     gb = gb_map[ch.group_badge_id]
-                    self.stdout.write(f"    {ch.action}: {gb.series.name} - {gb.platform_group.name}")
+                    self.stdout.write(f"    {ch.action}: {gb}")
                     totals[_ACTION_TOTAL[ch.action]] += 1
         else:
             # The catalog-level denorm, refreshed before the per-profile work. `required_stages` is a pure

@@ -177,7 +177,7 @@ def badge_cards(group_badges, profile):
         frame['state'], frame['progress_pct'] = edition_display_state(
             card['earned'], frame['stages_done'], frame['stages_total'])
         card['type_label'] = badge_type_label(card['series'].badge_type)
-        card['pick_name'] = pick_name(card['series'].name, card['series'].badge_type, card['platform_group'].name)
+        card['pick_name'] = pick_name(card['series'].name, card['series'].badge_type, card['group_badge'].label)
     return cards
 
 
@@ -282,8 +282,8 @@ def _with_pick_names(answers):
     picks = answers.get('badge_picks')
     picks = [gid for gid in picks if isinstance(gid, int)] if isinstance(picks, list) else []
     if picks:
-        names = {gid: pick_name(series, kind, group) for gid, series, kind, group in GroupBadge.objects
-                 .filter(pk__in=picks).values_list('id', 'series__name', 'series__badge_type', 'platform_group__name')}
+        names = {gb.id: pick_name(gb.series.name, gb.series.badge_type, gb.label) for gb in GroupBadge.objects
+                 .filter(pk__in=picks).select_related('series', 'platform_group')}
         answers['badge_pick_names'] = {str(gid): names[gid] for gid in picks if gid in names}
     return answers
 

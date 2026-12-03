@@ -14,10 +14,11 @@ from django.urls import NoReverseMatch, reverse
 
 from trophies.models import Company, UserGroupBadge, SeriesAward, SeriesBadgeStanding, Game, ProfileGame, ProfileTrophyGroup
 from trophies.services.badge_engine import (
-    GroupInput, evaluate_series_rewards, _gates as engine_gates, _qualifies as engine_qualifies,
+    delisting_blocks, evaluate_series_rewards, _gates as engine_gates, _qualifies as engine_qualifies,
 )
 from trophies.services.badge_orchestrator import (
-    build_catalog, catalog_results, catalog_stage_units, evaluate_with_catalog, group_members, unit_obtainable,
+    badge_group_input, badge_stages, build_catalog, catalog_results, catalog_stage_units, evaluate_with_catalog,
+    group_members, unit_obtainable,
 )
 from trophies.services.excused_trophies import ExcusedProgress, candidates
 from trophies.services.badge_xp import compute_series_standings, edition_display_state, XP_PER_STAGE, XP_BADGE_COMPLETION_BONUS
@@ -44,9 +45,9 @@ OTHER_STUDIOS_LABEL = 'Other studios'
 
 @dataclass
 class GroupView:
-    """One platform-group badge for the selector + its panel."""
-    group_badge: object          # GroupBadge (id, effective_funded_by, ... for the template)
-    platform_group: object       # PlatformGroup (name, key, medallion_shape, ...)
+    """One badge of the series (a main edition, or a curated badge) for the selector + its panel."""
+    group_badge: object          # GroupBadge (id, key, label, effective_funded_by, ... for the template)
+    platform_group: object       # PlatformGroup (platforms, medallion_shape, ...); its key/name are NOT the badge's
     art: dict                    # GroupBadge.art_layers()
     state: str                   # 'holo' | 'earned' | 'in_progress' | 'none'
     is_holo: bool
@@ -366,7 +367,7 @@ def _version_date(game):
     return igdb_date or game.concept.release_date
 
 
-def _stage_icon_url(obtainable, delisted, bundles, platforms, exclude_delisted) -> Optional[str]:
+def _stage_icon_url(obtainable, delisted, bundles, group_input) -> Optional[str]:
     """The stage's icon, picked from its versions in this order (owner's call):
 
     1. REAL cover art (`has_cover_art`) only. The icon is a picture of the game, so a delisted version's real
@@ -390,7 +391,7 @@ def _stage_icon_url(obtainable, delisted, bundles, platforms, exclude_delisted) 
     for bundle in bundles:
         for member in bundle['members']:
             for e in member['games']:
-                versions.append((e['game'], _display_playable(e, platforms, exclude_delisted)))
+                versions.append((e['game'], _display_playable(e, group_input)))
 
     with_art = [(game, playable) for game, playable in versions if game.has_cover_art]
     if not with_art:
@@ -405,7 +406,7 @@ def _stage_icon_url(obtainable, delisted, bundles, platforms, exclude_delisted) 
     return max(with_art, key=rank)[0].display_image_url or None
 
 
-def _display_playable(entry, platforms, exclude_delisted) -> bool:
+def _display_playable(entry, group_input) -> bool:
     """Does this game go in the stage's main grid, or in the collapsed "unobtainable / delisted" list?
 
     A DISPLAY question, not the gating one. The delisted policy belongs to an EDITION, so it is applied
@@ -421,8 +422,7 @@ def _display_playable(entry, platforms, exclude_delisted) -> bool:
     game = entry['game']
     if not entry['obtainable']:
         return False
-    on_edition = bool(set(game.title_platform or []) & platforms)
-    return not (game.is_delisted and exclude_delisted and on_edition)
+    return not (game.is_delisted and delisting_blocks(frozenset(game.title_platform or []), group_input))
 
 
 def _stage_concept_ids(st) -> set:
@@ -532,13 +532,11 @@ def _group_journey(gb, result, catalog, games_map, profile_games, ratings_map, c
     retired stages too, so a studio whose only stages are retired is still named. The retired ladder keeps its
     one fenced section; it is labelled by studio inside it, not split into a fence per studio.
     """
-    platforms = set(gb.platform_group.platforms)
-    exclude_delisted = gb.platform_group.exclude_delisted
     stage_results = {sr.stage_number: sr for sr in (result.stages + result.bonus_stages if result else [])}
-    group_input = GroupInput(frozenset(platforms), exclude_delisted)
+    group_input = badge_group_input(gb, catalog)
 
     required, retired, bonus = [], [], []
-    for st in sorted(catalog['stages'], key=lambda s: s.stage_number):
+    for st in sorted(badge_stages(gb, catalog), key=lambda s: s.stage_number):
         # SCOPE and GATING come from the engine's own predicates over the engine's own units, so the page
         # and the evaluation can never disagree -- including on bundles, whose synthetic platforms are the
         # INTERSECTION of their members' (a bundle needs every member, so it is completable only where all
@@ -560,7 +558,7 @@ def _group_journey(gb, result, catalog, games_map, profile_games, ratings_map, c
                 if not game:
                     continue
                 entry = _game_entry(game, profile_games, ratings_map, contract_map, excused)
-                bucket = obtainable if _display_playable(entry, platforms, exclude_delisted) else delisted
+                bucket = obtainable if _display_playable(entry, group_input) else delisted
                 bucket.append(entry)
         # A trophy-group member is filed like any other version of the stage: by its list's own status.
         for ctg, cg, tg in group_members(st):
@@ -568,7 +566,7 @@ def _group_journey(gb, result, catalog, games_map, profile_games, ratings_map, c
             if not game:
                 continue
             entry = _group_entry(ctg, game, tg, group_progress, group_ratings, excused)
-            bucket = obtainable if _display_playable(entry, platforms, exclude_delisted) else delisted
+            bucket = obtainable if _display_playable(entry, group_input) else delisted
             bucket.append(entry)
         bundles = _stage_bundles(st, games_map, profile_games, ratings_map, contract_map, excused)
         group_games = [e for e in obtainable if e['group']]
@@ -593,7 +591,7 @@ def _group_journey(gb, result, catalog, games_map, profile_games, ratings_map, c
             # lists each say which list they come from. Several versions of one list carry the same group, so
             # it is said once.
             'group_notes': list(dict.fromkeys((e['group_name'], e['game'].title_name) for e in group_games)),
-            'icon_url': _stage_icon_url(obtainable, delisted, bundles, platforms, exclude_delisted),
+            'icon_url': _stage_icon_url(obtainable, delisted, bundles, group_input),
             'completion_state': state, 'is_next': False,
             'display_number': None,
             # Counted HERE, not in the template. `{{ a|length|add:b|length }}` is not valid Django -- a
@@ -794,9 +792,9 @@ def _group_view(gb, result, hold, target_profile, series, catalog, games_map, pr
     # not what this viewer can still reach: a retired stage is counted, because a hunter who cleared it
     # while it was alive was paid for it. Deliberately more than `gating_count * XP_PER_STAGE`, which
     # under-reported, and deliberately NOT a promise that every point is still obtainable today. Bonus stages
-    # pay nothing, so they are not priced.
-    xp_on_offer = (0 if gating == 0
-                   else (len(journey) + len(retired)) * XP_PER_STAGE + XP_BADGE_COMPLETION_BONUS)
+    # pay nothing, so they are not priced, and neither are a curated badge's stages (badge_xp): only its bonus.
+    paid_stages = 0 if gb.is_curated else len(journey) + len(retired)
+    xp_on_offer = 0 if gating == 0 else paid_stages * XP_PER_STAGE + XP_BADGE_COMPLETION_BONUS
     # Rarity is derived LIVE from the maintained earned_count over the whole COMMUNITY -- no stored
     # fields, no cron (the gb.rarity_* columns are dead scaffolding). Note this is NOT `participants`:
     # that is the series' pursuer base, which still drives series_size / the series rank's "of N".
@@ -896,8 +894,7 @@ def get_badge_detail(series, target_profile, *, studio_sections=False, with_rewa
             # Anonymous: the catalogue's facts only (excused counts, dead bars), no standing to read.
             excused = ExcusedProgress.read(None, catalog['excused'], [])
 
-    # The series' PURSUER base: profiles with a SeriesBadgeStanding (recompute_standing keeps only xp>0
-    # rows, so this is "made real progress", not "synced once"). One bounded indexed count, driving
+    # The series' PURSUER base: profiles with points in the series (so "made real progress", not "synced once"). One bounded indexed count, driving
     # series_size and the series rank's "of N". No longer the rarity denominator -- that is the whole
     # community now. Computed always (cheap), including for anon.
     # THE SERVICE, not a hand-rolled count. The modal prints "Series rank #N of M" and this is the M;
@@ -956,7 +953,8 @@ def _series_rewards(series, group_badges, catalog, desired, holds, target_profil
     pass disagree (they agree again after the next evaluation). Which editions can be earned and whether a Series
     Master is offered at all are the same for everyone: this pass's results, or catalogue facts for a visitor."""
     static = catalog_results(catalog) if not desired else {}
-    results = {gb.id: desired.get(gb.id) or static.get(gb.id) for gb in group_badges}
+    # Main editions only, as the engine counts them: a curated badge is no part of either reward.
+    results = {gb.id: desired.get(gb.id) or static.get(gb.id) for gb in group_badges if not gb.is_curated}
     earnable = [gid for gid, r in results.items() if r is not None and r.gating_count > 0]
     if len(earnable) < 2:
         return None
