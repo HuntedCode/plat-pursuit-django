@@ -73,6 +73,11 @@ class Migration(migrations.Migration):
             field=models.ForeignKey(blank=True, help_text='Curated badges only: the title earning it gives. Blank gives none; the series title comes from its main editions only.', null=True, on_delete=django.db.models.deletion.SET_NULL, related_name='curated_group_badges', to='trophies.title'),
         ),
         migrations.AlterField(
+            model_name='badgeseries',
+            name='title',
+            field=models.ForeignKey(blank=True, help_text="Given for earning ANY of the series' main editions (Legacy HD, Ultra HD). A curated badge gives its own title, or none.", null=True, on_delete=django.db.models.deletion.SET_NULL, related_name='badge_series', to='trophies.title'),
+        ),
+        migrations.AlterField(
             model_name='seriesbadgestanding',
             name='group_progress',
             field=models.JSONField(blank=True, default=dict, help_text="Per-badge read-model {GroupBadge.key: [stages_cleared, gating_count]} for every EARNABLE badge (gating_count > 0), started or not, so an untouched one still carries its denominator. Lets the Collection show each badge's own progress without a live eval."),

@@ -5219,7 +5219,10 @@ class CuratedBadgeForm(forms.ModelForm):
 
     def clean(self):
         cleaned = super().clean()
-        if cleaned.get('is_live') and not GroupBadge.stages_make_a_badge(cleaned.get('stages') or ()):
+        # Only when this save is about it: a live badge whose last stage was deleted elsewhere must not block every
+        # other edit of its series' page.
+        asked = {'is_live', 'stages'} & set(self.changed_data)
+        if asked and cleaned.get('is_live') and not GroupBadge.stages_make_a_badge(cleaned.get('stages') or ()):
             self.add_error('stages', NO_STAGES_MESSAGE)
         return cleaned
 

@@ -1776,14 +1776,33 @@ rebuilds in that window keep labels as they are rather than improving them. That
 
 - [ ] **1. `migrate`** (trophies 0359: the curated fields on `GroupBadge`, `BadgeSeries.former_slugs`, the inactive
       `curated` platform group, and a `key` for every badge). Deploy the Render workers too: they evaluate badges.
+      Make no new badges until every service has restarted: the old code cannot create one once this has run.
 - [ ] **2. Do NOT make a curated badge live yet.** It is earned and counted correctly, but its look and the badge
       switcher come with the page half. Hidden ones can be made now.
-- [ ] **3. Folding the Series / Franchise pairs waits for the page half.** Then, per pair, in this order (it keeps
-      anyone from losing a badge or title in between), for a pair kept on the Series row:
-      1. On the series' admin page, make the curated badge with every current stage picked, its title, and live.
-         Then `evaluate_badges --series <slug>`.
-      2. Set the franchise on the series, `generate_badge_stages <slug> --append --dry-run`, then for real. Add
-         episodic games by hand (bundles are never generated).
-      3. `evaluate_badges --series <slug>`.
-      4. `delete_badge <slug>-fr --replaced-by <slug>`, read what it lists, then again with `--confirm`.
+- [ ] **3. Folding the Series / Franchise pairs waits for the page half.** Then one pair at a time, all its steps in
+      one sitting: the nightly run evaluates whatever it finds half done. For a pair kept on the Series row
+      (`<slug>`, deleting `<slug>-fr`):
+      1. **The curated badge.** On the series' admin page: every current stage picked, the series' CURRENT title on it,
+         live. Then `evaluate_badges --series <slug>`. It asks for every stage on every platform, so a hunter who holds
+         only Ultra HD or only Legacy HD gets it only if they cleared the other one's stages too. Where the two ask
+         for different stages and those hunters should keep something, make one curated badge per edition's stages,
+         each giving the title.
+      2. **The stages.** Set the franchise on the series, `generate_badge_stages <slug> --append --dry-run`, then for
+         real. The generator copies nothing from the `-fr` badge, so compare the two stage lists by eye and set by
+         hand what it cannot know: bonus stages, trophy groups (DLC) and episodic bundles.
+      3. **The editions.** `convert_series_to_groups <slug>` adds a hidden edition for a platform the new stages reach
+         (an `-fr` Legacy HD the series never had). Make it live.
+      4. **Look before it counts.** `evaluate_badges --series <slug> --dry-run` and read every `revoke`. Those hunters
+         lose that edition, and the title unless the curated badge gives it to them. Too many: go back to step 1.
+      5. `evaluate_badges --series <slug>`.
+      6. **The title for Ultra HD and Legacy HD,** if they are to give a new one: change it on the series now, then
+         `sync_series_titles --series <slug>`, which gives it to the hunters who already hold an edition.
+      7. `delete_badge <slug>-fr --replaced-by <slug>`. It shows, per edition, how many holders would lack it on the
+         kept series: near 0 means the stages match. Then again with `--confirm`.
+
+      For a pair kept on the Franchise row (`spider-man`, `red-dead`, and `final-fantasy-vii` into `final-fantasy`),
+      the stages are already there: make the curated badge on the kept series from the stages the Series badge had,
+      give it that badge's title and art, live, `evaluate_badges --series <kept>`, then step 7 with
+      `delete_badge <series badge> --replaced-by <kept>`. Final Fantasy's own pair goes first, so its stages exist.
+
       After the last pair: `evaluate_badges --all`, then `sync_series_titles --dry-run`.

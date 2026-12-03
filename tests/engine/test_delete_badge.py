@@ -115,6 +115,21 @@ def test_old_links_go_to_the_series_that_took_its_place(client, pair):
     assert response.url == reverse('badge_detail_with_profile', args=['crash', profile.psn_username])
 
 
+def test_the_preview_says_who_would_be_left_without_the_replacement(pair, capsys):
+    """The last look before holders of the old badge lose it: its stages may ask for more on the kept series, or an
+    edition may be missing there."""
+    old, kept = pair['crash-fr'], pair['crash']
+    _hold(kept['badge'], profile=old['holder'])                                    # has the same edition there
+    _hold(CuratedBadgeFactory(series=kept['series'], name='Mainline'), profile=_hold(old['badge']))   # only another
+    _hold(old['badge'])                                                            # has nothing there
+    hidden = GroupBadgeFactory(series=kept['series'], platform_group=PlatformGroupFactory(key='legacy-hd'),
+                               is_live=False)
+    _hold(hidden, profile=_hold(old['badge']))                                     # only a badge nobody can see
+    call_command('delete_badge', 'crash-fr', '--replaced-by', 'crash')
+    assert ('Ultra HD: 4 hold it. In crash, 3 of them lack Ultra HD and 2 hold no badge at all'
+            in capsys.readouterr().out)
+
+
 def test_links_follow_a_series_replaced_twice(client, pair):
     GroupBadgeFactory(series=BadgeSeriesFactory(series_slug='crash-all'))
     call_command('delete_badge', 'crash-fr', '--replaced-by', 'crash', '--confirm')

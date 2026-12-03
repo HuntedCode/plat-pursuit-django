@@ -459,7 +459,9 @@ with the original completion dates.
 
 **Make the curated badge BEFORE adding stages to its series.** When a series badge is turned into a curated one
 and its series then grows, the order matters: grow it first and the next evaluation revokes the old badge (and its
-title) from everyone who has not done the new stages, before there is a curated badge to hold.
+title) from everyone who has not done the new stages, before there is a curated badge to hold. The curated badge does
+not catch everyone: it asks for every picked stage on every platform, so a hunter holding one edition only, or a
+megamix at N of M, may not qualify. `evaluate_badges --series <slug> --dry-run` lists who would lose what.
 
 **A title goes when the last badge giving it goes, and only after the run's awards.** Several badges can give one
 title (a main edition through its series, a curated badge through its own field). `revoke_badge_title_if_orphaned` asks

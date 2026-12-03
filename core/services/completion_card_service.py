@@ -335,8 +335,10 @@ def _badge_lines(profile, concept, game):
             'title': series.title.name if series.title_id else '',
             'title_held': series.title_id in held_titles,
             'progress_pct': round(progress_bp / 100),
+            # The bar needs a stage cleared: a standing can hold only a curated badge's progress, and "0 of 2" on the
+            # card of a game just finished reads as a mistake.
             'stages_cleared': standing.stages_cleared if standing else 0,
-            'stages_total': standing.stages_total if standing else 0,
+            'stages_total': standing.stages_total if standing and standing.stages_cleared else 0,
         })
 
     lines.sort(key=lambda l: (

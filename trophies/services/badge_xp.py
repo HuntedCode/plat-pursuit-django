@@ -98,7 +98,8 @@ def compute_series_standings(results_by_series: dict) -> dict:
         else:
             cleared = total = progress_bp = 0
         if advanced_at is None:
-            # No main edition started, so any points are curated badges' bonuses: dated by the last of them.
+            # The main editions have no date to give (usually because none is started, and the points are curated
+            # badges' bonuses): the last curated badge earned dates the row.
             advanced_at = max((r.earned_date for r in results if r.curated and r.base_earned and r.earned_date),
                               default=None)
         out[slug] = SeriesStanding(xp, progress_bp, cleared, total, advanced_at)

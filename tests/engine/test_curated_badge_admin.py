@@ -128,6 +128,27 @@ def test_a_badge_of_bonus_stages_alone_never_goes_live(owner, series):
     assert list(GroupBadge.objects.filter(is_curated=True, is_live=True)) == [fine]
 
 
+def test_a_live_badge_that_lost_its_stages_never_blocks_other_edits(owner, series):
+    """Its last stage was deleted on the stage's own page. The rule is about making a badge live, not about a save
+    that is about something else."""
+    hollow = CuratedBadgeFactory(series=series, name='Hollow', is_live=True)
+    other = CuratedBadgeFactory(series=series, name='Mainline', is_live=False,
+                                stages=[StageFactory(series_slug='crash', stage_number=2)])
+    series.name = 'Crash'
+    rows = [{'id': hollow.pk, 'name': 'Hollow', 'is_live': 'on'},
+            {'id': other.pk, 'name': 'Mainline', 'stages': [s.pk for s in other.stages.all()]}]
+    response = _save(owner, series, saved_curated=2, curated=rows)
+    assert response.status_code == 302, _errors(response)
+
+    listing = reverse('admin:trophies_groupbadge_changelist')
+    response = owner.post(listing + '?is_curated__exact=1', {
+        'form-TOTAL_FORMS': 2, 'form-INITIAL_FORMS': 2, '_save': 'Save', 'form-0-id': hollow.pk,
+        'form-0-is_live': 'on', 'form-1-id': other.pk, 'form-1-is_live': 'on'})
+    assert response.status_code == 302
+    owner.post(listing, {'action': 'mark_live', '_selected_action': [hollow.pk]})
+    assert GroupBadge.objects.filter(is_curated=True, is_live=True).count() == 2
+
+
 def test_the_curated_platform_group_stays_and_no_key_changes(owner, series):
     """Every curated badge is made on that row, and every badge stores its group's key."""
     curated = PlatformGroup.objects.get(key=PlatformGroup.CURATED_KEY)

@@ -18,6 +18,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from challenges.services import planner
+from core.services import completion_card_service
 from core.services.profile_card_service import _badge_summary
 from core.services.stats import compute_community_stats
 from tests.engine._tree import source_files
@@ -503,14 +504,41 @@ def test_home_still_points_at_a_series_whose_curated_badge_is_held(crash):
     assert (card['chasing'], card['closest']['series_slug']) == (1, 'crash')
 
 
-def test_a_dead_curated_badge_never_reads_as_a_platform_or_promises_points(client, crash):
-    for n in (1, 3):
+def _only_mainline(client, crash, *dead, profile=None):
+    """The badge page when Mainline is the series' one live badge, with these stages' games unobtainable."""
+    for n in dead:
         crash['games'][n].is_obtainable = False
         crash['games'][n].save()
     GroupBadge.objects.filter(is_curated=False).update(is_live=False)
-    page = client.get(reverse('badge_detail', args=['crash'])).content.decode()
+    if profile:
+        client.force_login(profile.user)
+    response = client.get(reverse('badge_detail', args=['crash']), headers={'cf-ray': 'test'})
+    assert response.status_code == 200 and response.context['target_profile'] == profile
+    return ' '.join(response.content.decode().split())
+
+
+@pytest.mark.parametrize('signed_in', [False, True])
+def test_a_dead_curated_badge_never_reads_as_a_platform_or_promises_points(client, crash, signed_in):
+    profile = _play(crash, 1) if signed_in else None
+    page = _only_mainline(client, crash, 1, 3, profile=profile)
     assert 'This badge can no longer be earned</h2>' in page
-    assert 'Points already earned for its stages' not in page
+    assert 'Points already earned' not in page and 'Any points you earned' not in page
+
+
+def test_a_curated_badge_is_worded_as_a_set_of_games_not_a_platform(client, crash):
+    page = _only_mainline(client, crash, 3)
+    assert 'Platinum every stage of <b>Mainline</b>' in page
+    assert 'There&rsquo;s no way left to get them.' in page and 'it kept its points' not in page
+
+
+def test_the_share_card_draws_no_bar_for_a_series_not_started(crash):
+    """A standing row can hold a curated badge's progress alone."""
+    GroupBadge.objects.filter(pk=crash['legacy'].pk).update(is_live=False)
+    profile = _play(crash, 3)
+    game = crash['games'][3]
+    assert SeriesBadgeStanding.objects.get(profile=profile).stages_total == 2
+    line = completion_card_service._badge_lines(profile, game.concept, game)[0]
+    assert (line['stages_cleared'], line['stages_total']) == (0, 0)
 
 
 def test_discord_names_it(crash):
@@ -547,10 +575,12 @@ def test_no_surface_names_a_badge_by_its_platform_group():
     """Every curated badge would read "Curated". A badge is told apart by `GroupBadge.label` and `.key`."""
     allowed = {
         'trophies/models.py',                          # where `label` and `key` are made
-        'trophies/services/collection_service.py',     # the per-edition tallies, which are about the platform group
+        # About the platform group itself: per-edition tallies, filters and order.
+        'trophies/services/collection_service.py', 'trophies/services/badge_list_service.py',
+        'trophies/services/badge_xp.py', 'trophies/views/badge_views.py',
     }
     found = {rel for path, rel in source_files(suffixes={'.py', '.html'}, skip_dirs=('migrations', 'tests'))
-             if re.search(r'platform_group\.(name|key)\b', path.read_text(encoding='utf-8'))}
+             if re.search(r'platform_group(\.|__)(name|key)(\b|__)', path.read_text(encoding='utf-8'))}
     assert found == allowed
 
 

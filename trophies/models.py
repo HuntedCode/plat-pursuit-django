@@ -3534,7 +3534,7 @@ class BadgeSeries(models.Model):
     submitted_by = models.ForeignKey('Profile', on_delete=models.SET_NULL, null=True, blank=True, related_name='submitted_badge_series', help_text="Credited submitter for 'user' badges; also the source of the badge art (their avatar) when no image is set.")
 
     # Series-level defaults (each overrideable per GroupBadge).
-    title = models.ForeignKey('Title', on_delete=models.SET_NULL, null=True, blank=True, related_name='badge_series', help_text="One title per series; granted when the profile earns ANY of the series' group badges.")
+    title = models.ForeignKey('Title', on_delete=models.SET_NULL, null=True, blank=True, related_name='badge_series', help_text="Given for earning ANY of the series' main editions (Legacy HD, Ultra HD). A curated badge gives its own title, or none.")
     badge_image = models.ImageField(upload_to='badges/series/', null=True, blank=True, help_text="Default subject artwork for the series (sits on the group background).")
     holo_badge_image = models.ImageField(upload_to='badges/series/', null=True, blank=True, help_text="Default upgraded subject artwork shown when a badge is holo.")
     # The 512px WebP display copy of badge_image (trophies/services/badge_thumbs.py). Written by save(), never by hand.
@@ -4314,9 +4314,10 @@ class ProfileEditionStanding(models.Model):
       engine's rule is platform INTERSECTION. So the same playthrough can advance a hunter in two editions
       at once, and can earn them the same series' badge twice.
 
-      BADGES do not. A `GroupBadge` belongs to exactly ONE `PlatformGroup`, so every row here partitions
+      BADGES do not. A main edition belongs to exactly ONE `PlatformGroup`, so every row here partitions
       cleanly: `badges_held` and `total_xp` across a profile's editions SUM to the ProfileBadgeStanding
-      row. `badge_xp.badges_held_counts` states the same rule from the write side.
+      row, less its curated badges and their bonuses, which are in no edition. `badge_xp.badges_held_counts`
+      states the same rule from the write side.
 
     This docstring previously claimed the opposite ("per-edition figures do not sum to the all-editions
     row"), describing per-edition TROPHY columns that no longer exist. Left standing beside the current

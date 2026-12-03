@@ -23,6 +23,15 @@ class BadgeDeleteError(Exception):
 
 
 @dataclass
+class LeftOut:
+    """What the hunters holding one badge that goes have in the series that replaces it."""
+    badge: object
+    holders: int
+    without_same: int     # do not hold the replacement's badge of the same key (its Ultra HD, say)
+    without_any: int      # hold none of its badges
+
+
+@dataclass
 class DeletePlan:
     series: object
     badges: list                     # the GroupBadges that go
@@ -31,6 +40,7 @@ class DeletePlan:
     holders: int = 0                 # hunters who hold at least one of them
     stages: int = 0                  # stages that go (a whole series only)
     titles: list = field(default_factory=list)      # [(Title, hunters who lose it, hunters who keep it)]
+    left_out: list = field(default_factory=list)    # [LeftOut], one per badge that goes, when there is a replacement
     blockers: list = field(default_factory=list)    # sentences; any of them refuses the delete
 
 
@@ -68,6 +78,8 @@ def plan_delete(series, badge_key=None, replaced_by=None) -> DeletePlan:
         held = UserTitle.objects.filter(title_id=title_id, source_type=TITLE_SOURCE).count()
         plan.titles.append((title, lost, held - lost))
 
+    if replaced_by is not None:
+        plan.left_out = [_left_out(gb, replaced_by) for gb in badges]
     if plan.whole_series:
         plan.stages = Stage.objects.filter(series_slug=series.series_slug).count()
         plan.blockers = _series_blockers(series)
@@ -86,6 +98,15 @@ def _series_blockers(series) -> list:
     if series.art_reveal_items.exists():
         blockers.append('It is part of an art reveal event, which would lose that reveal.')
     return blockers
+
+
+def _left_out(badge, replaced_by) -> LeftOut:
+    holds = UserGroupBadge.objects.filter(group_badge=badge)
+    there = UserGroupBadge.objects.filter(group_badge__series=replaced_by, group_badge__is_live=True,
+                                          profile_id=OuterRef('profile_id'))
+    return LeftOut(badge, holds.count(),
+                   without_same=holds.exclude(Exists(there.filter(group_badge__key=badge.key))).count(),
+                   without_any=holds.exclude(Exists(there)).count())
 
 
 @transaction.atomic

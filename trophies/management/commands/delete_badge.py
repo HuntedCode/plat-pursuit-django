@@ -6,7 +6,8 @@ Shows what would go and stops there. Add --confirm to do it.
     python manage.py delete_badge crash-bandicoot-fr --replaced-by crash-bandicoot --confirm
     python manage.py delete_badge crash-bandicoot --badge mainline --confirm              # one badge of a series
 
---replaced-by sends the deleted series' old links to the series that took its place.
+--replaced-by sends the deleted series' old links to the series that took its place, and shows how many of its
+holders would be left without a badge there.
 Points follow at the next evaluation: nightly, or `evaluate_badges --series <slug>` after deleting one badge of it.
 """
 from django.core.management.base import BaseCommand, CommandError
@@ -57,6 +58,9 @@ class Command(BaseCommand):
         out(f'  Hunters holding one: {plan.holders:,}')
         if plan.whole_series:
             out(f'  Stages: {plan.stages}')
+        for row in plan.left_out:
+            out(f'  {row.badge.label}: {row.holders:,} hold it. In {plan.replaced_by.series_slug}, '
+                f'{row.without_same:,} of them lack {row.badge.label} and {row.without_any:,} hold no badge at all')
         for title, lost, kept in plan.titles:
             out(f'  Title "{title.name}": {lost:,} lose it, {kept:,} keep it through another badge')
         if plan.whole_series:
