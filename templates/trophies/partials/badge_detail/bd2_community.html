@@ -32,7 +32,7 @@ pursuer base, but it drives series_size and the series rank's "of N" -- never th
             {% for g in detail.groups %}
             <div class="bd2-comm__group" data-tier="{{ g.frame.tier }}" style="--reveal-i: {{ forloop.counter0 }};">
                 <div class="bd2-comm__group-head">
-                    <span class="bd2-comm__group-name">{{ g.platform_group.name }}</span>
+                    <span class="bd2-comm__group-name">{{ g.group_badge.label }}</span>
                     {% if g.earners_rank %}<span class="bd2-comm__you">You <b>#{{ g.earners_rank|intcomma }}</b></span>{% endif %}
                 </div>
 
@@ -67,7 +67,7 @@ pursuer base, but it drives series_size and the series rank's "of N" -- never th
                 current mastery began. No rank number (owner: "Master #3" breaks the day a game is added). Only when
                 there are any: absence is not content. {% endcomment %}
                 {% if g.masters_count %}
-                <div class="bd2-comm__masters" id="bd2-masters-{{ g.platform_group.key }}">
+                <div class="bd2-comm__masters" id="bd2-masters-{{ g.group_badge.key }}">
                     <span class="bd2-comm__masters-label"><img src="{% static 'images/badges/mastery-crown.svg' %}" alt="" aria-hidden="true" class="bd2-crown"><b class="pp-tally">{{ g.masters_count|intcomma }}</b> master{{ g.masters_count|pluralize }}</span>
                     <ul class="bd2-comm__masters-list">
                         {% for hold in g.masters %}{% with name=hold.profile.display_psn_username|default:hold.profile.psn_username %}

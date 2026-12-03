@@ -15,8 +15,8 @@
         <div class="pp-scard__groups">
             {% for card in item.cards %}
             <a class="pp-scard__group" data-tier="{{ card.frame.tier }}"
-               href="{% url 'badge_detail' item.series.series_slug %}?group={{ card.platform_group.key }}"
-               aria-label="{{ card.platform_group.name }}{% if card.earned %}{% if card.is_mastered %}, mastered{% elif card.is_holo %}, holographic{% else %}, earned{% endif %}{% endif %}">
+               href="{% url 'badge_detail' item.series.series_slug %}?group={{ card.group_badge.key }}"
+               aria-label="{{ card.group_badge.label }}{% if card.earned %}{% if card.is_mastered %}, mastered{% elif card.is_holo %}, holographic{% else %}, earned{% endif %}{% endif %}">
                 <span class="pp-scard__med">
                     {% include 'components/badge_medallion.html' with frame=card.frame no_id=True %}
                     {% if card.earned %}
@@ -27,7 +27,7 @@
                     {% endif %}
                 </span>
                 {# Platform group, tinted in its medallion metal (matches the detail-page switcher). #}
-                <span class="pp-scard__pg">{{ card.platform_group.name }}</span>
+                <span class="pp-scard__pg">{{ card.group_badge.label }}</span>
                 {% comment %} Live rarity grade (coloured) once there is a community to grade against; the earner
                 count once it has earners; and a "be the first" nudge while no one has earned it yet (instead of a
                 lonely 0). The grade is a share of the whole community, not of the series' pursuers. {% endcomment %}

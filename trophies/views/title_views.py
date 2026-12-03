@@ -1,7 +1,7 @@
 """The Titles page (`/titles/`) -- what you've earned the right to be called.
 
-A title belongs to a BADGE SERIES: clear it and the title is yours (see
-`badge_adapters.grant_series_title`). Earned through the work, never handed out. So this page is not a
+A title belongs to a BADGE SERIES, and is given by any of its main editions, or to one CURATED badge of it: earn
+the badge and the title is yours (see `badge_adapters.grant_badge_title`). Earned through the work, never handed out. So this page is not a
 second Collection -- Collection shows the medallions you own; this is the record of what you've proven:
 which titles exist, which you hold, which one you're wearing, and which unearned ones you're closest to.
 
@@ -12,7 +12,8 @@ Three views behind the switcher:
   - **Yours**         -- titles you hold, plus any the live catalogue can't describe (a surviving
                          one-off award, or a series whose editions were taken off-live).
   - **Within reach**  -- unearned titles you have real progress toward, CLOSEST FIRST. Ranked off the
-                         materialized `SeriesBadgeStanding.progress_bp`, so it's a read, not a computation.
+                         materialized `SeriesBadgeStanding` (the series' `progress_bp`, or a curated badge's own
+                         `group_progress` pair), so it's a read, not a computation.
   - **All**           -- the full live catalogue, each with what earns it + how many hunters have
                          EARNED it. Holders, not wearers: only one title per hunter can be worn.
 
@@ -20,7 +21,7 @@ Whale-safe by construction: every query is bounded by the badge catalogue or the
 count. Nothing iterates trophies.
 """
 from django.contrib.auth.mixins import LoginRequiredMixin
-from django.db.models import Count, Prefetch
+from django.db.models import Count, Exists, OuterRef, Prefetch, Q
 from django.db.models.functions import Lower
 from django.shortcuts import redirect
 from django.urls import reverse, reverse_lazy
@@ -47,20 +48,21 @@ class MyTitlesView(LoginRequiredMixin, TemplateView):
         context = super().get_context_data(**kwargs)
         profile = self.request.user.profile
 
-        # ── 1. The live vocabulary: series that grant a title and have at least one live edition.
-        # `live_editions` is prefetched (ordered, so the representative art pick is deterministic) --
+        # ── 1. The live vocabulary: series with a live badge that gives a title.
+        # `live_badges` is prefetched (ordered, so the representative art pick is deterministic) --
         # the medallion needs a GroupBadge, and a series' editions share the subject artwork.
         series_list = list(
             BadgeSeries.objects.live()
-            .filter(title__isnull=False)
             .select_related('title')
             .prefetch_related(Prefetch(
                 'group_badges',
                 queryset=(GroupBadge.objects.filter(is_live=True)
-                          .select_related('platform_group', 'series__submitted_by').order_by('id')),
-                to_attr='live_editions',
+                          .select_related('platform_group', 'title', 'series__submitted_by').order_by('id')),
+                to_attr='live_badges',
             ))
-            .order_by(Lower('title__name'))
+            .filter(Q(title__isnull=False) | Exists(GroupBadge.objects.filter(
+                series=OuterRef('pk'), is_live=True, is_curated=True, title__isnull=False)))
+            .order_by(Lower('name'))
         )
 
         # ── 2. What the viewer holds (one query; also yields the equipped one).
@@ -76,6 +78,14 @@ class MyTitlesView(LoginRequiredMixin, TemplateView):
             for s in SeriesBadgeStanding.objects.filter(profile=profile)
         }
 
+        # ── 3b. What gives each title. A title can be given more than once (two series, or a series and its own
+        # curated badge): the one shown is the one this hunter is closest to, since any of them earns it.
+        sources = {}
+        for source in self._title_sources(series_list, standings):
+            shown = sources.get(source['title'].id)
+            if shown is None or source['progress_bp'] > shown['progress_bp']:
+                sources[source['title'].id] = source
+
         # ── 4. Social proof: how many hunters have EARNED each title. One grouped COUNT over the
         # catalogue.
         #
@@ -90,7 +100,7 @@ class MyTitlesView(LoginRequiredMixin, TemplateView):
         # more common than the system it belongs to says it is.
         holders = dict(
             UserTitle.objects
-            .filter(title_id__in=[s.title_id for s in series_list], source_type='badge_series')
+            .filter(title_id__in=list(sources), source_type='badge_series')
             .values('title_id').annotate(c=Count('id'))
             .values_list('title_id', 'c')
         )
@@ -110,51 +120,44 @@ class MyTitlesView(LoginRequiredMixin, TemplateView):
         # you end up with a card that reads "Mythic - 44,210 earned".
         community = community_size()
 
-        # ── 5. Build one entry per TITLE. Keyed by title_id, not by series: BadgeSeries.title has no
-        # unique constraint, so two series can point at one Title -- one entry each would duplicate the
-        # row, inflate the counts, and make the equip toggle flip two rows for a single title.
-        entries, seen_titles = [], set()
-        for series in series_list:
-            if series.title_id in seen_titles:
-                continue
-            seen_titles.add(series.title_id)
-
-            edition = series.live_editions[0] if series.live_editions else None
-            ut = held.get(series.title_id)
-            standing = standings.get(series.series_slug)
+        # ── 5. Build one entry per TITLE, not per series: neither place a title hangs on is unique, so an entry per
+        # source would duplicate the row, inflate the counts, and make the equip toggle flip two rows for one title.
+        entries = []
+        for title_id, source in sorted(sources.items(), key=lambda kv: kv[1]['title'].name.lower()):
+            series, ut = source['series'], held.get(title_id)
             # progress_bp is basis points (0-10000). Keep the RAW value for the "started" test: anything
             # under 50bp rounds to 0%, and treating that as untouched tells a hunter who has cleared a
             # stage that they haven't begun.
-            progress_bp = standing.progress_bp if standing else 0
+            progress_bp = source['progress_bp']
             progress_pct = round(progress_bp / 100)
             # ('' class) when the series has no pursuer base yet, or when nobody holds the title --
             # 0 earners is unearned, not an achievement, so it must not wear the prestige grade.
-            rarity_pct, rarity_class = group_rarity(holders.get(series.title_id, 0), community)
+            rarity_pct, rarity_class = group_rarity(holders.get(title_id, 0), community)
 
             entries.append({
-                'title': series.title,
-                'name': series.title.name,
+                'title': source['title'],
+                'name': source['title'].name,
                 'held': ut is not None,
                 'earned_at': ut.earned_at if ut else None,
                 'is_displayed': bool(ut and ut.is_displayed),
                 'is_special': False,
                 # what earns it
-                'series_name': series.name,
+                'series_name': source['badge_name'],
                 'series_slug': series.series_slug,
                 'series_description': series.description,
-                'url': reverse('badge_detail', kwargs={'series_slug': series.series_slug}),
-                'frame': self._frame(edition, held=ut is not None, progress_pct=progress_pct),
+                'url': source['url'],
+                'frame': self._frame(source['badge'], held=ut is not None, progress_pct=progress_pct),
                 # how close (only meaningful while unheld)
                 'progress_bp': progress_bp,
                 'progress_pct': progress_pct,
-                'stages_cleared': standing.stages_cleared if standing else 0,
-                'stages_total': standing.stages_total if standing else 0,
-                'holders': holders.get(series.title_id, 0),
+                'stages_cleared': source['stages_cleared'],
+                'stages_total': source['stages_total'],
+                'holders': holders.get(title_id, 0),
                 'rarity_pct': rarity_pct,
                 'rarity_class': rarity_class,
                 # Nobody holds it yet -> the "Be the first" nudge instead of a grade. 0 earners is
                 # unearned, not an achievement, so it must never wear a prestige grade.
-                'unearned': not holders.get(series.title_id, 0),
+                'unearned': not holders.get(title_id, 0),
             })
 
         # ── 6. Held titles the live vocabulary can't describe, but which the hunter genuinely owns:
@@ -163,7 +166,7 @@ class MyTitlesView(LoginRequiredMixin, TemplateView):
         #                       a title you earned vanishes the moment staff unlist its series.
         # LEGACY 'badge' grants are deliberately NOT rescued: this page shows the new badge system only,
         # and those titles retire with the badge cutover.
-        catalogue_title_ids = {s.title_id for s in series_list}
+        catalogue_title_ids = set(sources)
         _RESCUED = {'milestone': 'Special award', 'badge_series': 'Badge title'}
         uncatalogued = sorted(
             (
@@ -240,6 +243,33 @@ class MyTitlesView(LoginRequiredMixin, TemplateView):
             ],
         })
         return context
+
+    @staticmethod
+    def _title_sources(series_list, standings):
+        """Every live way to earn a title, as one dict each: a series' main editions together (any of them gives the
+        series' title, so the furthest-along one is the progress), and each curated badge with a title of its own."""
+        for series in series_list:
+            standing = standings.get(series.series_slug)
+            url = reverse('badge_detail', kwargs={'series_slug': series.series_slug})
+            main = [gb for gb in series.live_badges if not gb.is_curated]
+            if series.title_id and main:
+                yield {
+                    'title': series.title, 'series': series, 'badge': main[0], 'badge_name': series.name, 'url': url,
+                    'progress_bp': standing.progress_bp if standing else 0,
+                    'stages_cleared': standing.stages_cleared if standing else 0,
+                    'stages_total': standing.stages_total if standing else 0,
+                }
+            for gb in series.live_badges:
+                if not (gb.is_curated and gb.title_id):
+                    continue
+                pair = standing.group_progress.get(gb.key) if standing else None
+                cleared, total = pair if isinstance(pair, (list, tuple)) and len(pair) == 2 else (0, gb.required_stages)
+                yield {
+                    'title': gb.title, 'series': series, 'badge': gb, 'badge_name': f'{series.name}: {gb.label}',
+                    'url': f'{url}?group={gb.key}',
+                    'progress_bp': round(10000 * cleared / total) if total else 0,
+                    'stages_cleared': cleared, 'stages_total': total,
+                }
 
     @staticmethod
     def _frame(edition, held, progress_pct):

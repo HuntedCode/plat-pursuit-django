@@ -53,21 +53,22 @@ def _badge_summary(profile):
     earned = held.count()
     holo = held.filter(is_holo=True).count()
 
-    # Chases still open: standings short of complete, minus series already held in ANY edition
-    # (megamix badges are earned at min_count while progress_bp measures cleared/gating, so a held
-    # series can sit under 10000 bp -- the same wrinkle closest_badge excludes held series for; and
+    # Chases still open: standings started and short of complete, minus series already held in any MAIN
+    # edition (megamix badges are earned at min_count while progress_bp measures cleared/gating, so a held
+    # series can sit under 10000 bp -- the same wrinkle closest_badge excludes held series for. A curated
+    # badge covers part of a series, so holding one leaves the series an open chase, there and here; and
     # like closest_badge's exclusion the held set is deliberately NOT live-filtered, so a retired
     # edition still counts as holding the series). The live-series gate mirrors closest_badge's
     # third exclusion: standings survive a series going dormant forever, and a curator smoke-testing
     # an unreleased series against real profiles must not put a phantom chase on their card. All
     # reads bounded by engagement, never trophies.
     held_slugs = set(
-        UserGroupBadge.objects.filter(profile=profile)
+        UserGroupBadge.objects.filter(profile=profile, group_badge__is_curated=False)
         .values_list('group_badge__series__series_slug', flat=True)
     )
     chasing = (
         SeriesBadgeStanding.objects
-        .filter(profile=profile, progress_bp__lt=10000,
+        .filter(profile=profile, progress_bp__gt=0, progress_bp__lt=10000,
                 series_slug__in=BadgeSeries.objects.live().values('series_slug'))
         .exclude(series_slug__in=held_slugs)
         .count()

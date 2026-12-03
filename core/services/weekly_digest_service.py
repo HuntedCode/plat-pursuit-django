@@ -116,7 +116,7 @@ class WeeklyDigestService:
         badges_earned = [
             {
                 'name': ugb.group_badge.series.name,
-                'edition': ugb.group_badge.platform_group.name,
+                'edition': ugb.group_badge.label,
             }
             for ugb in earned_this_week
         ]

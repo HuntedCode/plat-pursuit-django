@@ -65,7 +65,7 @@ DEFAULT_SORT = 'progress'
 
 def _engaged_series(profile):
     """The series the viewer is engaged with: they HOLD an edition (a UserGroupBadge) or have STARTED it (a
-    SeriesBadgeStanding row exists only while xp>0, i.e. real progress). ONE bounded read of the held editions
+    SeriesBadgeStanding row exists only while there are points or progress in it). ONE bounded read of the held editions
     (with every field the wall needs off them) + one of the standings -- both catalog-bounded, not
     trophy-bounded. Returns (engaged_slugs, holds, earned_at, standings, mastered) where holds = {group_badge_id:
     is_holo}, earned_at = {group_badge_id: dt}, standings = {series_slug: SeriesBadgeStanding} (carries
@@ -85,7 +85,7 @@ def _engaged_series(profile):
 def badge_frame(gb, holds, standings, participants, mastered=frozenset()):
     """A collection Gallery frame for one group badge (edition), with the viewer's PER-EDITION state layered on.
     Progress is READ from the series' materialized SeriesBadgeStanding.group_progress read-model (per-edition
-    {platform_group_key: [cleared, gating]}), then run through the shared badge_xp.edition_display_state -- the
+    {GroupBadge.key: [cleared, gating]}), then run through the shared badge_xp.edition_display_state -- the
     SAME derivation the live badge-detail view uses, so the wall and the modal can't disagree:
       - held                                    -> 'earned' (holo at 100% on the gating stages; MASTERED,
                                                    in `mastered`, at 100% on every stage, phase 4),
@@ -100,7 +100,7 @@ def badge_frame(gb, holds, standings, participants, mastered=frozenset()):
     st = standings.get(series.series_slug)
     # THIS edition's [cleared, gating] from the read-model. Shape-guard the value: a malformed row must fall
     # back to "no progress" for THIS badge, never raise (a raise here degrades the WHOLE wall, not one cell).
-    raw = st.group_progress.get(pg.key) if st else None
+    raw = st.group_progress.get(gb.key) if st else None
     cleared, gating = raw if isinstance(raw, (list, tuple)) and len(raw) == 2 else (0, 0)
 
     state, progress_pct = edition_display_state(held, cleared, gating)
@@ -143,9 +143,10 @@ def badge_frame(gb, holds, standings, participants, mastered=frozenset()):
         'badge_id': gb.id,
         'dom_id': f'card-{gb.id}',
         'series_slug': series.series_slug,
-        'group_key': pg.key,
-        'group_name': pg.name,          # "Legacy HD" / "Ultra HD" -- the edition, for search + the caption stat
-        'badge_name': pg.name,
+        'group_key': gb.key,            # the `?group=` deep link
+        'group_name': gb.label,         # "Ultra HD", or a curated badge's name: for search + the caption stat
+        'badge_name': gb.label,
+        'edition_key': pg.key,          # the wall's Edition filter, where every curated badge is one group
         'progress_pct': progress_pct,
         'stages_done': stages_done,
         'stages_total': stages_total,   # medallion renders "stages_done / stages_total" below the meter when > 0
@@ -315,6 +316,8 @@ def closest_badge(profile):
        earned at `min_required` gating stages while `progress_bp` measures cleared/gating, so a hunter can
        hold the badge at 3750 bp. Filtering on progress alone offered them a medallion already on their
        wall. Under policy `'all'` the two coincide, which is why this only shows up on megamix series.
+       HOLDS means a main edition: a curated badge covers part of the series, and the progress below is a main
+       edition's, so holding one is no reason to stop pointing at the rest.
     3. **Series with no live edition.** `recompute_standing` only ever deletes standings for the series it
        was handed, and it is only ever handed live ones -- so a standing written while a series was live
        (or by `evaluate_badges --series`, which deliberately includes dormant badges for testing) survives
@@ -329,7 +332,7 @@ def closest_badge(profile):
     """
     held_slugs = set(
         UserGroupBadge.objects
-        .filter(profile=profile)
+        .filter(profile=profile, group_badge__is_curated=False)
         .values_list('group_badge__series__series_slug', flat=True)
     )
     live_slugs = set(BadgeSeries.objects.live().values_list('series_slug', flat=True))

@@ -184,7 +184,7 @@
                         <div class="flex flex-wrap gap-1 mt-1">
                             {% for gb in series.group_badges.all %}
                             <span class="badge badge-sm {% if gb.is_live %}badge-success{% else %}badge-ghost{% endif %}">
-                                {{ gb.platform_group.name }}{% if not gb.is_live %} (hidden){% endif %}
+                                {{ gb.label }}{% if not gb.is_live %} (hidden){% endif %}
                             </span>
                             {% empty %}
                             <span class="badge badge-sm badge-warning">no editions</span>

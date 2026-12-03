@@ -102,8 +102,8 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING(f'\nDry run: "{slug}" was built and rolled back. Nothing saved.'))
             return
 
-        editions = ", ".join(series.group_badges.order_by('platform_group__sort_order')
-                             .values_list('platform_group__name', flat=True))
+        editions = ", ".join(gb.label for gb in series.group_badges.select_related('platform_group')
+                             .order_by('platform_group__sort_order'))
         self.stdout.write(self.style.SUCCESS(
             f'\nBuilt "{series.name}" ({slug}, {series.get_badge_type_display()}): '
             f'{Stage.objects.filter(series_slug=slug).count()} stage(s), hidden editions: {editions}.'

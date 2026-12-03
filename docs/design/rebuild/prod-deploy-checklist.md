@@ -1771,3 +1771,19 @@ rebuilds in that window keep labels as they are rather than improving them. That
       DLC (the report's "holders without" counts step up at each pack's edge). BioShock first:
       `curate_trophy_groups NPWR00352_00 --pack "Challenge Rooms=54-65" --reason "..."` (its Japanese list follows).
       Badges award on the next nightly `evaluate_badges --all`.
+
+## 2026-12-03 - Curated badges, engine and admin (branch `feature/badges/curated-badges`)
+
+- [ ] **1. `migrate`** (trophies 0359: the curated fields on `GroupBadge`, `BadgeSeries.former_slugs`, the inactive
+      `curated` platform group, and a `key` for every badge). Deploy the Render workers too: they evaluate badges.
+- [ ] **2. Do NOT make a curated badge live yet.** It is earned and counted correctly, but its look and the badge
+      switcher come with the page half. Hidden ones can be made now.
+- [ ] **3. Folding the Series / Franchise pairs waits for the page half.** Then, per pair, in this order (it keeps
+      anyone from losing a badge or title in between), for a pair kept on the Series row:
+      1. On the series' admin page, make the curated badge with every current stage picked, its title, and live.
+         Then `evaluate_badges --series <slug>`.
+      2. Set the franchise on the series, `generate_badge_stages <slug> --append --dry-run`, then for real. Add
+         episodic games by hand (bundles are never generated).
+      3. `evaluate_badges --series <slug>`.
+      4. `delete_badge <slug>-fr --replaced-by <slug>`, read what it lists, then again with `--confirm`.
+      After the last pair: `evaluate_badges --all`, then `sync_series_titles --dry-run`.

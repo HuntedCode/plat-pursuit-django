@@ -3,13 +3,13 @@
 Two ways a held badge ends up with no COUNTABLE title, both invisible until rarity is graded off the
 holder count:
 
-1. **The grant never ran.** `grant_series_title` fires from exactly one place: the `award` branch of
+1. **The grant never ran.** `grant_badge_title` fires from exactly one place: the `award` branch of
    `badge_apply.apply_changes`. And `diff` only emits `award` when the profile does NOT already hold the
    badge. So the grant is a one-shot at the moment of earning -- a hunter who earned a badge BEFORE its
    series had a title can never be fixed by re-running `evaluate_badges`, because the diff is empty and
    the grant never runs.
 
-2. **The grant ran and recorded nothing.** `grant_series_title` warns about this in its own docstring:
+2. **The grant ran and recorded nothing.** `grant_badge_title` warns about this in its own docstring:
    UserTitle is unique on (profile, title) WITHOUT source_type, so when a series reuses a legacy Badge's
    Title, `get_or_create` returns the pre-existing legacy row and leaves `source_type='badge'`. The
    hunter holds the title -- the page shows it, they can equip it -- but every count filtered to
@@ -20,8 +20,9 @@ it can never be rarer than the single easiest edition -- yet a title whose Ultra
 community holds can read 0.7% and grade Mythic. Case 2 goes further and shows "Be the first" on a title
 the viewer is wearing.
 
-This walks the other direction: every profile holding a badge in a title-granting series SHOULD hold
-that title, as a `badge_series` row.
+This walks the other direction: every profile holding a badge that gives a title SHOULD hold that title, as a
+`badge_series` row. A main edition gives its series' title; a curated badge gives its own, if it has one
+(`badge_adapters.badge_gives_title_q`).
 
 COST, honestly: writes are set-based (bulk_create + two UPDATEs per title, batched), but the DIFF is
 computed in Python, so it materializes two dicts keyed by profile for each title -- memory scales with a
@@ -35,23 +36,21 @@ how the next reader skips the check.)
     python manage.py sync_series_titles --series god-of-war # scope to one series
     python manage.py sync_series_titles --prune             # ALSO delete titles no badge backs
 
-Grouped by TITLE, not by series: `BadgeSeries.title` has no unique constraint, so two series can grant
-one title and a profile holding either has earned it. Reconciling per series would have the second
-series' pass delete what the first just granted.
+Grouped by TITLE, not by series: neither `BadgeSeries.title` nor `GroupBadge.title` is unique, so two series,
+or a series and its curated badge, can grant one title and a profile holding either has earned it. Reconciling
+per series would have the second series' pass delete what the first just granted.
 
 `--prune` is opt-in on purpose. Deleting a title a hunter can see they earned is not something to do as
 a side effect of a backfill, and the orphan set includes anything whose GroupBadge rows were deleted
 during re-authoring -- a re-author would silently strip titles from everyone who held them.
 """
-from collections import defaultdict
-
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.db.models import F, Min, OuterRef, Subquery
 from django.db.models.functions import Coalesce
 
-from trophies.models import BadgeSeries, UserGroupBadge, UserTitle
-from trophies.services.badge_adapters import LEGACY_TITLE_SOURCE, TITLE_SOURCE
+from trophies.models import BadgeSeries, GroupBadge, Title, UserGroupBadge, UserTitle
+from trophies.services.badge_adapters import LEGACY_TITLE_SOURCE, TITLE_SOURCE, badge_gives_title_q
 
 #: bulk_create emits ONE statement per batch. Unbounded, a large backfill builds a multi-megabyte INSERT
 #: and can trip the 60s statement_timeout partway through. The UPDATEs are chunked on the SAME size --
@@ -77,29 +76,31 @@ class Command(BaseCommand):
     def handle(self, *args, **opts):
         dry, prune = opts['dry_run'], opts['prune']
 
-        # Group series by the title they grant. A title is earned by holding a badge in ANY of them.
-        series_qs = BadgeSeries.objects.filter(title__isnull=False).select_related('title')
+        # {title id: the first series giving it}, from the series' own titles and their curated badges'. Curated
+        # first, so a title on both is recorded against the series that gives it outright.
+        gives = [*GroupBadge.objects.filter(is_curated=True, title__isnull=False)
+                 .order_by('-series__name', '-id').values_list('title_id', 'series_id', 'series__series_slug'),
+                 *BadgeSeries.objects.filter(title__isnull=False)
+                 .order_by('-name', '-id').values_list('title_id', 'id', 'series_slug')]
         if opts['series']:
-            title_ids = set(series_qs.filter(series_slug=opts['series']).values_list('title_id', flat=True))
+            title_ids = {title_id for title_id, _, slug in gives if slug == opts['series']}
             if not title_ids:
                 # CommandError, not stderr + exit 0: a deploy script reads the exit code, and "no such
                 # slug" must not be indistinguishable from "nothing to do".
                 raise CommandError(
                     f"No title-granting series '{opts['series']}' -- unknown slug, or it grants no title."
                 )
-            series_qs = series_qs.filter(title_id__in=title_ids)
-
-        by_title = defaultdict(list)
-        for series in series_qs:
-            by_title[series.title_id].append(series)
-        if not by_title:
+            gives = [row for row in gives if row[0] in title_ids]
+        source_series = {title_id: series_id for title_id, series_id, _ in gives}
+        if not source_series:
             self.stdout.write("No title-granting series.")
             return
 
         granted = adopted = pruned = skipped = 0
-        for title_id, series_group in sorted(by_title.items(), key=lambda kv: kv[1][0].title.name):
-            title = series_group[0].title
-            # Earliest badge earn per profile across every series granting this title -- the honest
+        for title in Title.objects.filter(id__in=source_series).order_by('name'):
+            title_id, source_id = title.id, source_series[title.id]
+            holds = UserGroupBadge.objects.filter(badge_gives_title_q(title_id, 'group_badge__'))
+            # Earliest badge earn per profile across every badge granting this title -- the honest
             # earned_at. auto_now_add would stamp the backfill date on every row, so a hunter's Titles
             # page would claim they earned a five-year-old title this morning, and "Yours" (most recent
             # first) would order by when the backfill ran.
@@ -112,9 +113,7 @@ class Command(BaseCommand):
                 UserTitle.objects.filter(title_id=title_id).values_list('profile_id', 'source_type')
             )
             earned = dict(
-                UserGroupBadge.objects
-                .filter(group_badge__series__in=series_group)
-                .values('profile_id').annotate(first=Min('earned_at'))
+                holds.values('profile_id').annotate(first=Min('earned_at'))
                 .values_list('profile_id', 'first')
             )
             ours = {pid for pid, src in existing.items() if src == TITLE_SOURCE}
@@ -159,14 +158,14 @@ class Command(BaseCommand):
                         # a re-grant -- rewriting it would move the title in the "Yours" ordering.
                         for batch in _chunks(adopt):
                             UserTitle.objects.filter(title_id=title_id, profile_id__in=batch).update(
-                                source_type=TITLE_SOURCE, source_id=series_group[0].id,
+                                source_type=TITLE_SOURCE, source_id=source_id,
                             )
                     if missing:
                         # source_id: the first series granting it. Advisory only -- nothing reads it to
                         # decide whether the title is held, and a shared title has no single source.
                         UserTitle.objects.bulk_create([
                             UserTitle(profile_id=pid, title_id=title_id, source_type=TITLE_SOURCE,
-                                      source_id=series_group[0].id)
+                                      source_id=source_id)
                             for pid in missing
                         ], ignore_conflicts=True, batch_size=BATCH)   # conflicts = concurrent-run guard
                         # Correct the auto_now_add stamp to the badge date in ONE statement. This was a
@@ -174,8 +173,7 @@ class Command(BaseCommand):
                         # not one per profile" -- but earned_at is microsecond-precision, so every profile
                         # WAS its own group. It was one query per row wearing a reassuring comment.
                         first_earn = (
-                            UserGroupBadge.objects
-                            .filter(profile_id=OuterRef('profile_id'), group_badge__series__in=series_group)
+                            holds.filter(profile_id=OuterRef('profile_id'))
                             .values('profile_id').annotate(m=Min('earned_at')).values('m')
                         )
                         # Coalesce because earned_at is NOT NULL: if a concurrent revoke deletes the

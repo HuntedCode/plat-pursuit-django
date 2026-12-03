@@ -159,7 +159,7 @@ re-declaring four grade colours.
 - **A filtered numerator is only as good as the rows behind it.** Titles grade on `UserTitle` rows with
   `source_type='badge_series'`, but the *held* check on the same page filters nothing — so a title
   granted under another source showed as yours, equippable, and graded **"Be the first"** at the same
-  time. Two causes, both now fixed: `grant_series_title` fires only on the `award` branch (a badge earned
+  time. Two causes, both now fixed: `grant_badge_title` fires only on the `award` branch (a badge earned
   before its series had a title never got one, and re-running `evaluate_badges` can't help — the diff is
   empty), and `get_or_create` returned a legacy row on a shared Title without recording anything. It now
   adopts; `sync_series_titles` backfills the history. **Whenever a numerator is filtered more narrowly

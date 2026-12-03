@@ -607,7 +607,7 @@ class MonthlyRecapService:
                 'is_holographic': ugb.is_holo,
                 'is_mastered': ugb.mastered_at is not None,
                 'series_name': gb.series.name,
-                'badge_name': gb.platform_group.name,      # the edition: "Legacy HD" / "Ultra HD"
+                'badge_name': gb.label,      # "Legacy HD" / "Ultra HD", or a curated badge's name
                 'series_slug': gb.series.series_slug,
             })
 
@@ -666,7 +666,14 @@ class MonthlyRecapService:
             return None
 
         # One representative edition per series: the one the standing's progress describes, which is the
-        # furthest-along entry in the per-edition read-model. Its art is what the option shows.
+        # furthest-along MAIN edition in the read-model (a curated badge never speaks for the series, see
+        # badge_xp). Its art is what the option shows.
+        group_badges = {
+            (gb.series.series_slug, gb.key): gb
+            for gb in GroupBadge.objects
+            .filter(series__series_slug__in=[st.series_slug for st in standings], is_curated=False)
+            .select_related('series', 'platform_group')
+        }
         best_group_key = {}
         for st in standings:
             groups = st.group_progress or {}
@@ -674,18 +681,11 @@ class MonthlyRecapService:
                 (cleared / gating, key)
                 for key, (cleared, gating) in (
                     (k, v) for k, v in groups.items()
-                    if isinstance(v, (list, tuple)) and len(v) == 2 and v[1]
+                    if isinstance(v, (list, tuple)) and len(v) == 2 and v[1] and (st.series_slug, k) in group_badges
                 )
             ]
             if ranked:
                 best_group_key[st.series_slug] = max(ranked)[1]
-
-        group_badges = {
-            (gb.series.series_slug, gb.platform_group.key): gb
-            for gb in GroupBadge.objects
-            .filter(series__series_slug__in=[st.series_slug for st in standings])
-            .select_related('series', 'platform_group')
-        }
 
         candidates = []
         for st in standings:
@@ -700,7 +700,7 @@ class MonthlyRecapService:
             candidates.append({
                 'id': str(gb.id),
                 'name': gb.series.name,
-                'series': gb.platform_group.name,       # the edition, as the option's subtitle
+                'series': gb.label,       # the edition, as the option's subtitle
                 'tier': tier,
                 'state': 'unearned',
                 'art_layers': layers,

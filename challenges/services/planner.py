@@ -369,10 +369,10 @@ def started_edition_ids(profile):
     per-edition read-model (`SeriesBadgeStanding.group_progress`, the Collection's own source), minus the ones
     they HOLD (the read-model can stop tracking an edition once it is earned, so a stale pair is not proof).
 
-    PER EDITION, not per series: the series-level `progress_bp` is the BEST edition's figure, so reading it hid
-    an unfinished Ultra HD behind a finished Legacy HD. Shape-guarded like the Collection's reader: a malformed
+    PER BADGE, not per series: the series-level `progress_bp` is the BEST main edition's figure, so reading it hid
+    an unfinished Ultra HD behind a finished Legacy HD, and it says nothing about a curated badge. Shape-guarded like the Collection's reader: a malformed
     pair is skipped, never a 500 on the page that shows these. Three queries, bounded by the hunter's rows."""
-    rows = SeriesBadgeStanding.objects.filter(profile=profile, progress_bp__gt=0).values_list('series_slug', 'group_progress')
+    rows = SeriesBadgeStanding.objects.filter(profile=profile).values_list('series_slug', 'group_progress')
     started = set()
     for slug, progress in rows:
         if not isinstance(progress, dict):
@@ -387,7 +387,7 @@ def started_edition_ids(profile):
     slugs = {slug for slug, _ in started}
     return [gid for gid, slug, key in GroupBadge.objects.filter(is_live=True, series__series_slug__in=slugs)
             .order_by('series__series_slug', 'platform_group__sort_order', 'pk')
-            .values_list('id', 'series__series_slug', 'platform_group__key')
+            .values_list('id', 'series__series_slug', 'key')
             if (slug, key) in started and gid not in held]
 
 
@@ -444,7 +444,7 @@ def _stages_for(profile, group_badges, *, whole_catalogue):
     for gb in group_badges:
         for stage in results[gb.id].stages:
             if stage.gates and not stage.base_satisfied:
-                uncleared.setdefault((gb.series.series_slug, stage.stage_number), []).append(gb.platform_group.name)
+                uncleared.setdefault((gb.series.series_slug, stage.stage_number), []).append(gb.label)
     if not uncleared:
         return {}
 

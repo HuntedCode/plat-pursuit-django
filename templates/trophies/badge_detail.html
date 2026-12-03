@@ -52,14 +52,14 @@ Collection. No extra wrapper container: a nested one would double the horizontal
             tablist and vanishes with it. `id` kept -- it names the panel for the swap and for tests. {% endcomment %}
             <div data-bd2-panels>
                 {% for g in detail.groups %}
-                <div id="bd2-panel-{{ g.platform_group.key }}" class="bd2-panel{% if g.platform_group.key != active_group_key %} is-hidden{% endif %}"
-                     data-bd2-view="{{ g.platform_group.key }}">
+                <div id="bd2-panel-{{ g.group_badge.key }}" class="bd2-panel{% if g.group_badge.key != active_group_key %} is-hidden{% endif %}"
+                     data-bd2-view="{{ g.group_badge.key }}">
 
                     {% comment %} Row 1: medallion | eyebrow + title + description + meta | EARNERS. Stacks to a
                     centered column on phones (mirrors the old header's mobile treatment), rows out at sm:. {% endcomment %}
                     <div class="flex flex-col sm:flex-row sm:items-start gap-4 md:gap-6">
                         <div class="bd2-med shrink-0 mx-auto sm:mx-0" role="button" tabindex="0"
-                             aria-label="Inspect {{ series.name }} {{ g.platform_group.name }} badge">
+                             aria-label="Inspect {{ series.name }} {{ g.group_badge.label }} badge">
                             {% include 'components/badge_medallion.html' with frame=g.frame no_id=True %}
                         </div>
 
@@ -70,7 +70,7 @@ Collection. No extra wrapper container: a nested one would double the horizontal
                             <h1 class="text-2xl md:text-3xl lg:text-4xl font-bold leading-tight mt-1">{{ series.name }}</h1>
                             {% if series.description %}<p class="text-sm text-base-content/60 italic mt-2 max-w-2xl mx-auto sm:mx-0 pr-1">{{ series.description }}</p>{% endif %}
                             <div class="flex items-center justify-center sm:justify-start gap-x-2 gap-y-0.5 flex-wrap mt-3 text-[0.65rem] uppercase tracking-wider text-base-content/40">
-                                <span class="font-semibold text-base-content/60">{{ g.platform_group.name }}</span>
+                                <span class="font-semibold text-base-content/60">{{ g.group_badge.label }}</span>
                                 <span>&middot; {{ g.platform_group.platforms|join:" &middot; " }}</span>
                                 {% if g.earners_rank %}<span>&middot; Earn <span class="text-primary font-bold">#{{ g.earners_rank }}</span></span>{% endif %}
                             </div>
@@ -82,7 +82,7 @@ Collection. No extra wrapper container: a nested one would double the horizontal
                                 <div class="text-[0.6rem] md:text-xs uppercase tracking-wider text-base-content/40 mt-1 group-hover/earn:text-primary transition-colors">Earners &rsaquo;</div>
                             </a>
                             {% if g.masters_count %}
-                            <a href="#bd2-masters-{{ g.platform_group.key }}" class="text-center sm:text-right group/mast">
+                            <a href="#bd2-masters-{{ g.group_badge.key }}" class="text-center sm:text-right group/mast">
                                 <div class="leading-none"><span class="pp-tally text-2xl md:text-3xl bd2-mastered">{{ g.masters_count|intcomma }}</span></div>
                                 <div class="text-[0.6rem] md:text-xs uppercase tracking-wider text-base-content/40 mt-1 bd2-mastered-hover transition-colors">Masters &rsaquo;</div>
                             </a>
@@ -223,14 +223,14 @@ Collection. No extra wrapper container: a nested one would double the horizontal
     {% if detail.has_multiple_groups %}
     <div class="bd2-groupswitch" role="tablist" aria-label="Platform group">
         {% for g in detail.groups %}
-        <button type="button" id="bd2-tab-{{ g.platform_group.key }}"
-                class="bd2-gbtn{% if g.platform_group.key == active_group_key %} is-active{% endif %}" data-tier="{{ g.frame.tier }}"
-                data-bd2-group="{{ g.platform_group.key }}" role="tab"
-                aria-selected="{% if g.platform_group.key == active_group_key %}true{% else %}false{% endif %}"
-                aria-controls="bd2-journey-{{ g.platform_group.key }}">
+        <button type="button" id="bd2-tab-{{ g.group_badge.key }}"
+                class="bd2-gbtn{% if g.group_badge.key == active_group_key %} is-active{% endif %}" data-tier="{{ g.frame.tier }}"
+                data-bd2-group="{{ g.group_badge.key }}" role="tab"
+                aria-selected="{% if g.group_badge.key == active_group_key %}true{% else %}false{% endif %}"
+                aria-controls="bd2-journey-{{ g.group_badge.key }}">
             <span class="bd2-gbtn__med" aria-hidden="true">{% include 'components/badge_medallion.html' with frame=g.frame no_id=True %}</span>
             <span class="bd2-gbtn__body">
-                <span class="bd2-gbtn__name">{{ g.platform_group.name }}</span>
+                <span class="bd2-gbtn__name">{{ g.group_badge.label }}</span>
                 <span class="bd2-gbtn__plats">{{ g.platform_group.platforms|join:" &middot; " }}</span>
             </span>
             <svg class="bd2-gbtn__check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
@@ -264,8 +264,8 @@ Collection. No extra wrapper container: a nested one would double the horizontal
     together and the relationship can never dangle. {% endcomment %}
     <div data-bd2-journey>
         {% for g in detail.groups %}
-        <div id="bd2-journey-{{ g.platform_group.key }}" class="bd2-panel{% if g.platform_group.key != active_group_key %} is-hidden{% endif %}"
-             role="tabpanel" aria-labelledby="bd2-tab-{{ g.platform_group.key }}" data-bd2-view="{{ g.platform_group.key }}">
+        <div id="bd2-journey-{{ g.group_badge.key }}" class="bd2-panel{% if g.group_badge.key != active_group_key %} is-hidden{% endif %}"
+             role="tabpanel" aria-labelledby="bd2-tab-{{ g.group_badge.key }}" data-bd2-view="{{ g.group_badge.key }}">
             {% comment %} An edition with nothing left to gate cannot be earned by anyone. Said ONCE, at the
             top, before any of the furniture below it -- the medallion is grey, the stage count is gone and
             every stage has fallen into the retired section, and without this the reader is left to infer
@@ -276,10 +276,10 @@ Collection. No extra wrapper container: a nested one would double the horizontal
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="4.9" y1="4.9" x2="19.1" y2="19.1"></line></svg>
                 </span>
                 <div class="bd-dead__body">
-                    <h2 class="bd-dead__title">This badge can no longer be earned on {{ g.platform_group.name }}</h2>
+                    <h2 class="bd-dead__title">This badge can no longer be earned{% if not g.group_badge.is_curated %} on {{ g.group_badge.label }}{% endif %}</h2>
                     <p class="bd-dead__text">
                         Every game it asks for has become unobtainable, so there is no longer a way to finish it.
-                        {% if target_profile %}Any points you earned for the stages below are yours and stay on your total.{% else %}Points already earned for its stages stay with the hunters who earned them.{% endif %}
+                        {% if g.group_badge.is_curated %}{% elif target_profile %}Any points you earned for the stages below are yours and stay on your total.{% else %}Points already earned for its stages stay with the hunters who earned them.{% endif %}
                     </p>
                 </div>
             </div>
@@ -326,7 +326,7 @@ Collection. No extra wrapper container: a nested one would double the horizontal
                 {% endwith %}
                 <div class="bd-stages">
                     {% for s in sec.stages %}
-                    {% include 'trophies/partials/badge_detail/bd2_stage.html' with group_key=g.platform_group.key %}
+                    {% include 'trophies/partials/badge_detail/bd2_stage.html' with group_key=g.group_badge.key %}
                     {% endfor %}
                 </div>
             </div>
@@ -334,7 +334,7 @@ Collection. No extra wrapper container: a nested one would double the horizontal
             {% else %}
             <div class="bd-stages">
                 {% for s in g.stages %}
-                {% include 'trophies/partials/badge_detail/bd2_stage.html' with group_key=g.platform_group.key %}
+                {% include 'trophies/partials/badge_detail/bd2_stage.html' with group_key=g.group_badge.key %}
                 {% endfor %}
             </div>
             {% endif %}

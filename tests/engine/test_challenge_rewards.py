@@ -601,7 +601,7 @@ def test_the_completion_callback_is_registered_robust(monkeypatch,
 def test_the_four_title_names_are_distinct_from_each_other():
     """`UserTitle.unique_together` is `(profile, title)` with NO `source_type`, so a name shared with
     another system's title makes `get_or_create` hand back THAT row and attaches a hunter to a title they
-    did not earn. `badge_adapters.grant_series_title` carries the scar.
+    did not earn. `badge_adapters.grant_badge_title` carries the scar.
 
     This can only check what the code declares -- a collision with a name that exists only in PROD data
     is not visible from here, and was checked against prod separately before the names were fixed.
@@ -761,7 +761,7 @@ def test_a_finished_calendar_run_is_complete_and_wears_the_top_rung():
 
 def test_a_ladder_title_already_held_elsewhere_is_reported_rather_than_claimed():
     """`UserTitle.unique_together` CARRIES NO `source_type`, so a name another system owns hands that row
-    back and a naive caller reads a successful grant -- the failure `badge_adapters.grant_series_title`
+    back and a naive caller reads a successful grant -- the failure `badge_adapters.grant_badge_title`
     carries the scar from. The row must be left alone and the collision logged."""
     profile = _member()
     title, _ = Title.objects.get_or_create(name='Calendar Marker')

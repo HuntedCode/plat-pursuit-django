@@ -25,9 +25,9 @@ badges over the same stages, because they are genuinely different games to hunt.
 |---|---|---|
 | Series | `BadgeSeries` | Theme, art, title, completion policy. One row per `series_slug` |
 | Edition | `PlatformGroup` | A platform set (`key`, `platforms`, `exclude_delisted`) |
-| The badge | `GroupBadge` | `BadgeSeries` x `PlatformGroup`. The earnable thing |
+| The badge | `GroupBadge` | The earnable thing: an edition of a series (`BadgeSeries` x `PlatformGroup`), or a **curated badge** (below) |
 | A hold | `UserGroupBadge` | Binary: the row exists iff the hunter currently meets the bar |
-| Stages | `Stage` (+ `ConceptBundle`, `Stage.trophy_groups`) | Series-level. Every edition works the same stage list |
+| Stages | `Stage` (+ `ConceptBundle`, `Stage.trophy_groups`) | Series-level. Every edition works the same stage list; a curated badge works the ones staff picked |
 
 **Holds are binary.** There is no `maintenance` state: a revoke DELETES the row. Rank is derived live
 from `earned_at` among current holders, so if a series grows, whoever first clears the harder iteration
@@ -35,6 +35,49 @@ takes #1.
 
 **`is_holo`** is a live cosmetic flag (100% including DLC on every gating stage). It flips both ways and
 is worth no XP.
+
+### Curated badges (owner, 2026-12)
+
+A **curated badge** is a hand-made badge inside a series, over some of its stages: Crash Bandicoot's "Mainline"
+beside its Ultra HD and Legacy HD. Staff make it on the series' admin page (a name, the stages it asks for).
+Nothing creates, fills or extends one automatically: a stage added to the series later is not on it until picked.
+
+It is a `GroupBadge` with `is_curated`, so holds, holo, Mastery, moments, announcements and the nightly reconcile
+are the ones every badge uses. What differs:
+
+| | Ultra HD / Legacy HD (a **main edition**) | Curated badge |
+|---|---|---|
+| Stages | every stage of the series its platforms cover | the picked ones (`GroupBadge.stages`). None picked means it cannot be earned |
+| Platforms | its own | all of them, as one badge. A platform split is made by hand, through the games picked |
+| A stage is required when | its own rule says so | a main edition's rule says so (below) |
+| How many stages | the series' policy (`all` / `min_count`) | always every one |
+| Points | 500 a stage and the flat 600 | **the flat 600 only**: the main editions already pay for those stages |
+| Title | the series' title | its own (`GroupBadge.title`), or none. Never the series' |
+| Full Set, Series Master | counts | never counts: adding one must not take a Full Set from the hunters who hold it |
+| Name and link | the platform group's | its own (`name`), with a `key` made from it |
+
+**It borrows the main editions' gating rules.** A delisted game gates Legacy HD and not Ultra HD, so "every
+platform" has no single answer of its own. `curated_group_input` carries each ACTIVE platform group's rule, and a
+game gates the curated badge when it would gate any of them (`delisting_blocks`). So a stage is asked for there
+exactly when Ultra HD or Legacy HD would ask for it, whether or not this series has that edition live.
+
+**Its `platform_group` is only a look.** Every curated badge points at one seeded, INACTIVE `PlatformGroup` row
+(`PlatformGroup.CURATED_KEY`) that supplies the medallion's shape and backing. It is inactive on purpose: everything that offers
+or creates editions reads `is_active=True` and so passes over it, and `clean()` refuses to activate it. Its
+`platforms` are what the pages print and the Game page checks (the engine uses the active editions' own), so a
+platform added to an edition has to be added to it too.
+
+**Read `GroupBadge.key` and `.label`, never `platform_group.key` / `.name`,** to tell a series' badges apart:
+all the curated badges of a series share one platform group. `key` is stored and set once, because
+`SeriesBadgeStanding.group_progress` and `?group=` links are keyed on it: renaming a badge keeps its link.
+
+**Where it does not show.** `group_progress` carries it (that is the "3 of 5" on every surface), but it has no
+`SeriesEditionStanding` row and no slice in `ProfileEditionStanding`: those are per platform edition. Its 600 is in the
+series total and the grand total. Its stages pay nothing, so a hunter can have progress in one and no points in the series
+(a stage no live main edition covers): the standing row is kept for that progress, and the series board, which ranks
+points, reads only rows with some. The chaser's progress fraction is the best MAIN edition's, so finishing a small
+curated badge never reads as a series at 100%, and Home keeps pointing a hunter who holds only that at the rest of
+the series (`closest_badge`).
 
 ### Mastery, Full Set, Series Master (phase 4)
 
@@ -301,7 +344,8 @@ never as the flag.
 | `trophies/services/badge_apply.py` | The ORM seam: plan, diff, apply, announce, recompute. Owns `earned_count` |
 | `trophies/services/badge_xp.py` | XP + progress model. Writes the three standing tables |
 | `trophies/services/excused_trophies.py` | Staff-flagged unobtainable trophies: what is excused, and whether a hunter has earned everything else |
-| `trophies/services/badge_adapters.py` | Side effects: titles, events, the Discord announcement |
+| `trophies/services/badge_adapters.py` | Side effects: titles (`badge_gives_title_q` is THE rule for which badges give a title), events, the Discord announcement |
+| `trophies/services/badge_delete_service.py` | `plan_delete` / `execute_delete`: what goes with a series or one badge, and what refuses it. Behind `delete_badge` |
 | `trophies/services/badge_leaderboards.py` | All board reads ("Lane B") |
 | `trophies/services/collection_service.py` | The hunter's Collection wall + `closest_badge` |
 | `trophies/services/badge_coverage_service.py` | Curator audit: games missing from a series' stages. `series_candidates()` is THE definition of a series' games (audit + stage generator) |
@@ -345,9 +389,11 @@ The corollary: a badge with no gating stages left is **revoked** (unearnable, so
 still pays its stage XP. Only the completion bonus is withheld — that one is for finishing a badge that
 can no longer be finished.
 
-XP accrues **per group badge**, so a two-edition series is worth twice a one-edition series. It sums into
+XP accrues **per main edition**, so a two-edition series is worth twice a one-edition series. A curated badge adds
+its completion bonus and nothing per stage. It all sums into
 `SeriesBadgeStanding` (per series) and `ProfileBadgeStanding` (grand total), with `ProfileEditionStanding`
-holding the same totals sliced per edition to back the boards' edition filter.
+holding the main editions' points sliced per edition to back the boards' edition filter (so the slices sum to the
+total less any curated bonuses).
 
 `recompute_standing` writes a fourth store in the same pass: `SeriesEditionStanding`, one row per (profile,
 series, STARTED edition), carrying that edition's points AND its own `advanced_at`. It costs no extra
@@ -403,6 +449,22 @@ company pages) and are retained for rollback and audit.
 **A sync must never write `Trophy.is_unobtainable`.** It is staff data. `create_or_update_trophy_from_trophy_data`
 saves PSN's fields by name (`update_fields`); a full `save()` there writes back the flag as it was read, which
 undoes a staff flag set while the sync ran.
+
+**Never delete a `BadgeSeries` or `GroupBadge` row directly; run `delete_badge`.** `Stage`, `SeriesBadgeStanding`
+and `SeriesEditionStanding` join a series by its slug, and a hunter's title is a row of its own, so nothing
+cascades to them: a bare delete leaves stages counted in the site's totals, points rows, and titles no badge gives
+(which `sync_series_titles` cannot see either, since it works from the badges that exist). The admin's delete is
+switched off for this reason. Holds and their dates ARE cascade-deleted: a badge made again later is earned again,
+with the original completion dates.
+
+**Make the curated badge BEFORE adding stages to its series.** When a series badge is turned into a curated one
+and its series then grows, the order matters: grow it first and the next evaluation revokes the old badge (and its
+title) from everyone who has not done the new stages, before there is a curated badge to hold.
+
+**A title goes when the last badge giving it goes, and only after the run's awards.** Several badges can give one
+title (a main edition through its series, a curated badge through its own field). `revoke_badge_title_if_orphaned` asks
+whether ANY badge the hunter still holds gives it, across series, and `apply_changes` asks once every hold is written:
+a run that swaps one giver for another must leave the title worn and its date alone.
 
 **Scope by SERIES, never by badge.** `recompute_standing` REPLACES a series' standing from only the
 editions it is handed. Evaluate one edition of a two-edition series and the other's XP silently becomes
@@ -516,6 +578,16 @@ stage_number)` is checked per row. Renumbering changes no badge, hold or XP: the
 engine keys stages live. The one place a raw number shows is the Challenge Optimizer ("Stage 3"), from its
 15-minute pool cache.
 
+**A series' badges are two lists on its page.** "Main editions" holds one row per platform group (the group locks once
+saved). "Curated badges" holds the hand-made ones: name, stages, optional art, optional title, live or not.
+
+- Save a NEW series and its stages first: the stage picker offers only the stages of the series being edited.
+- A curated badge can be saved hidden with no stages, but not made live (here, in the badge list or by its action)
+  without one that is not a bonus stage: nobody could earn it.
+- Two names too alike to have different links ("Mainline", "mainline!") are refused, and so is a main edition's name.
+- Making one live shows it at once, unearned. `evaluate_badges --series <slug>` gives it to everyone who already
+  qualifies, dated by when they finished (the nightly run would too).
+
 **Stages can be generated.** For franchise, series and developer badges the stage list follows a formula
 (one stage per origin game, oldest first or by studio; a standalone expansion such as Death of the
 Outsider is its own origin game, so its own stage), so `generate_badge_stages <series_slug>` builds it
@@ -569,6 +641,7 @@ bundle members included, by `concepts_filing_studio`, the same rule `generate_ba
 | Command | Usage | Purpose |
 |---|---|---|
 | `evaluate_badges` | `<username>`, `--all`, `--series <slug>`, `--dry-run`, `--compare-legacy` | The runner. Nightly `--all` is the reconcile that keeps every figure honest |
+| `delete_badge` | `<series_slug>`, `--badge KEY`, `--replaced-by SLUG`, `--confirm` | Deletes a series or one badge of it with its stages, points rows and titles. Shows what would go unless `--confirm` (see [management-commands](../guides/management-commands.md)) |
 | `audit_badge_coverage` | `--dry-run`, `--always` | Emails franchise/collection/developer series that are missing games (developer = studio + subsidiaries + former identities, developed credits only), plus developer series pinned to a renamed company |
 | `generate_badge_stages` | `<series_slug>`, `--append`, `--dry-run` | Builds a series' stages, one per origin game (see [management-commands](../guides/management-commands.md)) |
 | `convert_series_to_groups` | see `--help` | Cutover seeding: builds `BadgeSeries` + `GroupBadge` from the legacy rows |

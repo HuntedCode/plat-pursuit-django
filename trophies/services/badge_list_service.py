@@ -82,7 +82,7 @@ def _edition_progress(gb, held, progress):
     An edition with no entry (never touched, or no standing row at all) reads 0 over its catalogue
     count, which is what `required_stages` is for.
     """
-    raw = (progress.get(gb.series.series_slug) or {}).get(gb.platform_group.key)
+    raw = (progress.get(gb.series.series_slug) or {}).get(gb.key)
     cleared, gating = raw if isinstance(raw, (list, tuple)) and len(raw) == 2 else (0, 0)
     if held:
         total = gating or gb.required_stages

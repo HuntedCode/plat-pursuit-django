@@ -26,7 +26,7 @@ from trophies.services.badge_orchestrator import (
     resolve_group_badges, build_catalog, evaluate_with_catalog,
 )
 from trophies.services.badge_adapters import (
-    grant_series_title, revoke_series_title_if_orphaned, emit_badge_earned, announce_badges_earned,
+    grant_badge_title, revoke_badge_title_if_orphaned, emit_badge_earned, announce_badges_earned,
 )
 from trophies.services.badge_xp import recompute_standing
 
@@ -111,7 +111,7 @@ def apply_changes(profile, changes, gb_map: dict) -> dict:
                 country_code=getattr(profile, 'country_code', '') or '',
             )
             GroupBadge.objects.filter(id=gb.id).update(earned_count=F('earned_count') + 1)
-            grant_series_title(profile.id, gb.series)
+            grant_badge_title(profile.id, gb)
             emit_badge_earned(profile.id, gb.id)
             # Its celebration, played on the hunter's next My Pursuit page (moment_service). Every award path
             # comes through here, nightly and rechecks included: a badge earned is news however it was noticed.
@@ -128,7 +128,6 @@ def apply_changes(profile, changes, gb_map: dict) -> dict:
             GroupBadge.objects.filter(id=gb.id).update(
                 earned_count=Greatest(F('earned_count') - 1, 0)
             )
-            revoke_series_title_if_orphaned(profile.id, gb.series)
             result['revoked'].append(gb.id)
         elif ch.action == 'update':
             # Held badge stays held: resync the live flags. earned_at moves when the iteration changes; mastery
@@ -138,6 +137,11 @@ def apply_changes(profile, changes, gb_map: dict) -> dict:
                 fields['mastered_at'] = (ch.mastered_date or timezone.now()) if ch.mastery == 'gained' else None
             UserGroupBadge.objects.filter(profile=profile, group_badge=gb).update(**fields)
             result['updated'].append(gb.id)
+    # Titles are taken back LAST, once every hold of this run is written. One title can be given by two badges, and
+    # when one run loses the first and earns the second, checking at the revoke would delete the title and grant a
+    # new one: the hunter would find it no longer worn, and earned today.
+    for gb_id in result['revoked']:
+        revoke_badge_title_if_orphaned(profile.id, gb_map[gb_id])
     return result
 
 

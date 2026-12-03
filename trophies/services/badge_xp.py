@@ -2,7 +2,11 @@
 
 DECIDED model (design doc §5): flat XP per gating stage cleared + a flat badge-completion bonus, NO holo XP.
 XP accrues PER GROUP BADGE (Legacy HD and Ultra HD are different games) and sums into a per-series total.
-Progress (for the "chasers" leaderboard) is the furthest-along fraction over the series' group badges.
+Progress (for the "chasers" leaderboard) is the furthest-along fraction over the series' main editions.
+
+A CURATED badge (owner, 2026-12) pays the completion bonus and NOTHING per stage: its stages are the series' own,
+and the main editions already pay for them. Its bonus counts in the series total and the grand total. It is not a
+platform edition, so it has no edition board row and no edition slice of the points.
 
 `compute_series_standings` is PURE (no ORM) -- fed the engine's per-series GroupBadgeResults, it returns
 {series_slug: SeriesStanding}. `recompute_standing` is the one write seam: it recomputes a profile's standing
@@ -54,7 +58,7 @@ def _group_badge_xp(result) -> int:
     base_earned=False), yet still pays its stage XP. Only the COMPLETION BONUS is withheld, because that
     one is for finishing the badge and the badge can no longer be finished.
     """
-    xp = result.xp_stage_count * XP_PER_STAGE
+    xp = 0 if result.curated else result.xp_stage_count * XP_PER_STAGE
     if result.base_earned:
         xp += XP_BADGE_COMPLETION_BONUS
     return xp
@@ -79,11 +83,13 @@ def edition_display_state(held: bool, cleared: int, gating: int) -> tuple:
 
 def compute_series_standings(results_by_series: dict) -> dict:
     """Pure. results_by_series: {series_slug: [GroupBadgeResult, ...]}. Returns {series_slug: SeriesStanding}.
-    Series XP sums the group badges' XP; progress is the single best group's cleared/gating fraction."""
+    Series XP sums the group badges' XP; progress is the single best main edition's cleared/gating fraction. Not a
+    curated badge's: one covers part of the series, so finishing a small one would read as the series at 100%. It
+    speaks for the series only when nothing else is live."""
     out = {}
     for slug, results in results_by_series.items():
         xp = sum(_group_badge_xp(r) for r in results)
-        best = max(results, key=_fraction, default=None)
+        best = max([r for r in results if not r.curated] or results, key=_fraction, default=None)
         advanced_at = None
         if best is not None and best.gating_count:
             cleared, total = best.base_satisfied_count, best.gating_count
@@ -91,6 +97,10 @@ def compute_series_standings(results_by_series: dict) -> dict:
             advanced_at = _advanced_at(best)
         else:
             cleared = total = progress_bp = 0
+        if advanced_at is None:
+            # No main edition started, so any points are curated badges' bonuses: dated by the last of them.
+            advanced_at = max((r.earned_date for r in results if r.curated and r.base_earned and r.earned_date),
+                              default=None)
         out[slug] = SeriesStanding(xp, progress_bp, cleared, total, advanced_at)
     return out
 
@@ -171,7 +181,7 @@ def monthly_xp(results, tz=None) -> dict:
         for stage in res.stages:
             # `base_satisfied` alone, not `gates and base_satisfied`: a stage that stopped gating still
             # pays. Out-of-scope stages already report base_satisfied=False, so this needs no scope test.
-            if stage.base_satisfied:
+            if stage.base_satisfied and not res.curated:      # a curated badge's stages pay nothing
                 key = _key(stage.base_date)
                 if key:
                     buckets[key] += XP_PER_STAGE
@@ -217,12 +227,12 @@ def _upsert(model, lookup: dict, defaults: dict) -> None:
 def recompute_standing(profile_id, desired: dict, group_badges) -> None:
     """Write seam: recompute the EVALUATED series' standings from the current DesiredState and upsert them.
     Only touches series present in `group_badges` (a scoped --series run leaves other series intact); a series
-    that drops to 0 XP is removed. The grand total is re-summed from ALL the profile's series rows, so scoped
+    with no points and no badge started is removed. The grand total is re-summed from ALL the profile's series rows, so scoped
     runs keep it correct. Recompute-from-scratch, so it can't drift.
 
     INVARIANT (load-bearing -- scope by SERIES, never by individual edition): `group_badges` MUST contain EVERY
     live edition of any series it touches. Each series' standing is a full REPLACE computed only from the passed
-    editions -- xp is SUMMED over them, progress_bp is the MAX, and group_progress is keyed per edition -- so a
+    badges -- xp is SUMMED over them, progress_bp is the MAX over the main ones, and group_progress is keyed per badge -- so a
     partial-series call (e.g. a future incremental sync scoped to one changed edition) would undercount xp and
     drop the sibling editions' group_progress. All current callers (evaluate_badges --all / --series / a
     username) resolve full series, which honors this.
@@ -261,11 +271,16 @@ def recompute_standing(profile_id, desired: dict, group_badges) -> None:
     with connection.cursor() as cur:
         cur.execute('SELECT pg_advisory_xact_lock(%s, %s)', [_RECOMPUTE_LOCK_NS, profile_id])
 
-    standings = compute_series_standings(_results_by_series(desired, group_badges))
-    positive = {slug: s for slug, s in standings.items() if s.xp > 0}
-    zeroed = [slug for slug, s in standings.items() if s.xp == 0]
+    results = _results_by_series(desired, group_badges)
+    standings = compute_series_standings(results)
+    # Kept on points OR progress. They part only on a curated badge, whose stages pay nothing: a hunter one stage into
+    # one, in a series whose live main editions do not cover that stage, has progress to show and no points. The
+    # boards leave such a row out (`badge_leaderboards._series_board_qs`).
+    kept = {slug: s for slug, s in standings.items()
+            if s.xp > 0 or any(r.base_satisfied_count for r in results[slug])}
+    dropped = [slug for slug in standings if slug not in kept]
 
-    # Per-EDITION read-model {slug: {platform_group_key: [cleared, gating]}} for every EARNABLE edition.
+    # Per-BADGE read-model {slug: {GroupBadge.key: [cleared, gating]}} for every EARNABLE badge, curated included.
     # The engine already computed these per-group results; materializing them lets the Collection wall read each
     # edition's OWN progress without re-evaluating. Same recompute-from-scratch seam as the rest of the standing.
     #
@@ -279,7 +294,8 @@ def recompute_standing(profile_id, desired: dict, group_badges) -> None:
     # `gating_count == 0` means the badge is not offered in that group at all (every stage's games delisted or
     # unobtainable there), so it is deliberately still skipped: an unearnable edition must advertise no chase.
     group_prog = defaultdict(dict)
-    # Per-edition XP for each series, same pass. Only positive entries are stored: a zero contributes
+    # Per-edition XP for each series, same pass, main editions only (it is summed per PLATFORM edition, which a
+    # curated badge is not; its bonus is in the series' own `xp`). Only positive entries are stored: a zero contributes
     # nothing to the sum it exists for, and keeping them would grow the blob with every seeded edition.
     group_xp = defaultdict(dict)
     # The per-edition BOARD rows, from the same pass. Only STARTED editions get one
@@ -290,7 +306,7 @@ def recompute_standing(profile_id, desired: dict, group_badges) -> None:
     # `advanced_at` here is the EDITION's own date. `_advanced_at` has always taken a per-edition
     # `GroupBadgeResult`; `compute_series_standings` computes it for the furthest-along edition and drops
     # the rest, which is what made the per-edition board tiebreak on a date from a different edition.
-    # Read ONCE for the whole recompute: this seam writes one row per positive series, one per started
+    # Read ONCE for the whole recompute: this seam writes one row per kept series, one per started
     # edition, and the grand total, and both mirrored values are the same for every one of them. Hoisted
     # above the build loop so the edition rows are complete when constructed rather than stamped in a
     # second pass.
@@ -298,18 +314,18 @@ def recompute_standing(profile_id, desired: dict, group_badges) -> None:
 
     # FLAT, not keyed by series: they are written in ONE delete + ONE insert for the whole recompute (see
     # below), so there is nothing to look up per series. Assumes `group_badges` is DISTINCT -- true for
-    # every caller (`GroupBadge` is unique per (series, platform_group) and they all pass a plain
-    # FK-filtered queryset), and the one statement in this seam that would raise rather than shrug if a
+    # every caller (a main edition is unique per (series, platform_group), a curated badge gets no row here, and they
+    # all pass a plain FK-filtered queryset), and the one statement in this seam that would raise rather than shrug if a
     # join ever made it otherwise.
     edition_rows = []
     for gb in group_badges:
         r = desired.get(gb.id)
         if r is not None and r.gating_count > 0:
-            group_prog[gb.series.series_slug][gb.platform_group.key] = [r.base_satisfied_count, r.gating_count]
-        if r is not None:
+            group_prog[gb.series.series_slug][gb.key] = [r.base_satisfied_count, r.gating_count]
+        if r is not None and not gb.is_curated:
             xp = _group_badge_xp(r)
             if xp:
-                group_xp[gb.series.series_slug][gb.platform_group.key] = xp
+                group_xp[gb.series.series_slug][gb.key] = xp
             # STARTED **or** PAID. `base_satisfied_count` counts gating stages cleared; `xp_stage_count`
             # counts every in-scope stage cleared. Those coincided until 2026-09 -- the comment that used
             # to sit here said so, and used it to justify gating on membership alone -- and rule 2 broke
@@ -320,19 +336,19 @@ def recompute_standing(profile_id, desired: dict, group_badges) -> None:
             # reads ProfileEditionStanding, summed from the xp>0-gated `group_xp` blob) while
             # `series_edition_rank` said they were not chasing it at all. Two boards, one click apart,
             # opposite answers about the same person. Both conditions, so the two agree by inclusion --
-            # and `sum(SeriesEditionStanding.xp)` matches `SeriesBadgeStanding.xp` again.
+            # and `sum(SeriesEditionStanding.xp)` matches `SeriesBadgeStanding.xp` again, less curated bonuses.
             #
             # Still not gated on `xp` itself: a stage worth 0 points must not erase a visibly chasing
             # hunter, which is the failure this board was rebuilt to fix.
             if r.base_satisfied_count > 0 or r.xp_stage_count > 0:
                 edition_rows.append(SeriesEditionStanding(
                     profile_id=profile_id, series_slug=gb.series.series_slug,
-                    platform_group_key=gb.platform_group.key,
+                    platform_group_key=gb.key,
                     xp=xp, stages_cleared=r.base_satisfied_count, gating_count=r.gating_count,
                     advanced_at=_advanced_at(r), country_code=country, is_linked=is_linked,
                 ))
 
-    for slug, s in positive.items():
+    for slug, s in kept.items():
         _upsert(SeriesBadgeStanding, {'profile_id': profile_id, 'series_slug': slug},
                 {'xp': s.xp, 'progress_bp': s.progress_bp,
                  'stages_cleared': s.stages_cleared, 'stages_total': s.stages_total,
@@ -340,8 +356,8 @@ def recompute_standing(profile_id, desired: dict, group_badges) -> None:
                  'group_xp': dict(group_xp.get(slug, {})),
                  'advanced_at': s.advanced_at,
                  'country_code': country, 'is_linked': is_linked})
-    if zeroed:
-        SeriesBadgeStanding.objects.filter(profile_id=profile_id, series_slug__in=zeroed).delete()
+    if dropped:
+        SeriesBadgeStanding.objects.filter(profile_id=profile_id, series_slug__in=dropped).delete()
 
     # THE PER-EDITION BOARD ROWS: one DELETE + one INSERT for the whole recompute, replacing every touched
     # series' rows wholesale.
@@ -357,7 +373,7 @@ def recompute_standing(profile_id, desired: dict, group_badges) -> None:
     # with it. Both are preconditions -- without the lock this would be a torn board rather than an
     # IntegrityError, which is the quieter failure.
     #
-    # SCOPED to the series this call evaluated (`positive` + `zeroed` is exactly `standings`), never the
+    # SCOPED to the series this call evaluated (`kept` + `dropped` is exactly `standings`), never the
     # whole profile, for the same reason everything else here is: a `--series` run must leave the other
     # series alone. The delete IS the prune -- an edition that stopped being started simply is not in
     # `edition_rows`, and a series that zeroed out contributes none. That is also what keeps this store in
@@ -469,7 +485,7 @@ def badges_held_counts(profile_id):
 
     ONE grouped query for both halves -- the group is the edition key, so the per-edition split and the
     total come out of the same aggregate. Bounded by the number of editions, not by how many badges the
-    hunter holds.
+    hunter holds. Curated badges count in the TOTAL and in no edition, exactly as their points do.
 
     HELD, not "earned in the legacy sense": this reads `UserGroupBadge`, the new subsystem's surface, which
     is what the Collection and the milestones metric already count. `ProfileGamification.total_badges_earned`
@@ -481,16 +497,17 @@ def badges_held_counts(profile_id):
     "4,200 points, 7 badges" where only 6 of them produced any points. The whole reason this column exists
     is to make the points figure legible, which it cannot do if it is counting something else.
 
-    Editions do NOT overlap: a group badge belongs to exactly one platform group, so these sum to the total.
+    Editions do NOT overlap: a main edition belongs to exactly one platform group, so these plus the curated
+    badges sum to the total.
     """
     from django.db.models import Count
     from trophies.models import UserGroupBadge
 
     rows = (
         UserGroupBadge.objects.filter(profile_id=profile_id, group_badge__is_live=True)
-        .values('group_badge__platform_group__key')
+        .values('group_badge__platform_group__key', 'group_badge__is_curated')
         .annotate(n=Count('id'))
-        .values_list('group_badge__platform_group__key', 'n')
+        .values_list('group_badge__platform_group__key', 'group_badge__is_curated', 'n')
     )
-    by_edition = {key: n for key, n in rows if key}
-    return sum(n for _, n in rows), by_edition
+    by_edition = {key: n for key, curated, n in rows if key and not curated}
+    return sum(n for _, _, n in rows), by_edition

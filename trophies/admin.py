@@ -5135,20 +5135,152 @@ class PlatformGroupAdmin(admin.ModelAdmin):
     fields = ['key', 'name', 'platforms', 'exclude_delisted', 'medallion_shape', 'backing_key',
               'background_image', 'holo_background_image', 'sort_order', 'is_active']
 
+    def get_readonly_fields(self, request, obj=None):
+        # Every badge of the group stores this key (`GroupBadge.key`), and points and links are kept under it.
+        return ['key'] if obj else []
+
+    def has_delete_permission(self, request, obj=None):
+        """One at a time, so never the row every curated badge needs. A group with badges is protected anyway."""
+        return obj is not None and obj.key != PlatformGroup.CURATED_KEY
+
     @admin.display(description='Platforms')
     def platforms_display(self, obj):
         return ', '.join(obj.platforms or []) or '—'
 
 
+class MainEditionForm(forms.ModelForm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Its `key` is stored once, and progress is kept under it: a saved edition never becomes another one.
+        self.fields['platform_group'].disabled = bool(self.instance.pk)
+
+
+class MainEditionFormSet(BaseInlineFormSet):
+    def clean(self):
+        """One badge per platform group. The database says so too, but that constraint is conditional
+        (`is_curated=False`), and a condition on a field the form does not carry is never checked by the form: a
+        duplicate would be a 500 instead of a message."""
+        super().clean()
+        seen = set()
+        for form in self.forms:
+            group = getattr(form, 'cleaned_data', {}).get('platform_group')
+            if group is None:
+                continue
+            if group.pk in seen:
+                form.add_error('platform_group', f'This series already has a {group.name} badge.')
+            seen.add(group.pk)
+
+
 class GroupBadgeInline(admin.TabularInline):
-    """Manage a series' group badges (Legacy HD / Ultra HD / ...) right on the BadgeSeries page."""
+    """A series' main editions (Legacy HD / Ultra HD / ...), right on the BadgeSeries page. Never deleted here: see
+    `BadgeSeriesAdmin.has_delete_permission`."""
     model = GroupBadge
+    form = MainEditionForm
+    formset = MainEditionFormSet
     extra = 0
+    can_delete = False
+    verbose_name = 'main edition'
+    verbose_name_plural = 'main editions'
     fields = ['platform_group', 'is_live',
               'badge_image_override', 'holo_badge_image_override', 'funded_by_override',
               'earned_count', 'required_stages']
     readonly_fields = ['earned_count', 'required_stages']
     raw_id_fields = ['funded_by_override']
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).filter(is_curated=False).select_related('series', 'platform_group')
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'platform_group':
+            kwargs['queryset'] = PlatformGroup.objects.exclude(key=PlatformGroup.CURATED_KEY)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+
+NO_STAGES_MESSAGE = ('Pick its stages before making it live: it needs at least one that is not a bonus stage, or nobody '
+                     'can earn it.')
+
+
+class CuratedBadgeForm(forms.ModelForm):
+    class Meta:
+        model = GroupBadge
+        fields = ['name', 'stages', 'title', 'is_live',
+                  'badge_image_override', 'holo_badge_image_override', 'funded_by_override']
+        help_texts = {
+            'name': "What it is called inside its series, e.g. 'Mainline'. Renaming it later never changes its link.",
+            'badge_image_override': "Blank shows the series' artwork.",
+            'holo_badge_image_override': "Blank shows the series' holo artwork.",
+            'funded_by_override': "Only for artwork of its own: blank credits whoever funded the series' artwork.",
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields['name'].required = True
+        self.instance.is_curated = True
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get('is_live') and not GroupBadge.stages_make_a_badge(cleaned.get('stages') or ()):
+            self.add_error('stages', NO_STAGES_MESSAGE)
+        return cleaned
+
+    def save(self, commit=True):
+        if not self.instance.platform_group_id:
+            self.instance.platform_group = PlatformGroup.objects.get(key=PlatformGroup.CURATED_KEY)
+        return super().save(commit)
+
+
+class CuratedBadgeFormSet(BaseInlineFormSet):
+    def clean(self):
+        """Each curated badge needs a name of its own inside the series, a platform edition's included, and a link of
+        its own (`GroupBadge.key`, made from its first name and kept through a rename)."""
+        super().clean()
+        keys = {key: name for key, name in PlatformGroup.objects.values_list('key', 'name')}
+        names = {name.casefold(): name for name in keys.values()}
+        for form in self.forms:                       # the saved ones first: theirs is already in links
+            if form.instance.key:
+                keys[form.instance.key] = form.instance.name
+        for form in self.forms:
+            name = getattr(form, 'cleaned_data', {}).get('name')
+            if not name:
+                continue
+            is_new, key = not form.instance.key, GroupBadge.curated_key(name)
+            clash = names.get(name.casefold()) or (keys.get(key) if is_new else None)
+            if not key:
+                form.add_error('name', 'Use a name with letters or numbers in it: its link is made from them.')
+            elif clash:
+                form.add_error('name', f'This is too close to "{clash}", which this series already uses.')
+            else:
+                names[name.casefold()] = name
+                if is_new:
+                    keys[key] = name
+
+
+class CuratedBadgeInline(admin.StackedInline):
+    """A series' curated badges: hand-picked stages, one badge across every platform (see `GroupBadge`)."""
+    model = GroupBadge
+    form = CuratedBadgeForm
+    formset = CuratedBadgeFormSet
+    extra = 0
+    can_delete = False
+    verbose_name = 'curated badge'
+    verbose_name_plural = ('curated badges (hand-picked stages. Save a new series and its stages first, then pick '
+                           'from them here. Changes reach hunters at the next evaluation)')
+    fields = [('name', 'is_live'), 'stages', 'title',
+              ('badge_image_override', 'holo_badge_image_override', 'funded_by_override'),
+              ('earned_count', 'required_stages')]
+    readonly_fields = ['earned_count', 'required_stages']
+    raw_id_fields = ['title', 'funded_by_override']
+    filter_horizontal = ['stages']
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).filter(is_curated=True).select_related('series', 'platform_group')
+
+    def formfield_for_manytomany(self, db_field, request, **kwargs):
+        if db_field.name == 'stages':
+            object_id = request.resolver_match.kwargs.get('object_id') if request.resolver_match else None
+            slug = BadgeSeries.objects.filter(pk=object_id).values('series_slug') if object_id else []
+            kwargs['queryset'] = Stage.objects.filter(series_slug__in=slug).order_by('stage_number')
+        return super().formfield_for_manytomany(db_field, request, **kwargs)
 
 
 @admin.register(BadgeSeries)
@@ -5159,8 +5291,8 @@ class BadgeSeriesAdmin(admin.ModelAdmin):
     search_fields = ['name', 'series_slug', 'description']
     autocomplete_fields = ['franchise', 'collection', 'developer']
     raw_id_fields = ['title', 'funded_by', 'submitted_by']
-    readonly_fields = ['created_at']
-    inlines = [GroupBadgeInline]
+    readonly_fields = ['created_at', 'former_slugs']
+    inlines = [GroupBadgeInline, CuratedBadgeInline]
     fieldsets = [
         ('Identity', {'fields': ['name', 'series_slug', 'badge_type', 'description']}),
         ('Completion policy', {
@@ -5181,8 +5313,14 @@ class BadgeSeriesAdmin(admin.ModelAdmin):
                 "and both light up. Leave blank unless this series genuinely shares a subject."
             ),
         }),
-        ('Meta', {'fields': ['created_at']}),
+        ('Meta', {'fields': ['created_at', 'former_slugs']}),
     ]
+
+    def has_delete_permission(self, request, obj=None):
+        """Deleting a series here leaves its stages, every hunter's points row and its title behind, and breaks its
+        links (stages and standings join on the slug, so nothing cascades). `python manage.py delete_badge` does
+        the whole job and shows what it will take away first."""
+        return False
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
         """Keep the picker to series that actually HOLD art. Offering a borrower here would let a
@@ -5196,7 +5334,7 @@ class BadgeSeriesAdmin(admin.ModelAdmin):
             kwargs['queryset'] = qs
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
-    @admin.display(description='Groups')
+    @admin.display(description='Badges')
     def group_count(self, obj):
         return obj.group_badges.count()
 
@@ -5205,20 +5343,35 @@ class BadgeSeriesAdmin(admin.ModelAdmin):
         return bool(obj.badge_image)
 
 
+class GroupBadgeForm(forms.ModelForm):
+    """The badge's own page and its row in the list. Its name and stages are on the series' page."""
+    def clean(self):
+        cleaned = super().clean()
+        # Only when this save turns it on: the list checks every row it shows.
+        if (self.instance.is_curated and cleaned.get('is_live') and 'is_live' in self.changed_data
+                and not GroupBadge.stages_make_a_badge(self.instance.stages.all())):
+            self.add_error('is_live', NO_STAGES_MESSAGE)
+        return cleaned
+
+
 @admin.register(GroupBadge)
 class GroupBadgeAdmin(admin.ModelAdmin):
+    form = GroupBadgeForm
     list_display = ['__str__', 'is_live', 'platform_group', 'series_type',
                     'earned_count', 'required_stages', 'rarity_class', 'art_preview']
-    list_filter = ['is_live', 'platform_group', 'series__badge_type']
+    list_filter = ['is_live', 'is_curated', 'platform_group', 'series__badge_type']
     list_editable = ['is_live']
     list_select_related = ['series', 'platform_group', 'funded_by_override', 'series__funded_by', 'series__submitted_by']
-    search_fields = ['series__name', 'series__series_slug']
-    raw_id_fields = ['series', 'funded_by_override']
-    readonly_fields = ['created_at', 'earned_count', 'required_stages',
+    search_fields = ['name', 'series__name', 'series__series_slug']
+    raw_id_fields = ['funded_by_override']
+    # What the badge IS never changes here: its `key` is stored, and progress and links are kept under it.
+    readonly_fields = ['series', 'platform_group', 'key', 'created_at', 'earned_count', 'required_stages',
                        'rarity_pct', 'rarity_rank', 'rarity_class', 'art_preview']
     actions = ['mark_live', 'mark_hidden']
     fieldsets = [
-        ('Badge', {'fields': ['series', 'platform_group', 'is_live']}),
+        ('Badge', {'fields': ['series', 'platform_group', 'key', 'is_live'],
+                   'description': "Badges are added on their series' page. So are a curated badge's name, stages and "
+                                  "title."}),
         ('Artwork overrides (blank = inherit the series default)', {
             'fields': ['badge_image_override', 'holo_badge_image_override', 'funded_by_override', 'art_preview'],
         }),
@@ -5226,6 +5379,16 @@ class GroupBadgeAdmin(admin.ModelAdmin):
             'fields': ['earned_count', 'required_stages', 'rarity_pct', 'rarity_rank', 'rarity_class', 'created_at'],
         }),
     ]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        """`python manage.py delete_badge <series> --badge <key>`: see `BadgeSeriesAdmin.has_delete_permission`."""
+        return False
+
+    def get_changelist_form(self, request, **kwargs):
+        return super().get_changelist_form(request, **{'form': GroupBadgeForm, **kwargs})
 
     @admin.display(description='Type')
     def series_type(self, obj):
@@ -5243,8 +5406,14 @@ class GroupBadgeAdmin(admin.ModelAdmin):
 
     @admin.action(description='Mark selected group badges LIVE')
     def mark_live(self, request, queryset):
-        n = queryset.update(is_live=True)
+        refused = [gb for gb in queryset.filter(is_curated=True, is_live=False)
+                   .select_related('series', 'platform_group').prefetch_related('stages')
+                   if not GroupBadge.stages_make_a_badge(gb.stages.all())]
+        n = queryset.exclude(pk__in=[gb.pk for gb in refused]).update(is_live=True)
         self.message_user(request, f'Marked {n} group badge(s) live.')
+        if refused:
+            names = ', '.join(str(gb) for gb in refused)
+            self.message_user(request, f'Left hidden: {names}. {NO_STAGES_MESSAGE}', messages.WARNING)
 
     @admin.action(description='Mark selected group badges HIDDEN')
     def mark_hidden(self, request, queryset):

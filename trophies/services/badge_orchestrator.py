@@ -23,11 +23,11 @@ from django.db import transaction
 from django.db.models import Prefetch, Q, QuerySet
 
 from trophies.models import (
-    Stage, Concept, ConceptTrophyGroup, Game, ConceptBundle, ProfileGame, ProfileTrophyGroup, GroupBadge,
-    TrophyGroup,
+    Stage, Concept, ConceptTrophyGroup, Game, ConceptBundle, PlatformGroup, ProfileGame, ProfileTrophyGroup,
+    GroupBadge, TrophyGroup,
 )
 from trophies.services.badge_engine import (
-    GameState, StageInput, GroupInput, SeriesInput, evaluate_group_badge, evaluate_stage,
+    GameState, StageInput, GroupInput, SeriesInput, curated_group_input, evaluate_group_badge,
 )
 from trophies.services.excused_trophies import BASE_GROUP, ExcusedProgress, candidates, excused_lists
 from trophies.services.stage_membership import in_series_q
@@ -179,9 +179,60 @@ def build_catalog(group_badges, *, whole_catalogue=False):
     # in-memory game_state lookups and badge_detail_service read it. `group_tg_ids` is always the explicit
     # list: the group read below and the badge page's group cards both use it. `excused` is the catalogue's
     # lists with a flagged trophy, empty until staff flag one (a seek on a partial index, once per catalogue).
-    return {'group_badges': group_badges, 'stages': stages, 'game_ids': game_ids, 'group_tg_ids': group_tg_ids,
-            'game_filter': game_filter, 'tg_filter': tg_filter, 'uses_subquery': whole_catalogue,
-            'excused': excused_lists(game_ids)}
+    # `picked` / `curated_input`: what a curated badge is made of. Two small queries, sent only when the catalogue
+    # holds one.
+    picked, curated_input = _curated_inputs(group_badges)
+    by_series = defaultdict(list)
+    for st in stages:
+        by_series[st.series_slug].append(st)
+    return {'group_badges': group_badges, 'stages': stages, 'by_series': by_series, 'game_ids': game_ids,
+            'group_tg_ids': group_tg_ids, 'game_filter': game_filter, 'tg_filter': tg_filter, 'uses_subquery': whole_catalogue,
+            'excused': excused_lists(game_ids), 'picked': picked, 'curated_input': curated_input}
+
+
+def edition_input(platform_group) -> GroupInput:
+    return GroupInput(frozenset(platform_group.platforms), platform_group.exclude_delisted)
+
+
+def _curated_inputs(group_badges):
+    """({curated badge id: its picked stage ids}, the GroupInput every curated badge shares). The rules are the
+    ACTIVE platform editions', whether or not this series has them live: they say what each platform asks for."""
+    curated = [gb.id for gb in group_badges if gb.is_curated]
+    if not curated:
+        return {}, None
+    picked = {gb_id: set() for gb_id in curated}
+    for gb_id, stage_id in (GroupBadge.stages.through.objects.filter(groupbadge_id__in=curated)
+                            .values_list('groupbadge_id', 'stage_id')):
+        picked[gb_id].add(stage_id)
+    return picked, curated_group_input(
+        edition_input(g) for g in PlatformGroup.objects.filter(is_active=True).exclude(key=PlatformGroup.CURATED_KEY))
+
+
+def badge_group_input(gb, catalog) -> GroupInput:
+    """The GroupInput a badge is evaluated (and displayed) with."""
+    return catalog['curated_input'] if gb.is_curated else edition_input(gb.platform_group)
+
+
+def badge_stages(gb, catalog) -> list:
+    """The catalogue stages a badge is made of: its series' stages, or the ones picked for a curated badge. None
+    picked is NO stages, which is a badge nobody can earn, never the whole series."""
+    stages = catalog['by_series'].get(gb.series.series_slug, [])
+    if gb.is_curated:
+        stages = [st for st in stages if st.id in catalog['picked'][gb.id]]
+    return stages
+
+
+def _evaluate_badges(catalog, stage_input) -> dict:
+    """{group_badge_id: GroupBadgeResult} for every badge in the catalogue. `stage_input(stage)` turns a stage into
+    the engine's input, with or without a hunter; it is built once per stage, however many badges share it."""
+    inputs = {st.id: stage_input(st) for st in catalog['stages']}
+    out = {}
+    for gb in catalog['group_badges']:
+        # A curated badge asks for every stage picked, whatever the series' own policy.
+        policy = SeriesInput() if gb.is_curated else SeriesInput(gb.series.completion_policy, gb.series.min_required)
+        out[gb.id] = evaluate_group_badge(policy, badge_group_input(gb, catalog),
+                                          [inputs[st.id] for st in badge_stages(gb, catalog)])
+    return out
 
 
 def recompute_required_stages(catalog) -> int:
@@ -224,18 +275,8 @@ def catalog_results(catalog) -> dict:
     GroupBadgeResult}. Nothing is complete, so only what every hunter shares is meaningful in it: the gating
     count (`recompute_required_stages`) and each edition's stage scope (the badge page's Series Master offer
     for a visitor who is not signed in). No queries."""
-    stages_by_series = defaultdict(list)
-    for st in catalog['stages']:
-        stages_by_series[st.series_slug].append(
-            StageInput(st.stage_number, tuple(catalog_stage_units(st, catalog)), st.is_bonus))
-    return {
-        gb.id: evaluate_group_badge(
-            SeriesInput(gb.series.completion_policy, gb.series.min_required),
-            GroupInput(frozenset(gb.platform_group.platforms), gb.platform_group.exclude_delisted),
-            stages_by_series.get(gb.series.series_slug, []),
-        )
-        for gb in catalog['group_badges']
-    }
+    return _evaluate_badges(catalog, lambda st: StageInput(
+        st.stage_number, tuple(catalog_stage_units(st, catalog)), st.is_bonus))
 
 
 def _catalog_game_state(g, obtainable=None):
@@ -378,17 +419,8 @@ def evaluate_with_catalog(profile, catalog, excused=None):
             full_date=completion_date,    # one bar: the group is the whole game it stands for
         )
 
-    stages_by_series = defaultdict(list)
-    for st in catalog['stages']:
-        units = stage_units(st, game_state, group_state)
-        stages_by_series[st.series_slug].append(StageInput(st.stage_number, tuple(units), st.is_bonus))
-
-    results = {}
-    for gb in catalog['group_badges']:
-        series_input = SeriesInput(gb.series.completion_policy, gb.series.min_required)
-        group_input = GroupInput(frozenset(gb.platform_group.platforms), gb.platform_group.exclude_delisted)
-        results[gb.id] = evaluate_group_badge(series_input, group_input, stages_by_series.get(gb.series.series_slug, []))
-    return results
+    return _evaluate_badges(catalog, lambda st: StageInput(
+        st.stage_number, tuple(stage_units(st, game_state, group_state)), st.is_bonus))
 
 
 def evaluate_profile(profile, group_badges=None):

@@ -37,6 +37,11 @@ Rules encoded here (see docs/design/rebuild/badge-backend-rebuild.md §3.3):
     holo under another name, so holo is that badge's top finish. Either way the edition is FINISHED when every
     in-scope stage is at the full bar, which is what Series Master reads.
   - A series' FULL SET and SERIES MASTER (`evaluate_series_rewards`) read the editions' results together.
+  - A CURATED badge (owner, 2026-12) is the same evaluation over the stages staff picked (the caller passes only
+    those), on every platform at once. It has no gating policy of its own: a game gates it when it would gate one
+    of the platform editions (`GroupInput.rules`), so a stage is asked for there exactly when an edition asks for
+    it. Always every stage picked, never a megamix's N of M. It pays no stage XP (badge_xp) and is never passed to
+    `evaluate_series_rewards`.
   - completion_policy 'all' -> every gating stage; 'min_count' (megamix) -> >= min_required gating stages.
 """
 from __future__ import annotations
@@ -72,6 +77,18 @@ class StageInput:
 class GroupInput:
     platforms: frozenset
     exclude_delisted: bool
+    #: A curated badge's: the platform editions' own inputs, whose gating rules it borrows. Empty on an edition,
+    #: which is its own rule.
+    rules: tuple = ()                 # tuple[GroupInput, ...]
+    curated: bool = False
+
+
+def curated_group_input(editions) -> GroupInput:
+    """The one GroupInput a curated badge is evaluated with: every edition's platforms, under whichever edition's
+    gating rule covers a game."""
+    editions = tuple(editions)
+    return GroupInput(frozenset().union(*(e.platforms for e in editions)), exclude_delisted=False,
+                      rules=editions, curated=True)
 
 
 @dataclass(frozen=True)
@@ -125,6 +142,8 @@ class GroupBadgeResult:
     #: The BONUS stages' results (list[StageResult]), apart from `stages`: everything that reads `stages`
     #: (XP buckets, the challenge planner) must never see them. The badge page reads both.
     bonus_stages: list = field(default_factory=list)
+    #: A curated badge's result: what the XP and the series rewards read to leave its stages out.
+    curated: bool = False
 
 
 # ------------------------------------------------------------------ per-game predicates ------------------
@@ -133,12 +152,17 @@ def _qualifies(g: GameState, group: GroupInput) -> bool:
     return bool(g.platforms & group.platforms)
 
 
+def delisting_blocks(platforms, group: GroupInput) -> bool:
+    """Would a delisted game on these platforms stop gating this badge? Only when every rule covering it excludes
+    delisted games: a PS3 and PS4 game still gates a curated badge, because it still gates Legacy HD. The ONE
+    reading of the delisted policy, shared with the badge page's grid."""
+    covering = [r for r in (group.rules or (group,)) if platforms & r.platforms]
+    return bool(covering) and all(r.exclude_delisted for r in covering)
+
+
 def _gates(g: GameState, group: GroupInput) -> bool:
-    if not g.is_obtainable:
-        return False
-    if g.is_delisted and group.exclude_delisted:
-        return False
-    return True
+    """For a QUALIFYING game: does it make its stage required?"""
+    return g.is_obtainable and not (g.is_delisted and delisting_blocks(g.platforms, group))
 
 
 # ------------------------------------------------------------------ evaluation ---------------------------
@@ -201,7 +225,8 @@ def _mastery(scoped: list, base_earned: bool, extra_stages: bool, earnable: bool
 
 
 def evaluate_group_badge(series: SeriesInput, group: GroupInput, stages: list) -> GroupBadgeResult:
-    """Evaluate one group badge (a BadgeSeries x PlatformGroup) for one profile. Pure."""
+    """Evaluate one badge of a series for one profile. Pure. `stages`: the series' stages, or a curated badge's
+    picked ones."""
     results = [evaluate_stage(s, group) for s in stages if not s.is_bonus]   # a bonus stage is tangential
     # ...to everything but mastery, which is every stage the edition covers.
     bonus = [evaluate_stage(s, group) for s in stages if s.is_bonus]
@@ -221,7 +246,8 @@ def evaluate_group_badge(series: SeriesInput, group: GroupInput, stages: list) -
         # The XP still travels. Those stages were genuinely cleared, and clawing points back because a
         # storefront closed would punish the hunter for someone else's decision.
         return GroupBadgeResult(False, False, 0, base_ok, holo_ok, None, results, xp_stage_count,
-                                bonus_stages=bonus, **_mastery(scoped, False, False, earnable=False))
+                                bonus_stages=bonus, curated=group.curated,
+                                **_mastery(scoped, False, False, earnable=False))
 
     if series.completion_policy == 'min_count':
         # Megamix. min_required applies to THIS group's gating stages; 0 means "all". (How min_required maps
@@ -236,7 +262,8 @@ def evaluate_group_badge(series: SeriesInput, group: GroupInput, stages: list) -
 
     earned_date = _earned_date(gating, series.completion_policy, need, base_earned)
     return GroupBadgeResult(base_earned, holo, gating_count, base_ok, holo_ok, earned_date, results,
-                            xp_stage_count, bonus_stages=bonus, **_mastery(scoped, base_earned, need < gating_count))
+                            xp_stage_count, bonus_stages=bonus, curated=group.curated,
+                            **_mastery(scoped, base_earned, need < gating_count))
 
 
 @dataclass(frozen=True)
@@ -253,7 +280,8 @@ def _latest(dates):
 
 
 def evaluate_series_rewards(editions: list) -> SeriesRewards:
-    """A series' rewards from EVERY live edition's result (a partial list gives a wrong answer). Pure.
+    """A series' rewards from EVERY live edition's result (a partial list gives a wrong answer). Pure. Curated
+    badges never count: staff adding one must not take a Full Set away from the hunters who hold it.
 
     Only editions that can be earned count (owner, 2026-10-25): an edition with nothing left to gate never
     makes a Full Set harder, as an unobtainable game never makes a badge harder. Both need 2+ of them.
@@ -263,7 +291,7 @@ def evaluate_series_rewards(editions: list) -> SeriesRewards:
       only when no single edition covers every stage. When one does, finishing it finishes the others too
       (satisfaction is cross-platform), so it would say nothing.
     """
-    earnable = [r for r in editions if r.gating_count > 0]
+    earnable = [r for r in editions if r.gating_count > 0 and not r.curated]
     if len(earnable) < 2:
         return SeriesRewards(False, None, False, False, None)
     full_set = all(r.base_earned for r in earnable)

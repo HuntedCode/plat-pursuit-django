@@ -1,6 +1,6 @@
 """`sync_series_titles`: reconcile UserTitle against the badges actually held.
 
-The gap it closes: `grant_series_title` runs ONLY on the `award` branch, and `diff` only emits `award`
+The gap it closes: `grant_badge_title` runs ONLY on the `award` branch, and `diff` only emits `award`
 when the badge is not already held -- so a badge earned before its series had a title never gets one,
 and re-running `evaluate_badges` cannot fix it. That understates a title's holders, and since a title is
 the UNION of its editions' earners, it made titles read rarer than the easiest edition granting them.

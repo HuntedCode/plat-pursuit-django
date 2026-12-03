@@ -130,7 +130,7 @@ class Command(BaseCommand):
                 self.stdout.write(f"  {profile.psn_username}:")
                 for ch in changes:
                     gb = gb_map[ch.group_badge_id]
-                    self.stdout.write(f"    {ch.action}: {gb.series.name} - {gb.platform_group.name}")
+                    self.stdout.write(f"    {ch.action}: {gb}")
                     totals[_ACTION_TOTAL[ch.action]] += 1
         else:
             # The catalog-level denorm, refreshed before the per-profile work. `required_stages` is a pure

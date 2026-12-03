@@ -361,14 +361,15 @@ def _attach_medallion(line, concept, game):
     per-edition, so both come from the same GroupBadge.
 
     Picks the edition whose platform group actually covers this game, falling back to the series' first
-    live edition -- a card for a PS5 completion shouldn't show the Legacy HD medallion.
+    live edition -- a card for a PS5 completion shouldn't show the Legacy HD medallion. Main editions only: the
+    line beside it is the SERIES' progress, which is a main edition's.
     """
     from trophies.models import GroupBadge
     from trophies.services.badge_detail_service import group_medallion_layers
 
     editions = list(
         GroupBadge.objects
-        .filter(series__series_slug=line['series_slug'], is_live=True)
+        .filter(series__series_slug=line['series_slug'], is_live=True, is_curated=False)
         .select_related('platform_group', 'series', 'series__submitted_by')
         .order_by('id')
     )
@@ -395,7 +396,7 @@ def _attach_medallion(line, concept, game):
     art = layers[-1:]
 
     line.update({
-        'edition': edition.platform_group.name,
+        'edition': edition.label,
         'medallion_layers': art,
         'medallion_is_avatar': is_avatar,
         # The edition ("Ultra HD", "Legacy HD") wears its own backing metal, same as everywhere else

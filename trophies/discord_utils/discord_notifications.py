@@ -438,9 +438,9 @@ def send_group_badges_earned_notification(profile, group_badges, rewards=()):
     for gb in group_badges:
         if shown >= _MAX_BADGE_LINES:
             break
-        # Series names are admin-authored free text; escaping the markdown characters keeps one badge from
+        # Series and curated badge names are admin-authored free text; escaping the markdown characters keeps one badge from
         # reformatting every line after it.
-        lines.append(f"{platinum_emoji} **{_escape_md(gb.series.name)}** ({gb.platform_group.name})")
+        lines.append(f"{platinum_emoji} **{_escape_md(gb.series.name)}** ({_escape_md(gb.label)})")
         shown += 1
     if count > shown:
         lines.append(f"…and {count - shown} more")
@@ -476,7 +476,7 @@ def _reward_lines(rewards, limit=_MAX_BADGE_LINES):
         return []
     lines = []
     for kind, gb, series in rewards[:max(limit, 0)]:
-        name = f"**{_escape_md(series.name)}**" + (f" ({gb.platform_group.name})" if gb else '')
+        name = f"**{_escape_md(series.name)}**" + (f" ({_escape_md(gb.label)})" if gb else '')
         lines.append(f"👑 {_REWARD_LABELS[kind]}: {name}")
     if len(rewards) > len(lines):
         lines.append(f"…and {len(rewards) - len(lines)} more")
