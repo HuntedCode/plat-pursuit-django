@@ -5,11 +5,13 @@ no points per stage, only the finishing bonus; no part in Full Set or Series Mas
 while the main editions always give the series'. And every surface tells a series' badges apart by `GroupBadge.key` /
 `.label`, because all its curated badges share one platform group.
 """
+import dataclasses
 import datetime as dt
 import re
 from unittest.mock import patch
 
 import pytest
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.db import IntegrityError, connection, transaction
@@ -34,7 +36,7 @@ from trophies.models import (
 from trophies.services import badge_leaderboards, collection_service, moment_service
 from trophies.services.badge_apply import evaluate_and_apply
 from trophies.services.badge_candidate_service import active_editions
-from trophies.services.badge_detail_service import get_badge_detail
+from trophies.services.badge_detail_service import BadgeDetail, _stage_name, get_badge_detail, group_medallion_layers
 from trophies.services.badge_engine import (
     GameState, GroupInput, SeriesInput, StageInput, curated_group_input, evaluate_group_badge,
 )
@@ -539,6 +541,159 @@ def test_the_share_card_draws_no_bar_for_a_series_not_started(crash):
     assert SeriesBadgeStanding.objects.get(profile=profile).stages_total == 2
     line = completion_card_service._badge_lines(profile, game.concept, game)[0]
     assert (line['stages_cleared'], line['stages_total']) == (0, 0)
+
+
+# ---------------------------------------------------------------- how the pages show it --------------------
+
+def _page(client, crash, profile=None, **params):
+    if profile:
+        client.force_login(profile.user)
+    response = client.get(reverse('badge_detail', args=['crash']), params, headers={'cf-ray': 'test'})
+    assert response.status_code == 200
+    return ' '.join(response.content.decode().split())
+
+
+def _tab(page, key):
+    """One segment of the page's badge switcher."""
+    return re.search(rf'<button[^>]*id="bd2-tab-{key}".*?</button>', page).group(0)
+
+
+def test_it_is_drawn_on_the_bronze_plate_unless_staff_pick_another(crash):
+    mainline = crash['mainline']
+    tier, layers, _ = group_medallion_layers(mainline)
+    assert tier == 'bronze' and '1_backdrop' in layers[0]
+    assert [group_medallion_layers(crash[k])[0] for k in ('ultra', 'legacy')] == ['platinum', 'gold']
+    mainline.platform_group.backing_key = 'silver'
+    tier, layers, _ = group_medallion_layers(mainline)
+    assert tier == 'silver' and '2_backdrop' in layers[0]
+
+
+def test_the_switcher_gives_its_size_where_an_edition_gives_its_platforms(client, crash):
+    page = _page(client, crash)
+    assert 'Curated &middot; </span>2 stages' in _tab(page, 'mainline') and 'PS5' not in _tab(page, 'mainline')
+    assert 'class="bd2-gbtn__plats">PS4 · PS5</span>' in _tab(page, 'ultra-hd')
+
+
+def test_its_panels_never_list_every_platform(client, crash):
+    """It covers them all, so the list says nothing: the hero says Curated, the requirements card only counts."""
+    page = _page(client, crash)
+    assert re.search(r'>Mainline</span> <span>&middot; Curated</span>', page)
+    assert page.count('class="bd-req__plats"') == 2         # Ultra HD and Legacy HD only
+    modal = client.get(reverse('group_badge_quick_peek', args=[crash['mainline'].pk])).content.decode()
+    assert '&middot; Curated' in modal and 'PSVITA' not in modal
+
+
+@pytest.mark.parametrize('count, tablet, desktop', [
+    (0, 1, 1), (2, 2, 2), (3, 3, 3), (4, 2, 4), (5, 3, 5), (6, 3, 3), (7, 3, 4), (11, 3, 4),
+])
+def test_the_switcher_fills_its_rows_evenly(count, tablet, desktop):
+    detail = BadgeDetail(**{f.name: None for f in dataclasses.fields(BadgeDetail)} | {'groups': [None] * count})
+    assert (detail.switcher_columns_tablet, detail.switcher_columns_desktop) == (tablet, desktop)
+
+
+def _comparison(crash, profile=None):
+    cmp = get_badge_detail(crash['series'], profile).comparison
+    return cmp, {r['number']: [(c['kind'], c['done']) for c in r['cells']] for r in cmp['rows']}
+
+
+def test_the_comparison_says_what_every_stage_is_to_every_badge(crash):
+    """Columns in the switcher's order (Ultra HD, Legacy HD, Mainline), rows in stage order."""
+    cmp, cells = _comparison(crash)
+    none, counts = (None, False), ('required', False)
+    assert [b['label'] for b in cmp['badges']] == ['Ultra HD', 'Legacy HD', 'Mainline']
+    assert list(cells) == [1, 2, 3, 4]
+    assert cells == {1: [counts, none, counts], 2: [counts, none, none],
+                     3: [none, counts, counts], 4: [none, counts, none]}
+    assert cmp['kinds'] == {'required'} and cmp['any_done'] is False
+
+
+def test_the_comparison_marks_bonus_and_retired_stages_apart(crash):
+    Stage.objects.filter(series_slug='crash', stage_number=2).update(is_bonus=True)
+    crash['games'][3].is_obtainable = False
+    crash['games'][3].save()
+    cmp, cells = _comparison(crash)
+    assert cells[2][0] == ('bonus', False) and cells[3] == [(None, False), ('retired', False), ('retired', False)]
+    assert cmp['kinds'] == {'required', 'bonus', 'retired'}
+
+
+def test_the_comparison_ticks_what_the_hunter_cleared_and_agrees_with_the_page(crash):
+    profile = _play(crash, 1, 4)
+    cmp, cells = _comparison(crash, profile)
+    assert cells[1] == [('required', True), (None, False), ('required', True)] and cells[4][1] == ('required', True)
+    assert cells[2][0] == ('required', False) and cmp['any_done'] is True
+    for column, g in enumerate(get_badge_detail(crash['series'], profile).groups):
+        marks = [row[column] for row in cells.values()]
+        assert sum(kind == 'required' for kind, _ in marks) == g.gating_count
+        assert sum(done for kind, done in marks if kind == 'required') == g.stages_cleared
+
+
+def test_the_comparison_costs_no_queries_and_its_heads_never_look_locked(crash):
+    """A visitor's medallions are all the same dark mount, and here they name the columns."""
+    detail = get_badge_detail(crash['series'], None)
+    before = [g.frame['state'] for g in detail.groups]
+    with CaptureQueriesContext(connection) as queries:
+        heads = detail.comparison['badges']
+    assert not queries.captured_queries
+    assert {b['frame']['state'] for b in heads} == {'earned'}
+    assert [g.frame['state'] for g in detail.groups] == before != ['earned'] * 3      # the page's own are untouched
+
+
+def test_the_page_opens_the_comparison_from_the_question_beside_the_switcher(client, crash):
+    page = _page(client, crash)
+    trigger = re.search(r'<a class="pp-edhint"[^>]*>', page).group(0)
+    assert 'data-compare-open' in trigger and 'aria-haspopup="dialog"' in trigger
+    assert f'href="{reverse("badge_how_it_works")}"' in trigger         # what it does with no JavaScript
+    modal = page[page.index('id="badge-compare"'):]
+    modal = modal[:modal.index('</table>')]
+    assert modal.count('role="columnheader"') == 4 and modal.count('role="rowheader"') == 4
+    assert modal.count('Not in this badge') == 6 and 'Curated badges are smaller sets our team picked by hand.' in page
+
+
+def test_a_series_with_one_badge_asks_no_question(client, crash):
+    GroupBadge.objects.exclude(pk=crash['ultra'].pk).update(is_live=False)
+    page = _page(client, crash)
+    assert 'id="badge-compare"' not in page and 'How do these badges differ?' not in page
+    assert 'class="bd2-groupswitch"' not in page
+
+
+def test_the_comparison_closes_through_both_shared_rules():
+    """`badge-inspect.css` fades any closing modal as a picked-up card. A dialog on this mold opts out by ID, in the
+    rule and again in the one for reduced motion, or it stays up until a timeout."""
+    css = (settings.BASE_DIR / 'static/css/components/series-list.css').read_text(encoding='utf-8')
+    assert len(re.findall(r'#badge-compare\.is-closing', css)) == len(re.findall(r'#rank-ladder\.is-closing', css)) > 0
+
+
+def test_collection_filters_by_curated_and_sorts_it_after_the_editions(client, crash):
+    profile = _play(crash, 1, 3)
+    client.force_login(profile.user)
+    page = client.get('/collection/').content.decode()
+    chips = re.findall(r'data-filter-edition="([^"]+)">([^<]+)<', page)
+    assert chips == [('all', 'All'), ('ultra-hd', 'Ultra HD'), ('legacy-hd', 'Legacy HD'), ('curated', 'Curated')]
+    order = dict(re.findall(r'data-edition="([^"]+)"\s+data-edition-order="(\d+)"', page))
+    assert int(order['ultra-hd']) < int(order['legacy-hd']) < int(order['curated'])
+    js = (settings.BASE_DIR / 'static/js/collection.js').read_text(encoding='utf-8')
+    assert "parseInt(el.getAttribute('data-edition-order'), 10)" in js and "'legacy-hd': 'Legacy HD'" not in js
+
+
+def test_collection_offers_no_filter_that_would_empty_the_wall(client, crash):
+    """Stage 2 is on Ultra HD alone. The series' other badges are untouched, so the wall leaves them out."""
+    client.force_login(_play(crash, 2).user)
+    page = client.get('/collection/').content.decode()
+    assert re.findall(r'data-filter-edition="([^"]+)"', page) == ['all', 'ultra-hd']
+
+
+@pytest.mark.parametrize('title, obtainable, delisted, bundles, name', [
+    ('Warped', ['game'], [], [], 'Warped'),
+    ('', ['group', 'game'], [], [], 'The DLC'),
+    ('', [], ['game'], ['bundle'], 'The game'),
+    ('', [], [], ['bundle'], 'The bundle'),
+    ('', [], [], [], 'Untitled stage'),
+])
+def test_a_stage_with_no_title_is_named_after_what_it_holds(title, obtainable, delisted, bundles, name):
+    entry = {'game': {'group': None, 'game': GameFactory.build(title_name='The game', concept=None)},
+             'group': {'group': object(), 'group_name': 'The DLC'}}
+    assert _stage_name(Stage(title=title), [entry[k] for k in obtainable], [entry[k] for k in delisted],
+                       [{'label': 'The bundle'} for _ in bundles]) == name
 
 
 def test_discord_names_it(crash):

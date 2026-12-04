@@ -1,0 +1,85 @@
+{% comment %}
+"How do these badges differ?": every stage of the series, and which of its badges each one counts toward (owner,
+2026-12). One table, a column per badge in the switcher's order, read off `detail.comparison` (no queries).
+
+A MANUAL modal on the `.pp-detail-modal` mold, driven by `PlatPursuit.DetailModal` like the rank ladder: nothing
+recorded, nothing auto-opened. Its trigger is a LINK to How badges work, so without JS (or on a modified click) it
+still answers the question. The close rule is the ID-scoped one in series-list.css.
+
+The dialog is a FRAME: the title and the close button hold still and `.bd-cmp__scroll` scrolls, with the badge
+names stuck to its top so a long series never loses its columns. On a phone each stage's name takes its own line
+above its marks (badge-detail.css), which is why the table roles are written out: `display: grid` on table parts
+drops them in some browsers.
+{% endcomment %}
+{% with cmp=detail.comparison %}
+<div class="pp-detail-modal pp-howto" id="badge-compare" hidden>
+    <div class="pp-detail-modal__scrim" data-compare-close></div>
+    <div class="pp-detail-modal__dialog pp-howto__dialog bd-cmp__dialog" role="dialog" aria-modal="true" aria-labelledby="badge-compare-title" tabindex="-1">
+        <button type="button" class="pp-detail-modal__close" data-compare-close aria-label="Close">&times;</button>
+        <div class="pp-detail-modal__body pp-howto__body">
+            <h2 class="pp-howto__title" id="badge-compare-title">How these badges differ</h2>
+            <p class="bd-cmp__lede">Each {{ series.name }} stage, and the badges it counts toward.{% if detail.has_curated %} Curated badges are smaller sets our team picked by hand.{% endif %}</p>
+
+            <div class="bd-cmp__scroll" tabindex="0" role="region" aria-labelledby="badge-compare-title">
+            <table class="bd-cmp" role="table" style="--badges: {{ detail.groups|length }};">
+                <thead role="rowgroup">
+                    <tr role="row">
+                        <th class="bd-cmp__corner" role="columnheader" scope="col"><span class="sr-only">Stage</span></th>
+                        {% for b in cmp.badges %}
+                        <th class="bd-cmp__badge" role="columnheader" scope="col" data-tier="{{ b.frame.tier }}">
+                            <span class="bd-cmp__med" aria-hidden="true">{% include 'components/badge_medallion.html' with frame=b.frame no_id=True no_count=True %}</span>
+                            <span class="bd-cmp__name">{{ b.label }}</span>
+                        </th>
+                        {% endfor %}
+                    </tr>
+                </thead>
+                <tbody role="rowgroup">
+                    {% for row in cmp.rows %}
+                    <tr role="row">
+                        <th class="bd-cmp__stage" role="rowheader" scope="row">
+                            <span class="bd-cmp__ico" aria-hidden="true">{% if row.icon_url %}<img src="{{ row.icon_url }}" alt="" loading="lazy">{% endif %}</span>
+                            <span>{{ row.name }}</span>
+                        </th>
+                        {% for cell in row.cells %}
+                        <td class="bd-cmp__cell" role="cell" data-tier="{{ cell.group.frame.tier }}">{% include 'trophies/partials/badge_detail/bd2_compare_mark.html' with kind=cell.kind done=cell.done %}</td>
+                        {% endfor %}
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+            </div>
+
+            {% comment %} The key names only the marks this series uses. {% endcomment %}
+            <ul class="bd-cmp__key" aria-hidden="true">
+                {% if 'required' in cmp.kinds %}<li>{% include 'trophies/partials/badge_detail/bd2_compare_mark.html' with kind='required' done=False %}Counts</li>{% endif %}
+                {% if cmp.any_done %}<li>{% include 'trophies/partials/badge_detail/bd2_compare_mark.html' with kind='required' done=True %}Cleared</li>{% endif %}
+                {% if 'bonus' in cmp.kinds %}<li>{% include 'trophies/partials/badge_detail/bd2_compare_mark.html' with kind='bonus' done=False %}Bonus, for Mastery only</li>{% endif %}
+                {% if 'retired' in cmp.kinds %}<li>{% include 'trophies/partials/badge_detail/bd2_compare_mark.html' with kind='retired' done=False %}No longer obtainable</li>{% endif %}
+            </ul>
+
+            <div class="pp-howto__actions">
+                <a class="pp-howto__more" href="{% url 'badge_how_it_works' %}">How badges work</a>
+            </div>
+        </div>
+    </div>
+</div>
+{% endwith %}
+<script>
+(function () {
+    'use strict';
+    var el = document.getElementById('badge-compare');
+    if (!el) { return; }
+    // Waits for utils.js (end-of-body).
+    document.addEventListener('DOMContentLoaded', function () {
+        if (!(window.PlatPursuit && PlatPursuit.DetailModal)) { return; }
+        var api = PlatPursuit.DetailModal(el, { closeSelector: '[data-compare-close]' });
+        document.addEventListener('click', function (e) {
+            var trigger = e.target.closest && e.target.closest('[data-compare-open]');
+            // A modified click belongs to the browser: the trigger is a real link.
+            if (!trigger || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) { return; }
+            e.preventDefault();
+            api.open(trigger);
+        });
+    });
+})();
+</script>

@@ -41,8 +41,11 @@ collection-gallery.css, wired by collection.js (initGallery).
             <div class="pp-gallery__fgroup">
                 <span>Edition</span>
                 <button type="button" class="pp-gallery__chip is-active" data-filter-edition="all">All</button>
-                <button type="button" class="pp-gallery__chip" data-filter-edition="legacy-hd">Legacy HD</button>
-                <button type="button" class="pp-gallery__chip" data-filter-edition="ultra-hd">Ultra HD</button>
+                {% comment %} Only what the wall shows a card of, so no choice empties it. Curated is every curated
+                badge, whatever its name. {% endcomment %}
+                {% for e in summary.editions %}{% if e.on_wall %}
+                <button type="button" class="pp-gallery__chip" data-filter-edition="{{ e.key }}">{{ e.label }}</button>
+                {% endif %}{% endfor %}
             </div>
             {% comment %} State: Earned (held) / In Progress (the series has standing progress, not yet held) /
             Not earned. "In Progress" is the answer to "what am I close on".
@@ -97,6 +100,7 @@ collection-gallery.css, wired by collection.js (initGallery).
         {% for badge in list_badges %}
         <a class="pp-gallery__card" data-gallery-cell data-tier="{{ badge.tier }}"
            data-edition="{{ badge.edition_key }}"
+           data-edition-order="{{ badge.edition_order }}"
            data-state="{{ badge.state }}"
            data-theme="{{ badge.theme|slugify }}"
            data-series="{{ badge.series_name|lower }}"

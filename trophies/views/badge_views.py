@@ -48,7 +48,7 @@ from ..models import (
     ProfileCareerStanding, SeriesBadgeStanding,
 )
 from ..forms import BadgeSearchForm
-from trophies.services.badge_detail_service import get_badge_detail, group_medallion_layers
+from trophies.services.badge_detail_service import TIER_BACKDROP, get_badge_detail, group_medallion_layers
 from trophies.services.badge_list_service import build_list_cards, build_series_items, live_editions
 from trophies.services.badge_rarity import (
     annotate_group_rarity, RARITY_CLASSES, RARITY_FILTER_CHOICES, RARITY_UNEARNED,
@@ -81,7 +81,7 @@ def badge_catalog_stats():
 
 #: The How badges work page's medallion slots, each a DIFFERENT badge's art (owner, 2026-10-26: no artwork
 #: twice on the page). The hero first, so it gets the best-attended piece.
-FORGE_SLOTS = ('hero', 'earned', 'holo', 'mastered', 'ultra', 'legacy')
+FORGE_SLOTS = ('hero', 'earned', 'holo', 'mastered', 'ultra', 'legacy', 'curated')
 
 #: The finishes a showcase peek can be asked to wear (`GroupBadgeInspectView`, `?finish=`).
 SHOWCASE_FINISHES = ('holo', 'mastered')
@@ -95,7 +95,8 @@ def badge_forge_medallions(subjects):
     as its quick-peek will: its own edition's metal and plate (`group_medallion_layers`, which the peek also
     uses), dressed in the beat's finish. Forcing them onto the platinum plate made a Legacy HD badge change
     metal when picked up (owner, 2026-10-26). The editions legend is the one TEACHING abstraction: it composes
-    a badge's subject onto each edition's plate (Ultra HD -> platinum, Legacy HD -> gold), and is not tappable.
+    a badge's subject onto each kind's plate (Ultra HD -> platinum, Legacy HD -> gold, curated -> bronze), and is
+    not tappable.
 
     `subjects` (from `badge_subject_art`) is dealt one per slot in FORGE_SLOTS order, so no two medallions
     share art. A slot past the end of the list gets the plain metal plate, never a repeat (a small catalog,
@@ -104,8 +105,7 @@ def badge_forge_medallions(subjects):
     from django.templatetags.static import static
 
     def plate(metal):
-        n = 4 if metal == 'platinum' else 3   # 4_backdrop = platinum plate, 3_backdrop = gold plate
-        return static(f'images/badges/backdrops/{n}_backdrop.png')
+        return static(f'images/badges/backdrops/{TIER_BACKDROP[metal]}_backdrop.png')
 
     def frame(subject, metal, holo=False, mastered=False, own_edition=False):
         # own_edition: the badge's own metal and plate. Otherwise the subject rides on OUR metal plate (the
@@ -136,6 +136,7 @@ def badge_forge_medallions(subjects):
         'mastered': frame(dealt.get('mastered'), 'platinum', mastered=True, own_edition=True),  # beat 5: Mastery
         'ultra': frame(dealt.get('ultra'), 'platinum'),                     # editions legend: Ultra HD
         'legacy': frame(dealt.get('legacy'), 'gold'),                       # editions legend: Legacy HD
+        'curated': frame(dealt.get('curated'), 'bronze'),                   # ... and the curated badges beside them
         # A third (or later) edition in the legend: the bare gold plate, so legacy's art is not repeated.
         'plate': frame(None, 'gold'),
     }
@@ -1343,6 +1344,8 @@ class BadgeHowItWorksView(TemplateView):
             }
             for g in groups
         ]
+        # Taught beside the editions once there is one to meet: until then the words would name nothing.
+        context['has_curated'] = GroupBadge.objects.filter(is_curated=True, is_live=True).exists()
 
         # The ARTWORK, not an illustration of it. `badge_forge_medallions()` shows real live badges (the
         # editions legend puts each subject on its edition's plate), which is the whole point on a page teaching a system
@@ -1351,8 +1354,10 @@ class BadgeHowItWorksView(TemplateView):
         # still renders.
         # ONE pool of distinct artwork, dealt out: the medallions take the first pieces and the handmade claim
         # the next four, so no piece shows twice on the page (owner, 2026-10-26).
-        art = badge_subject_art(limit=len(FORGE_SLOTS) + 4)
-        context['forge_meds'] = badge_forge_medallions(art[:len(FORGE_SLOTS)])
+        # The last slot is the curated card's, so no piece is spent on it while that card is not shown.
+        slots = len(FORGE_SLOTS) if context['has_curated'] else len(FORGE_SLOTS) - 1
+        art = badge_subject_art(limit=slots + 4)
+        context['forge_meds'] = badge_forge_medallions(art[:slots])
 
         # Real numbers, because the brief makes them first-class material: "watching them climb is half
         # the joy of the hobby and we should never bury it." Read from the hourly-cached site heartbeat,
@@ -1363,7 +1368,7 @@ class BadgeHowItWorksView(TemplateView):
         # asserting the art is hand-drawn is worth less than four pieces of it sitting there, and the
         # medallion form would work against the point: the plate and shape are the same on every badge,
         # so it is the SUBJECT that shows a person drew this one.
-        context['craft_art'] = art[len(FORGE_SLOTS):]
+        context['craft_art'] = art[slots:]
 
         context['breadcrumb'] = [
             {'text': 'Home', 'url': reverse_lazy('home')},

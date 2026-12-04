@@ -47,7 +47,7 @@ pursuer base, but it drives series_size and the series rank's "of N" -- never th
                     <span class="bd2-comm__grade-txt">
                         {% if g.rarity_pct is not None %}
                         <span class="bd2-comm__rar"{% if g.rarity_class %} data-rarity="{{ g.rarity_class }}"{% endif %}>{% if g.rarity_class %}{{ g.rarity_class|title }}{% else %}Unearned{% endif %}</span>
-                        <span class="bd2-comm__grade-sub">earned by {{ g.rarity_pct|floatformat:"-1" }}% of hunters</span>
+                        <span class="bd2-comm__grade-sub"><span class="bd2-comm__by">earned by </span>{{ g.rarity_pct|floatformat:"-1" }}% of hunters</span>
                         {% else %}
                         <span class="bd2-comm__rar">Rarity pending</span>
                         <span class="bd2-comm__grade-sub">no hunters yet</span>

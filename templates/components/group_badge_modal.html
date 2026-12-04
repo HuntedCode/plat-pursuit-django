@@ -22,7 +22,7 @@ detail page, deep-linked to this edition's tab; omitted on the badge-detail peek
             {% elif gv.state == 'earned' %}Earned{% if gv.earned_at %} &middot; {{ gv.earned_at|date:"M j, Y" }}{% endif %}
             {% elif gv.state == 'in_progress' %}In progress &middot; {{ gv.stages_cleared }} / {{ gv.gating_count }} stages
             {% else %}Unearned{% endif %}
-            &middot; {{ gv.platform_group.platforms|join:" &middot; " }}
+            &middot; {{ gv.scope }}
         </div>
         <div class="pp-bdetail__stats">
             {% if gv.gating_count %}<div class="pp-bdetail__stat"><div class="k">Stages</div><div class="v">{% if showcase %}{{ gv.gating_count }} to earn{% else %}{{ gv.stages_cleared }} / {{ gv.gating_count }}{% endif %}</div></div>{% endif %}

@@ -558,11 +558,15 @@ a.bd-studio__ico:hover { box-shadow: 0 0 0 2px color-mix(in oklab, var(--pp-prim
    substantial per-group segments (medallion + name + platforms + metal identity). Framing the buttons as ONE
    control makes it obvious they're pressable to swap, and the radii sit at the page's --pp-radius-lg rather
    than a rounder one. Mirrors .pp-switch: shelf bg/border + transparent segments + tinted-flat active. ─── */
+/* A series holds two to five badges or so (editions, then curated ones). `--cols` to a row, two on a phone;
+   flex, so a short last row stretches to fill the shelf instead of leaving a hole. The page sets the wider
+   counts (BadgeDetail.switcher_columns); My Stats' dialog is never wide, so it keeps two. */
 .bd2-groupswitch {
-    display: grid;
-    grid-auto-flow: column;
-    grid-auto-columns: 1fr;            /* equal segments that span the full width */
-    gap: 6px;
+    --cols: 2;
+    --gap: 6px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--gap);
     padding: 6px;
     margin: 2px 0 16px;
     border: 1px solid var(--pp-border);
@@ -571,6 +575,7 @@ a.bd-studio__ico:hover { box-shadow: 0 0 0 2px color-mix(in oklab, var(--pp-prim
 }
 .bd2-gbtn {
     position: relative;
+    flex: 1 1 calc((100% - (var(--cols) - 1) * var(--gap)) / var(--cols) - 1px);   /* the 1px is for rounding */
     display: flex;
     align-items: center;
     gap: 12px;
@@ -606,7 +611,7 @@ a.bd-studio__ico:hover { box-shadow: 0 0 0 2px color-mix(in oklab, var(--pp-prim
 .bd2-gbtn__med .pp-med { --sz: 44px; }
 .bd2-gbtn__med .pp-med__count, .bd2-gbtn__med .pp-med__meter { display: none; }
 .bd2-gbtn__body { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.bd2-gbtn__name { font-family: var(--pp-font-display); font-weight: 800; font-size: 0.95rem; line-height: 1.12; }
+.bd2-gbtn__name { font-family: var(--pp-font-display); font-weight: 800; font-size: 0.95rem; line-height: 1.12; overflow-wrap: anywhere; }
 .bd2-gbtn__plats { font-size: 0.6rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--pp-text-mute); }
 .bd2-gbtn__check {
     flex: none; width: 18px; height: 18px; margin-left: auto;
@@ -622,13 +627,26 @@ a.bd-studio__ico:hover { box-shadow: 0 0 0 2px color-mix(in oklab, var(--pp-prim
     background: var(--gbtn-metal); box-shadow: 0 0 7px -1px var(--gbtn-metal);
     transition: width 0.55s var(--pp-ease, cubic-bezier(0.22, 1, 0.36, 1));
 }
-/* Mobile: keep both side by side (fast switch) but tighter. */
+@media (min-width: 768px) { .bd2-groupswitch { --cols: var(--cols-md, 2); } }
+/* Not at 1024: five to a row there leaves a name about 75px, and "Remastered" breaks in two. */
+@media (min-width: 1280px) { .bd2-groupswitch { --cols: var(--cols-lg, 2); } }
+/* Mobile: two to a row (fast switch), tighter. */
 @media (max-width: 480px) {
-    .bd2-groupswitch { padding: 4px; gap: 4px; }
+    .bd2-groupswitch { --gap: 4px; padding: 4px; }
+    /* Half a phone's width has no room for "Curated · 4 stages" on one line, and the plate already says curated.
+       Hidden from sight only: it stays in the button's name. A lone badge on its row has the room and keeps it. */
+    .bd2-gbtn:not(:last-child:nth-child(odd)) .bd2-gbtn__kind { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .bd2-gbtn { padding: 7px 9px; gap: 9px; }
     .bd2-gbtn__med .pp-med { --sz: 38px; }
     .bd2-gbtn__name { font-size: 0.82rem; }
-    .bd2-gbtn__check { width: 15px; height: 15px; }
+    /* No room for the check beside a curated badge's name ("Remastered" broke in two). The tint and the edge say
+       which is selected, as on every other switcher. */
+    .bd2-gbtn__check { display: none; }
+    /* My Stats' dialog leaves a segment about 120px. */
+    .bd2ms-switch .bd2-gbtn { padding: 6px; gap: 6px; }
+    .bd2ms-switch .bd2-gbtn__med .pp-med { --sz: 28px; }
+    .bd2ms-switch .bd2-gbtn__name { font-size: 0.76rem; }
+    .bd2ms-switch .bd2-gbtn__plats { letter-spacing: 0.04em; }
 }
 @media (prefers-reduced-motion: reduce) {
     .bd2-gbtn, .bd2-gbtn__check, .bd2-gbtn__prog::after { transition: none; }
@@ -711,6 +729,23 @@ a.bd2-comm__master:focus-visible { outline: 2px solid var(--med-tier-gold); outl
 .bd2-comm__standing { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--pp-divider); display: flex; align-items: center; gap: 7px; font-size: 0.82rem; color: var(--pp-text-dim); }
 .bd2-comm__standing svg { width: 15px; height: 15px; color: var(--pp-primary); flex-shrink: 0; }
 .bd2-comm__standing b { font-family: var(--pp-font-display); color: var(--pp-text); }
+
+/* PHONES: one short row a badge. As cards, a series with five badges put its switcher three screens down.
+   Name and grade on the left, earners and your rank on the right; the bar goes, its number is right there. */
+@media (max-width: 767.98px) {
+    .bd2-comm__grid { gap: 6px; }
+    .bd2-comm__group { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 11px; row-gap: 3px; align-items: center; padding: 8px 12px; }
+    .bd2-comm__group-head, .bd2-comm__grade { display: contents; }
+    .bd2-comm__gem { grid-column: 1; grid-row: 1 / 3; width: 26px; height: 26px; }
+    .bd2-comm__group-name { grid-column: 2; grid-row: 1; overflow-wrap: anywhere; }
+    .bd2-comm__grade-txt { grid-column: 2; grid-row: 2; flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; }
+    .bd2-comm__rar, .bd2-comm__grade-sub { font-size: 0.68rem; }
+    .bd2-comm__by { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    .bd2-comm__earnrow { grid-column: 3; grid-row: 1; margin: 0; }
+    .bd2-comm__you { grid-column: 3; grid-row: 2; text-align: right; }
+    .bd2-comm__bar { display: none; }
+    .bd2-comm__masters { grid-column: 1 / -1; margin-top: 6px; }
+}
 
 /* Scroll-in reveal: JS arms .bd2-comm--anim (initial hidden state) then adds .is-revealed to stagger the group
    cells up (staggered by --reveal-i) while the numbers count up + the bars fill. No-JS keeps the cells visible. */
@@ -942,4 +977,64 @@ a.bd2-comm__master:focus-visible { outline: 2px solid var(--med-tier-gold); outl
    `.is-mastered`'s own border-color, so without this the two done-states behaved differently on hover. */
 @media (hover: hover) {
     .bd-req__tile.is-mastered:hover { border-color: color-mix(in oklab, var(--pp-success) 65%, var(--pp-border)); }
+}
+
+/* ---- "How do these badges differ?": every stage x every badge (bd2_compare_modal.html) --------------------
+   The dialog is a frame (the rank ladder's pattern): only `.bd-cmp__scroll` scrolls. */
+body:has(#badge-compare:not([hidden])) { overflow: hidden; }       /* the page holds still, as behind My Stats */
+.pp-howto .bd-cmp__dialog { width: min(760px, 100%); max-height: 88vh; overflow: hidden; min-width: 0; display: flex; flex-direction: column; }
+.pp-howto .bd-cmp__dialog > .pp-detail-modal__body { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.bd-cmp__lede { margin: -4px 0 12px; font-size: 0.82rem; line-height: 1.5; color: var(--pp-text-dim); }
+/* `position: relative` is load-bearing: the marks' `.sr-only` words are absolutely positioned, and without it they hang
+   off the dialog instead, which a screen reader's cursor can then scroll away to nothing. */
+.bd-cmp__scroll { position: relative; flex: 1 1 auto; min-height: 120px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; border: 1px solid var(--pp-border); border-radius: var(--pp-radius-lg); }
+.bd-cmp__scroll:focus-visible { outline: 2px solid var(--pp-primary); outline-offset: 2px; }
+.bd-cmp, .bd-cmp thead, .bd-cmp tbody { display: block; }
+/* Six badges fit a 375px phone and a 768px tablet; more scroll sideways inside the frame. */
+.bd-cmp { min-width: calc(var(--badges) * 48px); }
+.bd-cmp tr { position: relative; display: grid; align-items: center; grid-template-columns: repeat(var(--badges), minmax(0, 1fr)); padding: 8px 6px; }
+.bd-cmp tbody tr { border-top: 1px solid var(--pp-divider); }
+.bd-cmp tbody tr:first-child { border-top: 0; }
+.bd-cmp th, .bd-cmp td { padding: 0; font-weight: inherit; }
+/* Opaque: the rows scroll under it. */
+.bd-cmp thead { position: sticky; top: 0; z-index: 2; background: var(--pp-bg-2); border-bottom: 1px solid var(--pp-border); }
+.bd-cmp thead tr { align-items: start; }
+/* Phones have no stage column to head, but the rows still have their row header: with `display: none` here every mark
+   was read out under the next badge's name. Hidden from sight only. */
+.bd-cmp__corner { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.bd-cmp [data-tier="bronze"]   { --cmp-metal: var(--med-tier-bronze); }
+.bd-cmp [data-tier="silver"]   { --cmp-metal: var(--med-tier-silver); }
+.bd-cmp [data-tier="gold"]     { --cmp-metal: var(--med-tier-gold); }
+.bd-cmp [data-tier="platinum"] { --cmp-metal: var(--med-tier-platinum); }
+.bd-cmp__badge { display: flex; flex-direction: column; align-items: center; gap: 5px; min-width: 0; text-align: center; }
+.bd-cmp__med .pp-med { --sz: 36px; }
+/* Six columns on a phone are 46px each: smaller type there, and a long word is hyphenated rather than just cut. */
+.bd-cmp__name { font-size: min(0.66rem, 3.5rem / var(--badges)); font-weight: 800; line-height: 1.2; color: var(--cmp-metal); overflow-wrap: anywhere; hyphens: auto; }
+/* The stage's name has the whole row above its marks on a phone, its own column from md. */
+.bd-cmp__stage { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; padding-bottom: 6px; text-align: left; font-size: 0.8rem; font-weight: 700; line-height: 1.25; color: var(--pp-text); }
+.bd-cmp__ico { display: none; flex: none; width: 28px; height: 28px; border-radius: 6px; overflow: hidden; background: var(--pp-bg-3); }
+.bd-cmp__ico img { width: 100%; height: 100%; object-fit: cover; object-position: top; }
+.bd-cmp__cell { display: grid; place-items: center; }
+.bd-cmp__mark { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; color: var(--cmp-metal, var(--pp-text-dim)); }
+.bd-cmp__mark svg { width: 100%; height: 100%; }
+.bd-cmp__mark--req { border: 2px solid currentColor; background: radial-gradient(circle, currentColor 0 3.5px, transparent 4px); }
+.bd-cmp__mark--req.is-done { background: currentColor; }
+.bd-cmp__mark--req.is-done svg { width: 14px; height: 14px; color: var(--pp-bg-1); }
+.bd-cmp__mark--bonus svg { fill: none; }
+.bd-cmp__mark--bonus.is-done svg { fill: currentColor; }
+.bd-cmp__mark--retired { color: var(--pp-text-mute); }
+.bd-cmp__mark--none::before { content: ''; width: 8px; height: 2px; border-radius: 1px; background: var(--pp-text-mute); opacity: 0.4; }
+.bd-cmp__key { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 12px 0 0; padding: 0; list-style: none; font-size: 0.74rem; color: var(--pp-text-dim); }
+.bd-cmp__key li { display: inline-flex; align-items: center; gap: 6px; }
+.bd-cmp__key .bd-cmp__mark { width: 16px; height: 16px; }
+.bd-cmp__key .bd-cmp__mark--req.is-done svg { width: 11px; height: 11px; }
+#badge-compare .pp-howto__actions { margin-top: 12px; }
+@media (min-width: 768px) {
+    .bd-cmp { min-width: calc(190px + var(--badges) * 76px); }
+    .bd-cmp tr { grid-template-columns: minmax(0, 1fr) repeat(var(--badges), 76px); padding: 7px 14px; }
+    .bd-cmp__corner { position: static; width: auto; height: auto; clip-path: none; }
+    .bd-cmp__stage { grid-column: 1; padding: 0 10px 0 0; font-size: 0.86rem; }
+    .bd-cmp__ico { display: block; }
+    .bd-cmp__med .pp-med { --sz: 44px; }
+    .bd-cmp__name { font-size: 0.7rem; hyphens: manual; }
 }

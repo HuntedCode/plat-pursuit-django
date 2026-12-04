@@ -147,6 +147,7 @@
 #challenge-tutorial.is-closing,
 #new-contracts.is-closing,
 #rank-ladder.is-closing,
+#badge-compare.is-closing,
 #whats-new.is-closing,
 #pp-moments.is-closing { animation: ppHowtoFadeOut 0.2s ease forwards; }   /* opacity crossfade -- always on */
 
@@ -159,6 +160,7 @@
     #challenge-tutorial.is-closing .pp-detail-modal__dialog,
     #new-contracts.is-closing .pp-detail-modal__dialog,
     #rank-ladder.is-closing .pp-detail-modal__dialog,
+    #badge-compare.is-closing .pp-detail-modal__dialog,
     #whats-new.is-closing .pp-detail-modal__dialog,
     #pp-moments.is-closing .pp-detail-modal__dialog { animation: ppHowtoDialogOut 0.2s cubic-bezier(0.4, 0, 1, 1) forwards; }
 }
@@ -289,15 +291,18 @@
 .pp-scard__type { font-size: 9.5px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--pp-text-mute); }
 .pp-scard__type .pp-tally { font-size: 10.5px; color: var(--pp-text-dim); letter-spacing: 0; }
 
-/* Group row: one cell per platform group. 1 centres; 2 sit side by side; wraps on the narrowest tiles. */
-.pp-scard__groups { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: center; gap: 6px 12px; width: 100%; margin-top: 2px; }
+/* Badge row: one cell per live badge. 1 centres; 2 sit side by side; more wrap. The cell's width is capped so a
+   curated badge's long name wraps under its medallion: uncapped, one such name took a whole row on a phone tile and
+   left every badge around it alone on its own. Two fit a 375px tile, three a desktop one. */
+.pp-scard__groups { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: center; gap: 6px 8px; width: 100%; margin-top: 2px; }
 .pp-scard__group {
     --card-metal: var(--pp-text-dim);
     display: flex; flex-direction: column; align-items: center; gap: 5px;
-    flex: 0 1 auto; min-width: 0; padding: 4px 2px; border-radius: 10px;
+    flex: 0 1 auto; min-width: 0; max-width: 66px; padding: 4px 0; border-radius: 10px;
     text-decoration: none; color: inherit;
     transition: transform 0.15s var(--pp-ease);
 }
+@media (min-width: 768px) { .pp-scard__group { max-width: 82px; } }
 .pp-scard__group[data-tier="bronze"]   { --card-metal: #cf9160; }
 .pp-scard__group[data-tier="silver"]   { --card-metal: #b9c6d6; }
 .pp-scard__group[data-tier="gold"]     { --card-metal: #e7c25c; }
@@ -324,9 +329,9 @@
 .pp-scard__seal--holo { background: linear-gradient(135deg, #8fd2ea, #c9a7ff 45%, #ffd36e); color: #17123a; border-color: var(--pp-bg-1); }
 
 /* Platform group, tinted in its medallion metal (matches the detail-page switcher labels). */
-.pp-scard__pg { font-size: 10px; font-weight: 800; letter-spacing: 0.02em; color: var(--card-metal); text-align: center; }
+.pp-scard__pg { font-size: 10px; font-weight: 800; letter-spacing: 0.02em; color: var(--card-metal); text-align: center; line-height: 1.2; overflow-wrap: break-word; max-width: 100%; }
 /* Live rarity grade (coloured) or the plain earner count until the series has pursuers. */
-.pp-scard__grade { font-size: 9.5px; font-weight: 700; letter-spacing: 0.04em; color: var(--pp-text-mute); font-variant-numeric: tabular-nums; }
+.pp-scard__grade { text-align: center; font-size: 9.5px; font-weight: 700; letter-spacing: 0.04em; color: var(--pp-text-mute); font-variant-numeric: tabular-nums; }
 /* "Be the first" (no earners yet): an inviting primary-tinted italic, not the muted count grey. */
 .pp-scard__grade--cta { color: color-mix(in oklab, var(--pp-primary) 62%, var(--pp-text-mute)); font-style: italic; }
 /* Colour comes from the shared rarity scale (components/rarity.css) via data-rarity on this

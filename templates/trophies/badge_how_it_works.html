@@ -238,6 +238,12 @@ quick-peek (`PlatPursuit.Medallion.detailModal`), `.pp-tally`, `.pp-head-cascade
             A set can span PlayStation eras, so each badge is earned per <strong>edition</strong>. They
             are earned independently, so you can chase one or both.
         </p>
+        {% if has_curated %}
+        <p class="pp-hiw__sec-sub">
+            Some series also have <strong>curated badges</strong>: smaller sets our team picks by hand, like just
+            the mainline games. Play them on any platform.
+        </p>
+        {% endif %}
 
         <div class="pp-hiw__edgrid">
             {% for ed in editions %}
@@ -261,6 +267,13 @@ quick-peek (`PlatPursuit.Medallion.detailModal`), `.pp-tally`, `.pp-head-cascade
             but an empty grid teaches nothing.{% endcomment %}
             <p class="text-sm text-base-content/50">Editions are being set up.</p>
             {% endfor %}
+            {% if has_curated %}
+            <div class="pp-hiw__ed">
+                <span class="pp-hiw__ed-med">{% include 'components/badge_medallion.html' with frame=forge_meds.curated no_id=True %}</span>
+                <span class="pp-hiw__ed-name">Curated</span>
+                <span class="pp-hiw__ed-plats"><span class="pp-hiw__ed-plat">Any platform</span></span>
+            </div>
+            {% endif %}
         </div>
     </section>
 

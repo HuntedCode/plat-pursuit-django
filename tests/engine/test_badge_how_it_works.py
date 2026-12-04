@@ -146,7 +146,7 @@ def test_every_surface_that_speaks_the_edition_vocabulary_explains_it(surface):
 
 
 def test_the_badge_detail_hint_sits_outside_the_tablist():
-    """`.bd2-groupswitch` is `role="tablist"` and `grid-auto-columns: 1fr`, so putting the link inside it
+    """`.bd2-groupswitch` is `role="tablist"` and shares its width out, so putting the link inside it
     would do two bad things at once: nest an anchor in a `role="tab"` button (interactive inside
     interactive, which is invalid and leaves the anchor unreachable to a screen reader), and take an
     equal-width segment of the switcher, shrinking every real tab to fit it.
@@ -458,7 +458,7 @@ def test_each_medallion_opens_the_badge_its_art_belongs_to():
 
     owner = {f'art-{i}.png': gb.id for i, gb in enumerate(_art_badges(6))}
     _, _, ctx = _page_art()
-    for slot in FORGE_SLOTS:
+    for slot in FORGE_SLOTS[:-1]:       # the last is the curated card's, dealt only while one is live (below)
         med = ctx['forge_meds'][slot]
         assert owner[med['art_layers'][1].rsplit('/', 1)[1]] == med['source_id'], slot
 
@@ -520,3 +520,31 @@ def test_the_editions_legend_keeps_teaching_each_editions_metal():
     assert (meds['ultra']['tier'], meds['legacy']['tier'], meds['plate']['tier']) == ('platinum', 'gold', 'gold')
     assert meds['ultra']['art_layers'][0].endswith('4_backdrop.png')
     assert meds['legacy']['art_layers'][0].endswith('3_backdrop.png')
+
+
+@pytest.mark.django_db
+def test_curated_badges_are_taught_only_once_one_is_live(client):
+    """The words would name nothing before that. And the card must not cost the page a piece of artwork it does not
+    show: without a curated badge, the next piece goes to the handmade strip."""
+    from tests.factories import CuratedBadgeFactory, StageFactory
+    from trophies.models import PlatformGroup
+    from trophies.views.badge_views import FORGE_SLOTS
+
+    badges = _art_badges(len(FORGE_SLOTS))
+    stage = StageFactory(series_slug=badges[0].series.series_slug, stage_number=1)
+    curated = CuratedBadgeFactory(series=badges[0].series, name='Mainline', stages=[stage], is_live=False)
+
+    body = client.get(reverse('badge_how_it_works')).content.decode()
+    _, _, ctx = _page_art()
+    assert 'curated badges' not in body and 'Any platform' not in body
+    assert len(ctx['craft_art']) == 1 and len(ctx['forge_meds']['curated']['art_layers']) == 1
+
+    type(curated).objects.filter(pk=curated.pk).update(is_live=True)
+    body = client.get(reverse('badge_how_it_works')).content.decode()
+    _, _, ctx = _page_art()
+    assert '<strong>curated badges</strong>' in body and 'Any platform' in body
+    frame = ctx['forge_meds']['curated']
+    assert frame['tier'] == 'bronze' and '1_backdrop' in frame['art_layers'][0] and len(frame['art_layers']) == 2
+    assert not ctx['craft_art']
+    # The curated row is not an edition, so it never joins the two that are listed from the database.
+    assert PlatformGroup.CURATED_KEY not in {e['key'] for e in ctx['editions'] if 'key' in e}

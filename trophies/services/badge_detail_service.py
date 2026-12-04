@@ -8,11 +8,14 @@ they match the per-group numbers); live RANKS come from badge_leaderboards (stor
 import logging
 from dataclasses import dataclass, field
 from itertools import groupby
+from math import ceil
 from typing import Optional
 
 from django.urls import NoReverseMatch, reverse
 
-from trophies.models import Company, UserGroupBadge, SeriesAward, SeriesBadgeStanding, Game, ProfileGame, ProfileTrophyGroup
+from trophies.models import (
+    Company, Game, PlatformGroup, ProfileGame, ProfileTrophyGroup, SeriesAward, SeriesBadgeStanding, UserGroupBadge,
+)
 from trophies.services.badge_engine import (
     delisting_blocks, evaluate_series_rewards, _gates as engine_gates, _qualifies as engine_qualifies,
 )
@@ -35,10 +38,10 @@ from trophies.util_modules.assets import safe_static
 logger = logging.getLogger(__name__)
 
 # Default medallion metal per platform group until backing_key is set in admin (user pick 2026-08):
-# Legacy HD -> gold, Ultra HD -> platinum.
-_GROUP_BACKING = {'legacy-hd': 'gold', 'ultra-hd': 'platinum'}
+# Legacy HD -> gold, Ultra HD -> platinum. Curated badges -> bronze, the one round plate (user pick 2026-12).
+_GROUP_BACKING = {'legacy-hd': 'gold', 'ultra-hd': 'platinum', PlatformGroup.CURATED_KEY: 'bronze'}
 # Legacy tier backdrops double as the group plates for now (bronze/silver/gold/platinum = 1..4).
-_TIER_BACKDROP = {'bronze': 1, 'silver': 2, 'gold': 3, 'platinum': 4}
+TIER_BACKDROP = {'bronze': 1, 'silver': 2, 'gold': 3, 'platinum': 4}
 # The studio section for a developer badge's stages that no family studio is credited as developing.
 OTHER_STUDIOS_LABEL = 'Other studios'
 
@@ -101,6 +104,12 @@ class GroupView:
     masters: list = field(default_factory=list)
     masters_more: int = 0        # how many masters the list leaves out ("+N")
 
+    @property
+    def scope(self) -> str:
+        """What the badge covers, beside its name: an edition's platforms. A curated badge covers them all, so
+        listing them says nothing about it; it says what kind of badge it is."""
+        return 'Curated' if self.group_badge.is_curated else ' · '.join(self.platform_group.platforms)
+
 
 @dataclass
 class BadgeDetail:
@@ -117,6 +126,52 @@ class BadgeDetail:
     #: The series' Full Set / Series Master for the viewer (phase 4), or None when fewer than two editions can
     #: be earned (no set to collect): see `_series_rewards`.
     rewards: Optional[dict] = None
+
+    def switcher_columns(self, most) -> int:
+        """Columns for the badge switcher on a screen that fits `most` to a row: the fewest rows, filled evenly
+        (six badges at five a row are 3 + 3, not 5 + 1)."""
+        count = len(self.groups)
+        return ceil(count / ceil(count / most)) if count else 1
+
+    @property
+    def has_curated(self) -> bool:
+        return any(g.group_badge.is_curated for g in self.groups)
+
+    @property
+    def switcher_columns_tablet(self) -> int:
+        return self.switcher_columns(3)     # 768 to 1279px
+
+    @property
+    def switcher_columns_desktop(self) -> int:
+        return self.switcher_columns(5)
+
+    @property
+    def comparison(self) -> dict:
+        """Every stage some live badge has and what it is to each badge, for "How do these badges differ?":
+        `{'rows': [{'name', 'icon_url', 'cells': [{'group', 'kind', 'done'}]}], 'kinds', 'any_done'}` (the last two
+        are what its key has to explain), rows in stage order, one cell per badge in the switcher's order, and
+        `badges`: the column heads, each medallion in full colour whatever the viewer holds (it names a column here,
+        and a visitor's would all be the same dark mount). `kind` is 'required', 'bonus' (toward
+        Mastery only), 'retired' (no longer obtainable there) or None (not in that badge). Read off the journeys
+        already built, so it can never disagree with the stages listed under each badge. No queries."""
+        rows, kinds, any_done = {}, set(), False
+        for column, g in enumerate(self.groups):
+            for kind, stages in (('required', g.stages), ('bonus', g.bonus_stages), ('retired', g.retired_stages)):
+                for s in stages:
+                    row = rows.setdefault(s['stage'].id, {
+                        'number': s['stage'].stage_number, 'name': s['name'], 'icon_url': None,
+                        'cells': [{'group': other, 'kind': None, 'done': False} for other in self.groups],
+                    })
+                    row['icon_url'] = row['icon_url'] or s['icon_url']
+                    done = s['completion_state'] == 'complete'
+                    row['cells'][column].update(kind=kind, done=done)
+                    kinds.add(kind)
+                    any_done = any_done or (done and kind == 'required')
+        badges = [{'label': g.group_badge.label,
+                   'frame': {**g.frame, 'state': 'earned', 'is_holographic': False, 'is_mastered': False}}
+                  for g in self.groups]
+        return {'badges': badges, 'rows': sorted(rows.values(), key=lambda r: r['number']),
+                'kinds': kinds, 'any_done': any_done}
 
 
 def _contract_map(concept_ids) -> dict:
@@ -196,8 +251,8 @@ def group_medallion_layers(gb) -> tuple:
     pg = gb.platform_group
     tier = pg.backing_key or _GROUP_BACKING.get(pg.key, 'gold')   # data-tier drives the medallion coloring
     backdrop = art['backdrop']
-    if not backdrop and tier in _TIER_BACKDROP:
-        backdrop = _backdrop_url(_TIER_BACKDROP[tier])
+    if not backdrop and tier in TIER_BACKDROP:
+        backdrop = _backdrop_url(TIER_BACKDROP[tier])
     return tier, [url for url in (backdrop, art['main']) if url], art['is_avatar']
 
 
@@ -406,6 +461,15 @@ def _stage_icon_url(obtainable, delisted, bundles, group_input) -> Optional[str]
     return max(with_art, key=rank)[0].display_image_url or None
 
 
+def _stage_name(stage, obtainable, delisted, bundles) -> str:
+    """The stage's title or, with none authored, the first thing it holds."""
+    if stage.title:
+        return stage.title
+    for e in obtainable + delisted:
+        return e['group_name'] if e['group'] else e['game'].title_name
+    return bundles[0]['label'] if bundles else 'Untitled stage'
+
+
 def _display_playable(entry, group_input) -> bool:
     """Does this game go in the stage's main grid, or in the collapsed "unobtainable / delisted" list?
 
@@ -575,7 +639,8 @@ def _group_journey(gb, result, catalog, games_map, profile_games, ratings_map, c
         any_progress = any(e['pgame'] and e['pgame'].progress for e in (obtainable + delisted))
         state = 'complete' if (sr and sr.base_satisfied) else ('partial' if any_progress else 'todo')
         entry = {
-            'stage': st, 'obtainable_games': obtainable, 'delisted_games': delisted,
+            'stage': st, 'name': _stage_name(st, obtainable, delisted, bundles),
+            'obtainable_games': obtainable, 'delisted_games': delisted,
             'bundles': bundles,
             # DISPLAY split of `obtainable_games` (which every count above and below still reads whole): the full
             # lists keep the stage's grid; lists with excused trophies, then trophy groups, each get their own row

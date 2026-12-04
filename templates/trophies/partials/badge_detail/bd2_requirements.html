@@ -14,10 +14,13 @@ new per-group data. Expects: g (GroupView), target_profile. The base bar is the 
     </h2>
 
     <p class="bd-req__meta">
-        <span class="bd-req__plats">{{ g.platform_group.platforms|join:" &middot; " }}</span>
+        {% comment %} A curated badge covers every platform, so naming them all only wraps the line. {% endcomment %}
+        {% if not g.group_badge.is_curated %}
+        <span class="bd-req__plats">{{ g.scope }}</span>
+        <span aria-hidden="true">&middot;</span>
+        {% endif %}
         {% comment %} No `is_unearnable` branch here: badge_detail.html skips this whole card on an
         unearnable edition, where the banner carries the message instead. A second guard would be dead. {% endcomment %}
-        <span aria-hidden="true">&middot;</span>
         <span class="bd-req__count">{% if target_profile %}<b class="pp-tally">{{ g.stages_cleared }}</b> of {{ g.gating_count }} stage{{ g.gating_count|pluralize }}{% else %}<b class="pp-tally">{{ g.gating_count }}</b> stage{{ g.gating_count|pluralize }}{% endif %}</span>
         <span aria-hidden="true">&middot;</span>
         <span class="bd-req__xp"><span class="pp-tally">{{ g.xp_on_offer|intcomma }}</span> Points on offer</span>
