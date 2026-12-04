@@ -71,7 +71,7 @@ def _product_templates():
 
 
 def test_no_badge_surface_still_says_xp_to_the_reader():
-    """Scanned as rendered TEXT NODES, not raw source: `xp_on_offer`, `bd-req__xp`, `data-countup="{{ xp }}"`
+    """Scanned as rendered TEXT NODES, not raw source: `xp_on_offer`, `data-countup="{{ xp }}"`
     and `?tab=xp` are all internal and must survive untouched. Only what a reader sees is renamed.
     """
     offenders = []
