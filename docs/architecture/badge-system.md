@@ -598,7 +598,8 @@ engine keys stages live. The one place a raw number shows is the Challenge Optim
 **A series' badges are two lists on its page.** "Main editions" holds one row per platform group (the group locks once
 saved). "Curated badges" holds the hand-made ones: name, stages, optional art, optional title, live or not.
 
-- Save a NEW series and its stages first: the stage picker offers only the stages of the series being edited.
+- Save a NEW series and its stages first: the stage picker offers only the stages of the series being edited, by
+  number and name, bonus stages marked ("3. Crash Bandicoot: Warped").
 - A curated badge can be saved hidden with no stages, but not made live (here, in the badge list or by its action)
   without one that is not a bonus stage: nobody could earn it.
 - Two names too alike to have different links ("Mainline", "mainline!") are refused, and so is a main edition's name.

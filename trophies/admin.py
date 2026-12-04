@@ -5200,6 +5200,20 @@ NO_STAGES_MESSAGE = ('Pick its stages before making it live: it needs at least o
                      'can earn it.')
 
 
+class StagePickerField(forms.ModelMultipleChoiceField):
+    """Stages of one series by number and name ("3. Crash Bandicoot: Warped"), not `Stage.__str__`'s number alone. A
+    stage with no title goes by the first thing it holds. Needs `NAMED_BY` prefetched."""
+    NAMED_BY = ('concepts', 'concept_bundles', 'trophy_groups__concept')
+
+    def label_from_instance(self, stage):
+        name = (stage.title
+                or next((c.unified_title for c in stage.concepts.all() if c.unified_title), '')
+                or next((str(group) for group in stage.trophy_groups.all()), '')
+                or next((bundle.label for bundle in stage.concept_bundles.all()), '')
+                or 'Untitled stage')
+        return f"{stage.stage_number}. {name}{' (bonus)' if stage.is_bonus else ''}"
+
+
 class CuratedBadgeForm(forms.ModelForm):
     class Meta:
         model = GroupBadge
@@ -5282,7 +5296,9 @@ class CuratedBadgeInline(admin.StackedInline):
         if db_field.name == 'stages':
             object_id = request.resolver_match.kwargs.get('object_id') if request.resolver_match else None
             slug = BadgeSeries.objects.filter(pk=object_id).values('series_slug') if object_id else []
-            kwargs['queryset'] = Stage.objects.filter(series_slug__in=slug).order_by('stage_number')
+            kwargs['queryset'] = (Stage.objects.filter(series_slug__in=slug).order_by('stage_number')
+                                  .prefetch_related(*StagePickerField.NAMED_BY))
+            kwargs['form_class'] = StagePickerField
         return super().formfield_for_manytomany(db_field, request, **kwargs)
 
 
