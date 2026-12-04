@@ -2,7 +2,10 @@
 import pytest
 from django.urls import reverse
 
-from tests.factories import BadgeSeriesFactory, CuratedBadgeFactory, GroupBadgeFactory, StageFactory, UserFactory
+from tests.factories import (
+    BadgeSeriesFactory, ConceptBundleFactory, ConceptFactory, ConceptTrophyGroupFactory, CuratedBadgeFactory,
+    GroupBadgeFactory, StageFactory, UserFactory,
+)
 from trophies.models import GroupBadge, PlatformGroup
 
 pytestmark = pytest.mark.django_db
@@ -60,6 +63,35 @@ def test_the_stage_picker_offers_only_the_series_own_stages(owner, series):
     page = owner.get(reverse('admin:trophies_badgeseries_change', args=[series.pk]))
     field = page.context['inline_admin_formsets'][1].formset.empty_form.fields['stages']
     assert list(field.queryset) == [ours]
+
+
+def test_the_stage_picker_names_each_stage(owner, series):
+    """By number and name, so nobody has to look up what "crash - Stage 3" is. Untitled stages go by what they hold."""
+    def stage(number, **kwargs):
+        return StageFactory(series_slug='crash', stage_number=number, **kwargs)
+
+    stage(1, title='Crash Bandicoot').concepts.add(ConceptFactory(unified_title='Crash Bandicoot (PS1)'))
+    stage(2, title='Crash Bash', is_bonus=True)
+    stage(3).concepts.add(ConceptFactory(unified_title='Crash Team Racing'))
+    ConceptBundleFactory(stage=stage(4), label='PS3 Episodic')
+    stage(5).trophy_groups.add(ConceptTrophyGroupFactory(
+        display_name='Lost Levels', concept=ConceptFactory(unified_title='Crash Trilogy')))
+    stage(6)
+    page = owner.get(reverse('admin:trophies_badgeseries_change', args=[series.pk]))
+    field = page.context['inline_admin_formsets'][1].formset.empty_form.fields['stages']
+    names = ['1. Crash Bandicoot', '2. Crash Bash (bonus)', '3. Crash Team Racing', '4. PS3 Episodic',
+             '5. Lost Levels (Crash Trilogy)', '6. Untitled stage']
+    assert [label for _, label in field.choices] == names
+    assert all(f'>{name}</option>' in page.content.decode() for name in names)
+
+
+def test_the_stage_picker_costs_the_same_however_many_stages(owner, series, django_assert_num_queries):
+    for number in range(1, 13):
+        StageFactory(series_slug='crash', stage_number=number).concepts.add(ConceptFactory())
+    page = owner.get(reverse('admin:trophies_badgeseries_change', args=[series.pk]))
+    field = page.context['inline_admin_formsets'][1].formset.empty_form.fields['stages']
+    with django_assert_num_queries(4):                  # the stages, then one read for each thing that can name them
+        assert sum(1 for _ in field.choices) == 12
 
 
 @pytest.mark.parametrize('rows, message', [
