@@ -105,9 +105,10 @@ the Gallery's sort/filter absorbed both "browse what you have" and the dense dat
   for why per-edition progress is a materialized read-model (factual, recompute-from-scratch), not a live eval
   on the wall (it'd be O(engaged series) per load — a whale-scale timeout) nor a request cache.
 - **Filter/sort** (`collection.js`, module scope: `stateMatches` / `elMatches` / `sortValue` / `compareBy` /
-  `wireFilterChips`): **edition** (Legacy HD / Ultra HD) + **state** (earned / in-progress / not earned)
-  chips + a Set `<select>`, plus a `key:dir` sort `<select>` (default `progress:desc`). All operate on the
-  cells' `data-*` attributes.
+  `wireFilterChips`): **edition** (the ones on the wall, with every curated badge under one "Curated" chip, from
+  `summary.editions`) + **state** (earned / in-progress / not earned) chips + a Set `<select>`, plus a `key:dir` sort
+  `<select>` (default `progress:desc`). All operate on the cells' `data-*` attributes. The Edition sort reads
+  `data-edition-order` (`PlatformGroup.sort_order`): Ultra HD, Legacy HD, then curated.
 - **The caption is three lines**: series name, then the **edition** in its own tier colour
   (`.pp-gallery__edition`, reading the card's `--tier-c`), then one stat. In-progress cells show their
   "X / Y stages" there (via `data-stages` + `statText`); earned cells show **"N stages · date"** under the

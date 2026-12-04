@@ -1,7 +1,7 @@
 {% load humanize %}
 {% comment %}
 My Stats modal (rebuild): the viewer's standing in this series. A series-level hero (Series XP + rank), then
-a PER-GROUP breakdown that swaps between the platform-group badges (Legacy HD / Ultra HD) via the toggle --
+a PER-GROUP breakdown that swaps between the series' badges via the toggle --
 each group replicates the old modal's rich readout (play time, trophy haul, games platted / 100%'d, the
 stage-progress split, first-played / last-trophy span), scoped to THAT badge's games. All values come from
 `detail` (BadgeDetail) already built for the page (per-group stats from denormalized ProfileGame fields, so
@@ -10,7 +10,7 @@ whale-safe). Rendered only when a profile is on display.
 <div class="bd-mystats pp-head-cascade">
     <h2 class="bd-mystats__title">{% if viewing_other_profile %}{{ viewing_other_profile.display_psn_username|default:viewing_other_profile.psn_username }}'s{% else %}Your{% endif %} {{ series.name }} standing</h2>
 
-    {# Series-level hero: total investment across both badges -- Series XP in the accent + the series rank. #}
+    {# Series-level hero: total investment across its badges -- Series XP in the accent + the series rank. #}
     <div class="bd-mystats__hero">
         <div class="bd-mystats__big">
             <span class="pp-tally bd-mystats__big-v bd-mystats__big-v--xp" data-countup="{{ detail.series_xp }}">{{ detail.series_xp|intcomma }}</span>
@@ -28,18 +28,13 @@ whale-safe). Rendered only when a profile is on display.
     consistency. Swaps the stat panels below (each badge covers a different game set, so its haul / play time
     / stage progress differ). Its own id/data hooks (bd2ms-*) so it doesn't collide with the page switcher. {% endcomment %}
     {% if detail.has_multiple_groups %}
-    <div class="bd2-groupswitch bd2ms-switch" role="tablist" aria-label="Platform group stats">
+    <div class="bd2-groupswitch bd2ms-switch" role="tablist" aria-label="Stats by badge">
         {% for g in detail.groups %}
         <button type="button" class="bd2-gbtn{% if forloop.first %} is-active{% endif %}" data-tier="{{ g.frame.tier }}"
                 id="bd2ms-tab-{{ g.group_badge.key }}" data-ms-group="{{ g.group_badge.key }}" role="tab"
                 aria-controls="bd2ms-panel-{{ g.group_badge.key }}"
                 aria-selected="{% if forloop.first %}true{% else %}false{% endif %}">
-            <span class="bd2-gbtn__med" aria-hidden="true">{% include 'components/badge_medallion.html' with frame=g.frame no_id=True %}</span>
-            <span class="bd2-gbtn__body">
-                <span class="bd2-gbtn__name">{{ g.group_badge.label }}</span>
-                <span class="bd2-gbtn__plats">{{ g.platform_group.platforms|join:" &middot; " }}</span>
-            </span>
-            <svg class="bd2-gbtn__check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+            {% include 'trophies/partials/badge_detail/bd2_gbtn_body.html' %}
         </button>
         {% endfor %}
     </div>

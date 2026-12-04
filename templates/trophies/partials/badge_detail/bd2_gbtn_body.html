@@ -1,0 +1,13 @@
+{% comment %}
+What a badge switcher segment shows: mini medallion, name, scope line, check. Shared by the page's switcher and
+My Stats', so the two cannot drift. Expects `g` (GroupView). The caller owns the <button> and its hooks.
+
+A curated badge's scope line is its size, not its platforms: it covers all of them. "Curated" is the part a
+narrow phone segment can drop (badge-detail.css); it stays in the button's accessible name.
+{% endcomment %}
+<span class="bd2-gbtn__med" aria-hidden="true">{% include 'components/badge_medallion.html' with frame=g.frame no_id=True %}</span>
+<span class="bd2-gbtn__body">
+    <span class="bd2-gbtn__name">{{ g.group_badge.label }}</span>
+    <span class="bd2-gbtn__plats">{% if g.group_badge.is_curated and g.gating_count %}<span class="bd2-gbtn__kind">Curated &middot; </span>{{ g.gating_count }} stage{{ g.gating_count|pluralize }}{% else %}{{ g.scope }}{% endif %}</span>
+</span>
+<svg class="bd2-gbtn__check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>

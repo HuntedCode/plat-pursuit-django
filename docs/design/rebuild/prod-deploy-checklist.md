@@ -1777,8 +1777,9 @@ rebuilds in that window keep labels as they are rather than improving them. That
 - [ ] **1. `migrate`** (trophies 0359: the curated fields on `GroupBadge`, `BadgeSeries.former_slugs`, the inactive
       `curated` platform group, and a `key` for every badge). Deploy the Render workers too: they evaluate badges.
       Make no new badges until every service has restarted: the old code cannot create one once this has run.
-- [ ] **2. Do NOT make a curated badge live yet.** It is earned and counted correctly, but its look and the badge
-      switcher come with the page half. Hidden ones can be made now.
+- [ ] **2. Do NOT make a curated badge live until the page half is deployed** (the entry after this one). It
+      is earned and counted correctly, but its look and the badge switcher come with the page half. Hidden ones can be
+      made now.
 - [ ] **3. Folding the Series / Franchise pairs waits for the page half.** Then one pair at a time, all its steps in
       one sitting: the nightly run evaluates whatever it finds half done. For a pair kept on the Series row
       (`<slug>`, deleting `<slug>-fr`):
@@ -1821,3 +1822,10 @@ rebuilds in that window keep labels as they are rather than improving them. That
 
       After the last pair: `evaluate_badges --all`, then `sync_series_titles --dry-run` to see what is left (not
       `--prune`, see step 6).
+
+## 2026-12-03 - Curated badges, page half (branch `feature/badges/curated-badges-pages`)
+
+- [ ] **1. Nothing to migrate.** Once this is deployed, curated badges can go live and the Series / Franchise pairs above
+      can be folded.
+- [ ] **2. Look at the first live one** on a phone: its badge page (bronze plate, switcher, "How do these badges
+      differ?") and the Collection of a hunter who holds it.

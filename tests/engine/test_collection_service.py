@@ -418,7 +418,7 @@ def test_gallery_template_renders_edition_and_state_chips():
     # That chip was briefly removed on the claim that untouched editions are never built. They still are,
     # for a series with no progress anywhere (see the per-series scoping test), and without the chip those
     # cards could be neither filtered for nor filtered out.
-    assert 'data-filter-edition="legacy-hd"' in html and 'data-filter-edition="ultra-hd"' in html
+    assert 'data-filter-edition="ultra-hd"' in html and 'data-filter-edition="legacy-hd"' not in html   # no card of it
     assert 'data-filter-tier' not in html                     # tier chips are gone
     assert 'data-filter-state="unearned"' in html
     assert 'data-edition="ultra-hd"' in html                  # each cell tags its edition (for filter/sort)

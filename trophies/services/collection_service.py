@@ -147,6 +147,7 @@ def badge_frame(gb, holds, standings, participants, mastered=frozenset()):
         'group_name': gb.label,         # "Ultra HD", or a curated badge's name: for search + the caption stat
         'badge_name': gb.label,
         'edition_key': pg.key,          # the wall's Edition filter, where every curated badge is one group
+        'edition_order': pg.sort_order,  # ... and the Edition sort: the editions in their order, curated last
         'progress_pct': progress_pct,
         'stages_done': stages_done,
         'stages_total': stages_total,   # medallion renders "stages_done / stages_total" below the meter when > 0
@@ -271,6 +272,7 @@ def build_collection_context(profile, sort=DEFAULT_SORT):
 
         # Counted from the filtered wall so the header cannot claim more badges than are shown.
         total = len(list_badges)
+        on_wall = {fr['edition_key'] for fr in list_badges}
         themes = [{'name': badge_type_label(t), 'palette': palette_of[t]} for t in ordered_types]
         context.update({
             'list_badges': list_badges,
@@ -284,9 +286,11 @@ def build_collection_context(profile, sort=DEFAULT_SORT):
                 'mastered': mastered_count,
                 'pct': round(earned / catalog_total * 100) if catalog_total else 0,
                 'recent': recent,
-                # Held-badge composition by EDITION (Legacy HD / Ultra HD); every engaged edition present.
+                # Held-badge composition by EDITION (Ultra HD / Legacy HD / every curated badge); each engaged one is
+                # present. `on_wall`: a card of it is shown, so a filter for it has something to show.
                 'editions': [
-                    {'key': v['key'], 'label': v['label'], 'count': v['count'], 'tier': v['tier']}
+                    {'key': v['key'], 'label': v['label'], 'count': v['count'], 'tier': v['tier'],
+                     'on_wall': v['key'] in on_wall}
                     for v in sorted(edition_counts.values(), key=lambda e: e['sort'])
                 ],
             },

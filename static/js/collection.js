@@ -48,9 +48,7 @@
     function sortValue(el, key) {
         switch (key) {
             case 'series':     return el.getAttribute('data-series');
-            // Editions sort by key string; 'legacy-hd' < 'ultra-hd' happens to match sort_order. A future
-            // edition whose key doesn't sort into place alphabetically would need a key->order map here.
-            case 'edition':    return el.getAttribute('data-edition') || '';
+            case 'edition':    return parseInt(el.getAttribute('data-edition-order'), 10) || 0;   // PlatformGroup.sort_order
             case 'state':      return STATE_ORDER.indexOf(el.getAttribute('data-state'));
             case 'progress':   return parseFloat(el.getAttribute('data-progress')) || 0;
             case 'earned':     return parseInt(el.getAttribute('data-earned'), 10) || 0;   // earn epoch; 0 = not held
@@ -262,7 +260,10 @@
         // wall and any single one can be dropped (vs "Clear filters" nuking everything).
         var pillsBox = gal.querySelector('[data-gallery-pills]');
         var STATE_LABELS = { earned: 'Earned', in_progress: 'In Progress', unearned: 'Not earned' };
-        var EDITION_LABELS = { 'legacy-hd': 'Legacy HD', 'ultra-hd': 'Ultra HD' };
+        var EDITION_LABELS = {};   // key -> name, off the chips themselves
+        gal.querySelectorAll('[data-filter-edition]').forEach(function (chip) {
+            EDITION_LABELS[chip.getAttribute('data-filter-edition')] = chip.textContent.trim();
+        });
         function filterLabel(dim, val) {
             if (dim === 'state') return STATE_LABELS[val] || val;
             if (dim === 'theme') {

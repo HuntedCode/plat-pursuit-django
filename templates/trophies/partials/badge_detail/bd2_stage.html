@@ -34,9 +34,7 @@ explicitly not steps -- the section they sit in (bd2_stage_fence.html) says so o
             {% if retired or bonus %}
                 {% if bonus %}<span class="bd-stage__eyebrow bd-stage__eyebrow--bonus">Bonus &middot; toward Mastery</span>
                 {% else %}<span class="bd-stage__eyebrow bd-stage__eyebrow--retired">Doesn&rsquo;t count toward this badge</span>{% endif %}
-                {% comment %} No authored title: name it after whatever it holds. Bundles are included --
-                a bundle-only stage is reachable and used to render a blank line. {% endcomment %}
-                <span class="bd-stage__title">{% if stage.title %}{{ stage.title }}{% else %}{% for e in s.obtainable_games|slice:":1" %}{% if e.group %}{{ e.group_name }}{% else %}{{ e.game.title_name }}{% endif %}{% empty %}{% for e in s.delisted_games|slice:":1" %}{% if e.group %}{{ e.group_name }}{% else %}{{ e.game.title_name }}{% endif %}{% empty %}{% for b in s.bundles|slice:":1" %}{{ b.label }}{% empty %}Untitled stage{% endfor %}{% endfor %}{% endfor %}{% endif %}</span>
+                <span class="bd-stage__title">{{ s.name }}</span>
             {% else %}
                 <span class="bd-stage__eyebrow{% if s.is_next %} bd-stage__eyebrow--next{% endif %}">Stage {{ s.display_number }}{% if s.is_next %} &middot; Up next{% endif %}</span>
                 {% if stage.title %}<span class="bd-stage__title">{{ stage.title }}</span>{% endif %}

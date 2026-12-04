@@ -79,6 +79,21 @@ points, reads only rows with some. The chaser's progress fraction is the best MA
 curated badge never reads as a series at 100%, and Home keeps pointing a hunter who holds only that at the rest of
 the series (`closest_badge`).
 
+**How the pages show it** (owner picks, 2026-12).
+
+- **Bronze, the one round plate** (`_GROUP_BACKING` in `badge_detail_service.py`; `PlatformGroup.backing_key` still
+  overrides it). All of a series' curated badges wear it and are told apart by name, unless one is given art of its own.
+- **`GroupView.scope`** is what a badge covers, printed beside its name: an edition's platforms, or "Curated" (it covers
+  them all, so listing them says nothing). The switcher adds its stage count.
+- **The switcher is built for more than two.** Two to a row on a phone; wider, as many as fill the rows evenly
+  (`BadgeDetail.switcher_columns`: six are 3 + 3, not 5 + 1). The page's and My Stats' share `bd2_gbtn_body.html`.
+- **"How do these badges differ?"** under the switcher opens the full list of stages with a column per badge
+  (`bd2_compare_modal.html`). It reads `BadgeDetail.comparison`, which is built from the journeys already on the page,
+  so it cannot disagree with them and costs no query. The trigger is a link to How badges work, which is what it does
+  without JavaScript.
+- **Where curated badges are one group.** The Collection's Edition filter, Browse's and the Optimizer's each have one
+  "Curated" choice for all of them. How badges work explains them only once one is live.
+
 ### Mastery, Full Set, Series Master (phase 4)
 
 Three rewards on top of the badge (owner, 2026-10-25). All are **binary and live** like a hold: you have
