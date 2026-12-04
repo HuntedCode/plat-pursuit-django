@@ -315,3 +315,18 @@ def test_the_rarity_recompute_does_not_declare_a_dependency():
     assert label not in DEPENDS_ON, (
         f'{label!r} reads PSN earn rates written at sync; nothing in this chain produces them'
     )
+
+
+def test_the_nightly_deletes_expired_sessions_and_keeps_live_ones():
+    """Django never removes expired sessions by itself, and nothing here did until 2026-12."""
+    from datetime import timedelta
+    from django.contrib.sessions.models import Session
+    from django.utils import timezone
+
+    now = timezone.now()
+    Session.objects.create(session_key='expired', session_data='', expire_date=now - timedelta(minutes=1))
+    Session.objects.create(session_key='live', session_data='', expire_date=now + timedelta(days=1))
+
+    call_command('nightly', '--only', 'expired sessions', stdout=io.StringIO())
+
+    assert list(Session.objects.values_list('session_key', flat=True)) == ['live']
