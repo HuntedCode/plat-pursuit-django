@@ -548,3 +548,27 @@ def test_curated_badges_are_taught_only_once_one_is_live(client):
     assert not ctx['craft_art']
     # The curated row is not an edition, so it never joins the two that are listed from the database.
     assert PlatformGroup.CURATED_KEY not in {e['key'] for e in ctx['editions'] if 'key' in e}
+
+
+def test_the_page_says_what_points_are_worth(client):
+    """Nothing on the site said what a stage or a badge pays (owner, 2026-12-04: "it just looks arbitrary"). Curated
+    badges pay differently, so they are explained too, once there is one."""
+    from tests.factories import CuratedBadgeFactory
+    from trophies.services.badge_xp import XP_BADGE_COMPLETION_BONUS, XP_PER_STAGE
+
+    def section():
+        body = client.get(reverse('badge_how_it_works')).content.decode()
+        text = re.sub(r'<[^>]+>', ' ', body[body.index('How points work'):body.index('Pick your first set')])
+        return ' '.join(text.split())
+
+    # The board's own tab key: an unknown one quietly opens the default board.
+    page = client.get(reverse('badge_how_it_works')).content.decode()
+    link = re.search(r'href="([^"]+)">Badge Points board<', page).group(1)
+    assert client.get(link).context['active_tab'] == 'points'
+
+    text = section()
+    assert f'{XP_PER_STAGE} for each stage' in text and f'+{XP_BADGE_COMPLETION_BONUS} for earning the badge' in text
+    assert 'curated' not in text.lower()
+
+    CuratedBadgeFactory(is_live=True)
+    assert f'A curated badge pays the {XP_BADGE_COMPLETION_BONUS} only' in section()

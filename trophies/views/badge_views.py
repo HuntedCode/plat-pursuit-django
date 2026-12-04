@@ -53,6 +53,7 @@ from trophies.services.badge_list_service import build_list_cards, build_series_
 from trophies.services.badge_rarity import (
     annotate_group_rarity, RARITY_CLASSES, RARITY_FILTER_CHOICES, RARITY_UNEARNED,
 )
+from trophies.services.badge_xp import XP_BADGE_COMPLETION_BONUS, XP_PER_STAGE
 # Leaderboards read from Lane B (indexed DB reads over the standing stores). The Redis sorted-set
 # service is no longer imported here -- see docs/design/rebuild/leaderboards-rebuild.md step 2.
 from trophies.services import badge_leaderboards as lb
@@ -1346,6 +1347,7 @@ class BadgeHowItWorksView(TemplateView):
         ]
         # Taught beside the editions once there is one to meet: until then the words would name nothing.
         context['has_curated'] = GroupBadge.objects.filter(is_curated=True, is_live=True).exists()
+        context['points'] = {'stage': XP_PER_STAGE, 'badge': XP_BADGE_COMPLETION_BONUS}
 
         # The ARTWORK, not an illustration of it. `badge_forge_medallions()` shows real live badges (the
         # editions legend puts each subject on its edition's plate), which is the whole point on a page teaching a system

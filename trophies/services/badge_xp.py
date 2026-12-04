@@ -36,6 +36,11 @@ XP_PER_STAGE = 500                # per gating stage cleared (base-satisfied), a
 XP_BADGE_COMPLETION_BONUS = 600   # flat, once, when the base badge is earned
 
 
+def stage_points(curated: bool) -> int:
+    """What clearing one stage of a badge pays. Its completion bonus is the same for both kinds."""
+    return 0 if curated else XP_PER_STAGE
+
+
 @dataclass(frozen=True)
 class SeriesStanding:
     xp: int
@@ -58,7 +63,7 @@ def _group_badge_xp(result) -> int:
     base_earned=False), yet still pays its stage XP. Only the COMPLETION BONUS is withheld, because that
     one is for finishing the badge and the badge can no longer be finished.
     """
-    xp = 0 if result.curated else result.xp_stage_count * XP_PER_STAGE
+    xp = result.xp_stage_count * stage_points(result.curated)
     if result.base_earned:
         xp += XP_BADGE_COMPLETION_BONUS
     return xp

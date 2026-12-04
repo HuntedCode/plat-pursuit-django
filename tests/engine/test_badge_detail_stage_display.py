@@ -20,7 +20,7 @@ from tests.factories import (
     BadgeSeriesFactory, ConceptFactory, GameFactory, GroupBadgeFactory,
     PlatformGroupFactory, ProfileFactory, StageFactory,
 )
-from trophies.models import ProfileGame, ProfileTrophyGroup, TrophyGroup
+from trophies.models import ProfileGame, ProfileTrophyGroup, Stage, TrophyGroup
 from trophies.services.badge_detail_service import get_badge_detail
 from django.utils import timezone
 
@@ -206,6 +206,21 @@ def test_the_offer_prices_every_in_scope_stage_not_just_the_gating_ones():
 
     assert g.gating_count == 1
     assert g.xp_on_offer == 2 * XP_PER_STAGE + XP_BADGE_COMPLETION_BONUS
+
+
+def test_the_page_says_the_offer_counts_stages_no_longer_obtainable(client):
+    """The card gives 500 a stage over the stages still asked for, so with a retired one the sum falls short of the
+    header's total. An edition with nothing left offers no points, so it has no total to explain."""
+    said = 'so Points on offer still counts them.'
+    series = BadgeSeriesFactory(series_slug='offer')
+    _stage('offer', 1, title='Alive', platforms_obtainable=('PS5',))
+    _stage('offer', 2, title='Dead', platforms_dead=('PS5',))
+    GroupBadgeFactory(series=series, platform_group=_ultra(), is_live=True)
+    assert said in ' '.join(client.get('/badges/offer/').content.decode().split())
+
+    Stage.objects.filter(series_slug='offer', stage_number=1).delete()
+    page = ' '.join(client.get('/badges/offer/').content.decode().split())
+    assert 'it kept its points.' in page and said not in page
 
 
 # ── cross-platform display ───────────────────────────────────────────────────────────────────────

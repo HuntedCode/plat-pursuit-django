@@ -277,6 +277,29 @@ quick-peek (`PlatPursuit.Medallion.detailModal`), `.pp-tally`, `.pp-head-cascade
         </div>
     </section>
 
+    {% comment %} POINTS. The rates come from `badge_xp`, never typed here. {% endcomment %}
+    <section class="pp-hiw__eds">
+        <h2 class="pp-hiw__sec">How points work</h2>
+        <p class="pp-hiw__sec-sub">
+            A badge is made of stages, usually one game each. Clearing them earns Badge Points, and your total sets your
+            place on the <a class="pp-howto__more" href="{% url 'overall_badge_leaderboards' %}?tab=points">Badge Points board</a>.
+        </p>
+        <div class="pp-hiw__edgrid">
+            <div class="pp-hiw__ed">
+                <b class="pp-tally pp-hiw__pts">{{ points.stage|intcomma }}</b>
+                <span class="pp-hiw__ed-name">for each stage</span>
+            </div>
+            <div class="pp-hiw__ed">
+                <b class="pp-tally pp-hiw__pts">+{{ points.badge|intcomma }}</b>
+                <span class="pp-hiw__ed-name">for earning the badge</span>
+            </div>
+        </div>
+        <p class="pp-hiw__sec-sub pp-hiw__pts-note">
+            A stage that is in two editions pays in both. Bonus stages and 100% completion add no points.
+            {% if has_curated %}A curated badge pays the {{ points.badge|intcomma }} only, and nothing for its stages.{% endif %}
+        </p>
+    </section>
+
     {% comment %} CLOSE. Exploratory, per the adjectives: the page ends pointing at the next expedition
     rather than at itself. {% endcomment %}
     <section class="pp-hiw__close">

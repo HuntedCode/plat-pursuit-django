@@ -467,6 +467,30 @@ def test_the_badge_page_shows_its_own_stages_and_its_bonus(client, crash):
     assert 'id="bd2-tab-mainline"' in response.content.decode()
 
 
+def test_each_badge_page_says_how_its_points_add_up(client, crash):
+    """The header gives the total, so the card gives the sum. A curated badge's stages pay nothing (the main editions
+    pay for them), so its line must not promise points for each."""
+    html = client.get(reverse('badge_detail', args=['crash'])).content.decode()
+    views = client.get(reverse('badge_detail', args=['crash'])).context['detail'].groups
+    lines = [' '.join(re.sub(r'<[^>]+>', '', line).split())
+             for line in re.findall(r'<span class="bd-req__pts">(.*?)</span>', html, re.S)]
+    assert dict(zip([g.group_badge.key for g in views], lines, strict=True)) == {
+        'ultra-hd': f'{XP_PER_STAGE} points each, plus {BONUS} for the badge',
+        'legacy-hd': f'{XP_PER_STAGE} points each, plus {BONUS} for the badge',
+        'mainline': f'{BONUS} points for the badge',
+    }
+    for g in views:
+        paid = len(g.stages) + len(g.retired_stages)
+        assert paid * g.points_per_stage + g.points_for_badge == g.xp_on_offer
+
+
+def test_a_badge_of_one_stage_does_not_say_each(client, crash):
+    crash['mainline'].delete()
+    Stage.objects.filter(series_slug='crash').exclude(stage_number=1).delete()
+    html = client.get(reverse('badge_detail', args=['crash'])).content.decode()
+    assert 'class="bd-req__pts"' in html and 'points each' not in html
+
+
 def test_a_delisted_game_is_filed_by_the_editions_rules(crash):
     """The grid and the gating read one rule: a delisted PS3 game still counts (Legacy HD asks for it), a delisted
     PS5 one does not."""
