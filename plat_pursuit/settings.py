@@ -163,6 +163,9 @@ CSRF_COOKIE_SAMESITE = 'Lax'
 CSRF_FAILURE_VIEW = 'core.error_views.csrf_failure'
 SESSION_COOKIE_SECURE = True
 SESSION_COOKIE_SAMESITE = 'Lax'
+# How long a session lasts: "Remember me" (ticked by default on the sign-in form), the sign-in from a confirmation
+# link, and visitors. Signing in with the box unticked ends the session with the browser instead.
+SESSION_COOKIE_AGE = 60 * 60 * 24 * 60  # 60 days
 
 # ─── Content Security Policy (django-csp) ────────────────────────────────────
 # Pragmatic CSP: allows inline scripts/styles (needed for template <script>

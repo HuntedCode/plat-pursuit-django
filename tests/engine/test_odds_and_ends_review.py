@@ -146,6 +146,63 @@ def test_an_expired_form_says_so_instead_of_djangos_csrf_page():
     assert 'This form expired' in body and 'CSRF verification failed' not in body
 
 
+def _signed_in_with_the_old_form(next_url=None):
+    """A browser that has just signed in, and the form it posted: what a second press of "Sign in" sends."""
+    from allauth.account.models import EmailAddress
+    user = UserFactory()
+    user.set_password('twice-pressed-9')
+    user.save()
+    EmailAddress.objects.create(user=user, email=user.email, verified=True, primary=True)
+    browser = Client(enforce_csrf_checks=True)
+    page = browser.get(reverse('account_login')).content.decode()
+    form = page[page.index('class="auth-form"'):]
+    data = {'login': user.email, 'password': 'twice-pressed-9',
+            'csrfmiddlewaretoken': re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', form).group(1)}
+    if next_url:
+        data['next'] = next_url
+    first = browser.post(reverse('account_login'), data)
+    assert first.status_code == 302 and '_auth_user_id' in browser.session, 'the first press must sign in'
+    return browser, data
+
+
+def test_pressing_sign_in_twice_lands_in_the_site_not_on_the_expired_page():
+    """Signing in replaces the CSRF token, so the second press is refused: it said "This form expired" to someone
+    who had just signed in."""
+    browser, data = _signed_in_with_the_old_form()
+
+    resp = browser.post(reverse('account_login'), data)
+
+    assert resp.status_code == 302
+    assert resp['Location'] == reverse('home')
+
+
+def test_the_second_press_keeps_the_next_page_but_never_leaves_the_site():
+    browser, data = _signed_in_with_the_old_form(next_url='/support/')
+
+    assert browser.post(reverse('account_login'), data)['Location'] == '/support/'
+    data['next'] = 'https://evil.example/'
+    assert browser.post(reverse('account_login'), data)['Location'] == reverse('home')
+    data['next'] = 'foo'  # allauth lets a bare relative value through; it must not be read as a view name
+    assert browser.post(reverse('account_login'), data).status_code == 302
+
+
+def test_a_signed_in_hunters_other_stale_forms_still_say_expired():
+    browser, data = _signed_in_with_the_old_form()
+
+    resp = browser.post(reverse('logout'), data)
+
+    assert resp.status_code == 403
+    assert 'This form expired' in resp.content.decode()
+    assert '_auth_user_id' in browser.session, 'the refused form must not have run'
+
+
+def test_the_sign_in_form_asks_to_be_sent_once():
+    """The attribute only; what it does is proved in test_sign_in_once_browser.py."""
+    page = Client().get(reverse('account_login')).content.decode()
+
+    assert re.search(r'<form method="post" class="auth-form" data-submit-once="[^"]+">', page)
+
+
 def test_an_expired_fetch_gets_json():
     resp = Client(enforce_csrf_checks=True).post(reverse('account_login'), {'login': 'x'}, **FETCH)
 

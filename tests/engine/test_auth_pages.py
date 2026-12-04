@@ -3,6 +3,7 @@ shadow routes that give password-change and logout single owners, the rate-limit
 fixes, and the no-raw-allauth guarantee (an un-overridden reachable route renders allauth's
 own <html> -- a white, chrome-less page on this dark site).
 """
+import re
 from pathlib import Path
 
 import pytest
@@ -466,4 +467,20 @@ def test_remember_me_actually_remembers_and_forgetting_actually_forgets(client):
     client.post('/logout/')
     client.post('/accounts/login/', {'login': user.email, 'password': password, 'remember': 'on'})
     assert not client.session.get_expire_at_browser_close()
-    assert client.session.get_expiry_age() > 60 * 60 * 24, 'remembered sessions persist for days'
+    assert client.session.get_expiry_age() == 60 * 60 * 24 * 60, 'remembered sessions last 60 days'
+
+
+def _remember_box(html):
+    return re.search(r'<input type="checkbox" name="remember"[^>]*>', html).group(0)
+
+
+def test_remember_me_is_ticked_until_the_visitor_unticks_it(client):
+    """Unticked by default, hunters on Android were signed out whenever the system closed Chrome."""
+    assert 'checked' in _remember_box(client.get('/accounts/login/').content.decode())
+
+    wrong = {'login': 'nobody@example.com', 'password': 'not-it'}
+    kept_off = client.post('/accounts/login/', wrong).content.decode()
+    kept_on = client.post('/accounts/login/', {**wrong, 'remember': 'on'}).content.decode()
+
+    assert 'checked' not in _remember_box(kept_off), 'a failed try must not tick it back on'
+    assert 'checked' in _remember_box(kept_on)

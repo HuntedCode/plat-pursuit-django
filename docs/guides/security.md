@@ -17,8 +17,11 @@ Security measures, configurations, and audit findings for the PlatPursuit applic
 | CSRF Cookie SameSite | `CSRF_COOKIE_SAMESITE` | `'Lax'` (Safari ITP compatibility) |
 | Session Cookie | `SESSION_COOKIE_SECURE` | True |
 | Session Cookie SameSite | `SESSION_COOKIE_SAMESITE` | `'Lax'` (Safari ITP compatibility) |
+| Session Length | `SESSION_COOKIE_AGE` | 60 days, for every session except a sign-in with "Remember me" unticked (it is ticked by default). That one ends when the browser closes, which on Android can be whenever the system closes Chrome |
 
 **Safari ITP context**: The three SameSite/HttpOnly settings were added after Safari users started failing CSRF checks immediately after login. Safari's Intelligent Tracking Prevention drops non-HttpOnly cookies on cross-site contexts and treats `SameSite=None` cookies more aggressively than Chrome/Firefox. Setting all auth-relevant cookies to `HttpOnly + SameSite=Lax` resolved the symptom and is the documented Safari-friendly configuration. Do not relax these without re-testing on Safari.
+
+**Signing in twice**: Django replaces the CSRF token at sign-in, so a second press of "Sign in" while the next page loads posts the old token and is refused, even though the first press worked. Hunters saw "This form expired" right after signing in (reported on Android, 2026-12). Two parts handle it: the form sends once (`data-submit-once` in `static/js/auth-forms.js`), and `core.error_views.csrf_failure` sends a signed-in visitor who posted the sign-in form on to their destination instead of showing the error page. Every other stale form still gets the error page.
 
 ### Content Security Policy (django-csp)
 

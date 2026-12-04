@@ -8,7 +8,7 @@
 
 {% block auth_body %}
 {% include 'partials/forms/_form_errors.html' %}
-<form method="post" class="auth-form">
+<form method="post" class="auth-form" data-submit-once="Signing in...">
     {% csrf_token %}
     {% comment %} The ?next= contract, made explicit. The form's empty action
     happened to re-post the query string, which is why inbound
@@ -20,7 +20,8 @@
     {% include 'partials/forms/_field.html' with field=form.password label='Password' type='password' autocomplete='current-password' %}
 
     <div class="auth-form__row">
-        <label class="pp-check"><input type="checkbox" name="remember"> Remember me</label>
+        {# Ticked by default; after a failed try it keeps what the visitor chose. #}
+        <label class="pp-check"><input type="checkbox" name="remember"{% if not form.is_bound or form.remember.value %} checked{% endif %}> Remember me</label>
         <a href="{% url 'account_reset_password' %}" class="auth-link text-sm">Forgot password?</a>
     </div>
 

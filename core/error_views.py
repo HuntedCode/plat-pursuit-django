@@ -13,8 +13,10 @@ WHO REACHES WHAT:
 - `throttled` (handler429): allauth's own limits (sign-in attempts, sign-up, password reset) call it through
   `allauth.core.ratelimit.respond_429`, which looks `handler429` up on the ROOT_URLCONF. Django itself never
   dispatches `handler429`.
-- `csrf_failure` (settings.CSRF_FAILURE_VIEW): a form posted with a stale token, usually a sign-in page left open
-  past its session.
+- `csrf_failure` (settings.CSRF_FAILURE_VIEW): a form posted with a stale token. One case is not an error: the
+  sign-in form posted by someone already signed in. Signing in replaces the CSRF token, so a second press of "Sign
+  in" while the first one's page is still loading arrives with the old token. They are sent on to where the sign-in
+  was going, which is what allauth's own login view does for a signed-in visitor.
 - 400 and 500 are Django's own handlers rendering `400.html` / `500.html`. Those two templates stand alone (no
   `base.html`): a 500 renders with no context at all and may be the database being down, and a 400 is often a bad
   Host header, which `base.html`'s absolute URLs would raise on again.
@@ -29,9 +31,11 @@ A REFUSAL STAYS CHEAP. The cooldown page renders with no request (`errors/standa
 no navbar), because a limiter exists to shed load: on a hammered door every refusal through `base.html` would cost
 the thirteen context processors' queries. The other site pages here keep the chrome; they are not hot paths.
 """
-from django.http import HttpResponse, JsonResponse
+from allauth.account.utils import get_login_redirect_url
+from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
 from django.shortcuts import render
 from django.template.loader import render_to_string
+from django.urls import reverse
 from django_ratelimit.exceptions import Ratelimited
 
 THROTTLED_MESSAGE = 'Too many requests. Wait a minute and try again.'
@@ -73,4 +77,8 @@ def permission_denied(request, exception=None):
 def csrf_failure(request, reason=''):
     if _wants_json(request):
         return JsonResponse({'error': CSRF_MESSAGE}, status=403)
+    if request.user.is_authenticated and request.path == reverse('account_login'):
+        # Nothing from the refused POST is acted on except `next`, which allauth checks is a safe URL.
+        # Not `redirect()`: that reads a bare `next=foo` as a view name and raises.
+        return HttpResponseRedirect(get_login_redirect_url(request))
     return render(request, '403_csrf.html', SITE_SHELL, status=403)

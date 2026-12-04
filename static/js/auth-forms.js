@@ -186,6 +186,42 @@ document.addEventListener('DOMContentLoaded', () => {
     // Attach strength indicators
     document.querySelectorAll('[data-password-strength]').forEach(initStrengthIndicator);
 
+    // ── Submit once (sign in) ───────────────────────────────────────
+    // Signing in replaces the CSRF token, so a second press while the next page loads would post a stale one.
+    // The button is marked `aria-disabled`, not `disabled`: the refusing is done here, and focus stays put.
+    // It is handed back after a while (a stopped or failed load), and when the browser restores the page on Back.
+    const SUBMIT_ONCE_RELEASE_MS = 10000;
+    document.querySelectorAll('form[data-submit-once]').forEach(form => {
+        const button = form.querySelector('[type="submit"]');
+        if (!button) return;
+        const idleText = button.textContent;
+        let sending = false;
+        let timer = null;
+
+        function setSending(on) {
+            clearTimeout(timer);
+            sending = on;
+            button.textContent = on ? form.dataset.submitOnce : idleText;
+            if (on) {
+                button.setAttribute('aria-disabled', 'true');
+                timer = setTimeout(() => setSending(false), SUBMIT_ONCE_RELEASE_MS);
+            } else {
+                button.removeAttribute('aria-disabled');
+            }
+        }
+
+        form.addEventListener('submit', event => {
+            if (sending) {
+                event.preventDefault();
+                return;
+            }
+            setSending(true);
+        });
+        window.addEventListener('pageshow', event => {
+            if (event.persisted) setSending(false);
+        });
+    });
+
     // ── Resend countdown ("Check your inbox", FV-08) ────────────────
     // The server renders the button live with the seconds left on allauth's per-address limit in
     // data-resend-wait; this holds it disabled while they count down and hands it back at zero. (Live

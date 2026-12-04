@@ -100,6 +100,9 @@ STEPS = [
     # walks ones sync never queued. A no-op once everything is walked, and refuses while a chain runs.
     # Only queues bulk jobs, so it costs the nightly nothing.
     ('region walk', 'resolve_title_regions', {}),
+    # Django's own command: deletes sessions that have already expired, which nothing else does. Signs nobody
+    # out. Independent of every step above.
+    ('expired sessions', 'clearsessions', {}),
     ('badge coverage audit', 'audit_badge_coverage', {}),
 ]
 
