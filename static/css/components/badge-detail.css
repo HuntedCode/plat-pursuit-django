@@ -44,11 +44,17 @@
 .bd-req__ask-ico img { width: 24px; height: 24px; }
 .bd-req__ask-text { font-size: 0.98rem; font-weight: 700; line-height: 1.25; color: var(--pp-text); }
 .bd-req__ask-text b { font-family: var(--pp-font-display); font-weight: 800; color: var(--tier-c); }
-/* Quiet supporting line: stage progress + the points it pays. */
-.bd-req__meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 0.78rem; color: var(--pp-text-mute); }
+/* Quiet supporting line: stage progress + how its points add up (a line of their own on phones, where they wrap). */
+.bd-req__meta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-top: 6px; font-size: 0.78rem; color: var(--pp-text-mute); }
 .bd-req__meta .pp-tally { font-weight: 700; color: var(--pp-text-dim); }
 .bd-req__count b { color: var(--pp-text); }
 .bd-req__plats { font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--pp-text-dim); }
+.bd-req__pts-sep { display: none; }
+.bd-req__pts { flex-basis: 100%; }
+@media (min-width: 768px) {
+    .bd-req__pts-sep { display: inline; }
+    .bd-req__pts { flex-basis: auto; }
+}
 /* The stages: compact tile grid (replaced the full-width rows -- art fills the space, names stay visible). */
 /* Wider min (200 vs a cramped 150) so the game name gets ~60% more room (2 lines hold long titles like
    "Crash Team Racing Nitro-Fueled"); the title tooltip catches the rare extreme. ~3 cols desktop, 1 up

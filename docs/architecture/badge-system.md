@@ -386,6 +386,9 @@ Flat and deliberately simple, all constants in `badge_xp.py`:
 
 - `XP_PER_STAGE = 500` per **in-scope** stage cleared — gating or not (see below)
 - `XP_BADGE_COMPLETION_BONUS = 600` once, when the base badge is earned
+- Readers are told both rates on each badge's requirements card and in "How points work" on How badges work. Both read
+  the constants, so a recalibration rewords them. The badge header keeps the total, which also counts retired stages
+  (their section says so).
 - Holo is worth nothing
 - A bonus stage (it replaced stage 0) pays nothing, ever. It is tangential by definition, and paying for
   it would make optional work feel mandatory. `xp_on_offer` leaves it out.

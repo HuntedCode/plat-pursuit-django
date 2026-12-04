@@ -24,7 +24,9 @@ from trophies.services.badge_orchestrator import (
     group_members, unit_obtainable,
 )
 from trophies.services.excused_trophies import ExcusedProgress, candidates
-from trophies.services.badge_xp import compute_series_standings, edition_display_state, XP_PER_STAGE, XP_BADGE_COMPLETION_BONUS
+from trophies.services.badge_xp import (
+    compute_series_standings, edition_display_state, stage_points, XP_BADGE_COMPLETION_BONUS,
+)
 from trophies.services.badge_rarity import group_rarity
 from trophies.services.developer_family_service import (
     concepts_filing_studio, developer_family_ids, family_developer_credits, is_developer_badge,
@@ -103,6 +105,9 @@ class GroupView:
     masters_count: int = 0
     masters: list = field(default_factory=list)
     masters_more: int = 0        # how many masters the list leaves out ("+N")
+    #: The two rates `xp_on_offer` is made of (over `stages` AND `retired_stages`). A curated badge's stages pay 0.
+    points_per_stage: int = 0
+    points_for_badge: int = 0
 
     @property
     def scope(self) -> str:
@@ -858,8 +863,8 @@ def _group_view(gb, result, hold, target_profile, series, catalog, games_map, pr
     # while it was alive was paid for it. Deliberately more than `gating_count * XP_PER_STAGE`, which
     # under-reported, and deliberately NOT a promise that every point is still obtainable today. Bonus stages
     # pay nothing, so they are not priced, and neither are a curated badge's stages (badge_xp): only its bonus.
-    paid_stages = 0 if gb.is_curated else len(journey) + len(retired)
-    xp_on_offer = 0 if gating == 0 else paid_stages * XP_PER_STAGE + XP_BADGE_COMPLETION_BONUS
+    per_stage = stage_points(gb.is_curated)
+    xp_on_offer = 0 if gating == 0 else (len(journey) + len(retired)) * per_stage + XP_BADGE_COMPLETION_BONUS
     # Rarity is derived LIVE from the maintained earned_count over the whole COMMUNITY -- no stored
     # fields, no cron (the gb.rarity_* columns are dead scaffolding). Note this is NOT `participants`:
     # that is the series' pursuer base, which still drives series_size / the series rank's "of N".
@@ -875,6 +880,7 @@ def _group_view(gb, result, hold, target_profile, series, catalog, games_map, pr
         segments=[i < cleared for i in range(gating)],
         games_count=stats['games_count'], avg_difficulty=stats['avg_difficulty'],
         avg_hours=stats['avg_hours'], xp_on_offer=xp_on_offer,
+        points_per_stage=per_stage, points_for_badge=XP_BADGE_COMPLETION_BONUS,
         stages=journey,
         retired_stages=retired,
         bonus_stages=bonus,

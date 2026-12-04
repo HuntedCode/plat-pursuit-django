@@ -22,8 +22,10 @@ new per-group data. Expects: g (GroupView), target_profile. The base bar is the 
         {% comment %} No `is_unearnable` branch here: badge_detail.html skips this whole card on an
         unearnable edition, where the banner carries the message instead. A second guard would be dead. {% endcomment %}
         <span class="bd-req__count">{% if target_profile %}<b class="pp-tally">{{ g.stages_cleared }}</b> of {{ g.gating_count }} stage{{ g.gating_count|pluralize }}{% else %}<b class="pp-tally">{{ g.gating_count }}</b> stage{{ g.gating_count|pluralize }}{% endif %}</span>
-        <span aria-hidden="true">&middot;</span>
-        <span><span class="pp-tally">{{ g.xp_on_offer|intcomma }}</span> Points on offer</span>
+        {% comment %} The rates, not the header's "Points on offer" again. That total also counts stages that are no
+        longer obtainable: their section says so (bd2_stage_fence.html). {% endcomment %}
+        <span class="bd-req__pts-sep" aria-hidden="true">&middot;</span>
+        <span class="bd-req__pts">{% if g.points_per_stage %}<b class="pp-tally">{{ g.points_per_stage|intcomma }}</b> points{% if g.gating_count != 1 %} each{% endif %}, plus <b class="pp-tally">{{ g.points_for_badge|intcomma }}</b> for the badge{% else %}<b class="pp-tally">{{ g.points_for_badge|intcomma }}</b> points for the badge{% endif %}</span>
     </p>
 
     <div class="bd-req__grid">

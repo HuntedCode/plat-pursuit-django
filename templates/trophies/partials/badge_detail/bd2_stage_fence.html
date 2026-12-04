@@ -27,7 +27,8 @@ they carry no number. Two kinds share the markup, set by the includer:
             <p class="bd-fence__note">
                 These don&rsquo;t count toward the badge. {% if g.group_badge.is_curated %}There&rsquo;s no way left to get
                 them.{% else %}There&rsquo;s no way left to get them on {{ g.group_badge.label }}, but if you cleared one
-                while you still could, it kept its points.{% endif %}
+                while you still could, it kept its points{% if not g.is_unearnable %}, so Points on offer still counts
+                them{% endif %}.{% endif %}
                 They do count toward Mastery, which takes every stage at 100%.
             </p>
             {% endif %}
