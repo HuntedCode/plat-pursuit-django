@@ -130,17 +130,58 @@ def test_the_comparison_fits_six_badges_and_scrolls_inside_its_dialog(client, cr
     assert got['scrolled'] > 40 and 0 <= got['head'] <= 2, f'the badge names left with the first row: {got}'
 
 
-def test_a_long_name_does_not_take_a_row_of_the_browse_tile(client, crash, tmp_path):  # noqa: F811
-    """Uncapped, one long name was a row by itself on a phone and left every badge around it alone too."""
-    _page(client, crash, 5)
+def _browse_tile(client, crash, tmp_path, count, viewport, width):  # noqa: F811
+    """The Browse tile of a series with `count` badges, `width` across: badges in each row, broken or touching words."""
+    _page(client, crash, count)
     html = client.get(reverse('badges_list')).content.decode()
     groups = html[html.index('<div class="pp-scard__groups">'):]
     groups = groups[:groups.index('</a>', groups.rindex('class="pp-scard__group"')) + 4]
-    rows = _measure(tmp_path, f'<div class="pp-scard" style="width:166px;opacity:1">{groups}', PHONE, """() => {
-      const r = {}; document.querySelectorAll('.pp-scard__group').forEach((e) => {
-        const t = Math.round(e.getBoundingClientRect().top); r[t] = (r[t] || 0) + 1; });
-      return Object.values(r); }""")
-    assert rows == [2, 2, 1]
+    more = re.search(r'<a class="pp-scard__more".*?</a>', html, re.S)
+    more = more.group(0) if more else ''
+    return _measure(tmp_path, f'<div class="pp-scard" style="width:{width}px;opacity:1">{groups}</div>{more}</div>', viewport, """() => {
+      const box = (e) => { const r = document.createRange(); r.selectNodeContents(e); return r.getBoundingClientRect(); };
+      const rows = {}, cells = [...document.querySelectorAll('.pp-scard__group')];
+      cells.forEach((e) => { const t = Math.round(e.getBoundingClientRect().top); rows[t] = (rows[t] || 0) + 1; });
+      const tile = document.querySelector('.pp-scard').getBoundingClientRect(), gaps = [], broken = [];
+      for (const sel of ['.pp-scard__pg', '.pp-scard__grade']) {
+        const words = cells.map((c) => c.querySelector(sel));
+        words.forEach((e, i) => { if (i && box(e).top < box(words[i - 1]).bottom && box(e).left > box(words[i - 1]).left)
+          gaps.push(box(e).left - box(words[i - 1]).right); });
+        words.forEach((e) => { const t = e.firstChild; for (const m of t.data.matchAll(/[^\\s-]+/g)) {
+          const r = document.createRange(); r.setStart(t, m.index); r.setEnd(t, m.index + m[0].length);
+          if (new Set([...r.getClientRects()].map((x) => Math.round(x.top))).size > 1) broken.push(m[0]); } });
+      }
+      const line = document.querySelector('.pp-scard__more'), more = line && box(line);
+      const foot = Math.max(...cells.map((c) => box(c.querySelector('.pp-scard__grade')).bottom));
+      const feet = {}; cells.forEach((c) => { const t = Math.round(c.getBoundingClientRect().top);
+        (feet[t] = feet[t] || new Set()).add(Math.round(box(c.querySelector('.pp-scard__grade')).top)); });
+      return {rows: Object.values(rows), broken, level: Object.values(feet).every((s) => s.size === 1), gap: Math.min(...gaps), height: tile.height, more: more && more.top >= foot - 1 && more.bottom <= tile.bottom,
+              sizes: [...new Set(cells.map((c) => [c.querySelector('.pp-med').offsetWidth,
+                ...['.pp-scard__pg', '.pp-scard__grade'].map((s) => getComputedStyle(c.querySelector(s)).fontSize)].join()))].join(' | '),
+              spill: cells.filter((c) => { const r = c.getBoundingClientRect(); return r.left < tile.left || r.right > tile.right; }).length};
+    }""")
+
+
+def test_a_long_name_does_not_take_a_row_of_the_browse_tile(client, crash, tmp_path):  # noqa: F811
+    """Uncapped, one long name was a row by itself on a phone and left every badge around it alone too."""
+    assert _browse_tile(client, crash, tmp_path, 4, PHONE, 166)['rows'] == [2, 2]
+
+
+@pytest.mark.parametrize('viewport, width', [(768, 237), (1024, 239), (1280, 303), (1440, 240), (1610, 291)])
+def test_every_browse_tile_is_built_alike(client, crash, tmp_path, monkeypatch, viewport, width):  # noqa: F811
+    """Owner, 2026-12-04: a fourth badge wrapped alone and stretched the row, then shrinking the badges to fit made the
+    tiles disagree. One row, one badge size, one text size and one height, however many badges and however long their
+    names. `width` is the tile's at that screen."""
+    tiles = [_browse_tile(client, crash, tmp_path, 3, viewport, width)]             # one-line names only
+    monkeypatch.setitem(globals(), 'NAMES', ['FF VII Compilation'])
+    tiles.append(_browse_tile(client, crash, tmp_path, 4, viewport, width))
+    monkeypatch.setitem(globals(), 'NAMES', ['Remakes and remasters', 'Handhelds'])  # two more on the same series: six
+    tiles.append(_browse_tile(client, crash, tmp_path, 5, viewport, width))
+    assert [t['rows'] for t in tiles] == [[3], [4], [4]], tiles
+    assert len({(t['height'], t['sizes']) for t in tiles}) == 1, tiles
+    for t in tiles:
+        assert t['level'] and not t['broken'] and not t['spill'] and t['gap'] >= 1, t
+    assert [t['more'] for t in tiles] == [None, None, True], 'the "+2 more" line is inside the tile, clear of the rarities'
 
 
 def test_rarity_and_community_is_one_short_row_a_badge_on_a_phone(client, crash, tmp_path):  # noqa: F811

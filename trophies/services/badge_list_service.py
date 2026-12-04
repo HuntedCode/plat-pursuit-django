@@ -18,6 +18,9 @@ from trophies.services.badge_detail_service import group_medallion_layers
 from trophies.services.badge_rarity import group_rarity
 from trophies.services.rarity import community_size
 
+#: Badges a Series tile shows before it says "+2 more". One row on a desktop, two by two on a phone.
+SERIES_TILE_BADGES = 4
+
 
 def live_editions(*, groups=(), badge_types=(), query=''):
     """Live GroupBadges (editions), filtered DB-side by platform-group keys, badge types and a name search, with
@@ -168,7 +171,8 @@ def build_series_items(series_list, profile) -> list:
     """Per-SERIES tiles for the Series view: each series' live group badges as cards, grouped by series. Reuses
     build_list_cards, so it's the same batched/whale-safe path -- one group-badge fetch for the page + the two
     bulk maps. Returns items in the input series order:
-    {series, card_name, badge_type, total_earned, cards}."""
+    {series, card_name, badge_type, total_earned, cards, more}. `cards` is the first SERIES_TILE_BADGES and `more` how
+    many are left, so a big series never makes its whole row of tiles taller; `total_earned` counts every badge."""
     series_list = list(series_list)
     if not series_list:
         return []
@@ -190,6 +194,7 @@ def build_series_items(series_list, profile) -> list:
             'card_name': _series_card_name(s),
             'badge_type': s.badge_type,
             'total_earned': sum(c['earned_count'] for c in s_cards),
-            'cards': s_cards,
+            'cards': s_cards[:SERIES_TILE_BADGES],
+            'more': max(0, len(s_cards) - SERIES_TILE_BADGES),
         })
     return items

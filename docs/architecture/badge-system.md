@@ -83,6 +83,10 @@ the series (`closest_badge`).
 
 - **Bronze, the one round plate** (`_GROUP_BACKING` in `badge_detail_service.py`; `PlatformGroup.backing_key` still
   overrides it). All of a series' curated badges wear it and are told apart by name, unless one is given art of its own.
+- **A Browse tile shows a series' first four badges, then "+2 more"** (`SERIES_TILE_BADGES`; main editions first, then
+  curated badges in the order they were made). From 768px every tile is built alike: one row, one badge and text size,
+  room for a two-line name (a longer one is cut, full on hover). A tile never changes size with what it holds. The
+  Gallery still shows every badge.
 - **`GroupView.scope`** is what a badge covers, printed beside its name: an edition's platforms, or "Curated" (it covers
   them all, so listing them says nothing). The switcher adds its stage count.
 - **The switcher is built for more than two.** Two to a row on a phone; wider, as many as fill the rows evenly

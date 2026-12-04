@@ -322,6 +322,20 @@ def test_series_view_renders_group_medallions(client):
     assert '/badges/gow/' in html                              # heading + cells link to the detail page
 
 
+def test_series_tile_shows_four_badges_then_says_how_many_more(client):
+    """A fifth badge would make the tile, and every tile in its row, taller (owner, 2026-12-04)."""
+    five = _series_groups('ff', 'Final Fantasy', [(f'g{i}', f'Edition {i}') for i in range(1, 6)])
+    GroupBadge.objects.filter(pk__in=[gb.pk for gb in five]).update(earned_count=10)
+    _series_groups('gow', 'God of War', [(f'g{i}', f'Edition {i}') for i in range(1, 5)])
+    ff, gow = build_series_items(list(BadgeSeries.objects.order_by('name')), None)
+    assert [len(ff['cards']), ff['more'], len(gow['cards']), gow['more']] == [4, 1, 4, 0]
+    assert ff['total_earned'] == 50                            # the badge left out still counts
+    html = client.get(SERIES).content.decode()
+    assert html.count('class="pp-scard__group"') == 8
+    assert html.count('class="pp-scard__more"') == 1           # four exactly: nothing more to say
+    assert '<a class="pp-scard__more" href="/badges/ff/" aria-label="1 more badge in Final Fantasy">+1 more</a>' in html
+
+
 def test_series_tile_shows_cta_instead_of_a_lonely_zero(client):
     # A live badge no one has earned yet -> a "Be the first" nudge in the rarity slot, not a bare "0".
     _series_groups('new', 'Brand New', [('ultra-hd', 'Ultra HD')])   # earned_count defaults to 0
