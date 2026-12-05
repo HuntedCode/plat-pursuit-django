@@ -167,12 +167,13 @@ def test_a_long_name_does_not_take_a_row_of_the_browse_tile(client, crash, tmp_p
     assert _browse_tile(client, crash, tmp_path, 4, PHONE, 166)['rows'] == [2, 2]
 
 
-@pytest.mark.parametrize('viewport, width', [(768, 237), (1024, 239), (1280, 303), (1440, 240), (1610, 291)])
+@pytest.mark.parametrize('viewport, width', [(768, 232), (768, 237), (1024, 239), (1280, 303), (1440, 240), (1610, 291)])
 def test_every_browse_tile_is_built_alike(client, crash, tmp_path, monkeypatch, viewport, width):  # noqa: F811
     """Owner, 2026-12-04: a fourth badge wrapped alone and stretched the row, then shrinking the badges to fit made the
     tiles disagree. One row, one badge size, one text size and one height, however many badges and however long their
     names. `width` is the tile's at that screen."""
     tiles = [_browse_tile(client, crash, tmp_path, 3, viewport, width)]             # one-line names only
+    crash['series'].group_badges.filter(is_curated=True).update(name='Remastered')   # two long words side by side
     monkeypatch.setitem(globals(), 'NAMES', ['FF VII Compilation'])
     tiles.append(_browse_tile(client, crash, tmp_path, 4, viewport, width))
     monkeypatch.setitem(globals(), 'NAMES', ['Remakes and remasters', 'Handhelds'])  # two more on the same series: six
