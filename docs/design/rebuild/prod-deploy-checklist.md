@@ -1829,3 +1829,8 @@ rebuilds in that window keep labels as they are rather than improving them. That
       can be folded.
 - [ ] **2. Look at the first live one** on a phone: its badge page (bronze plate, switcher, "How do these badges
       differ?") and the Collection of a hunter who holds it.
+
+## 2026-12-04 - One series badge type (branch `feature/badges/one-series-type`)
+
+- [ ] **1. `migrate`** (trophies 0360: any series still typed "Franchise" becomes "Series"; challenges 0012: the same in
+      saved Optimizer answers). Both are small updates. Nothing else to run: no badge, hold, point or title changes.

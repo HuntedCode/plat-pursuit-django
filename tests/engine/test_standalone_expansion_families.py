@@ -157,7 +157,7 @@ def test_relink_deletes_a_parent_family_it_empties(igdb):
 
 def test_an_expansion_and_its_parent_generate_two_stages(igdb):
     franchise = Franchise.objects.create(igdb_id=1, name='Dishonored', slug='dishonored', source_type='franchise')
-    series = BadgeSeriesFactory(series_slug='dishonored', badge_type='franchise', franchise=franchise)
+    series = BadgeSeriesFactory(series_slug='dishonored', badge_type='series', franchise=franchise)
     for igdb_id in (DEATH_OF_THE_OUTSIDER, DISHONORED_2):
         concept, match = _matched(igdb_id)
         IGDBService._link_concept_to_family(match, match.raw_response)

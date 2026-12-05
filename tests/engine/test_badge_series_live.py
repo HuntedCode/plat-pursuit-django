@@ -104,5 +104,5 @@ def test_type_labels_are_the_models_own():
 
 def test_sections_keep_the_collections_order():
     assert [key for key, _ in badge_type_sections()] == [
-        'series', 'franchise', 'collection', 'megamix', 'developer', 'user', 'event',
+        'series', 'collection', 'megamix', 'developer', 'user', 'event',
     ]

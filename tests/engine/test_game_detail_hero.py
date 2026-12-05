@@ -310,7 +310,7 @@ def test_concept_badges_are_the_editions_the_game_is_in(client):
     from tests.factories import StageFactory, BadgeSeriesFactory, GroupBadgeFactory, PlatformGroupFactory
     concept = ConceptFactory()
     game = GameFactory(concept=concept, title_platform=['PS5'])
-    series = BadgeSeriesFactory(series_slug='gow', name='God of War', badge_type='franchise')
+    series = BadgeSeriesFactory(series_slug='gow', name='God of War', badge_type='developer')
     pg = PlatformGroupFactory(key='ultra-hd', name='Ultra HD', platforms=['PS4', 'PS5'])
     GroupBadgeFactory(series=series, platform_group=pg, is_live=True)
     StageFactory(series_slug='gow', stage_number=1).concepts.add(concept)
@@ -319,7 +319,7 @@ def test_concept_badges_are_the_editions_the_game_is_in(client):
     assert len(badges) == 1
     b = badges[0]
     assert b['series_slug'] == 'gow' and b['frame']          # the series + its showcase medallion frame
-    assert b['type_display'] == 'Franchise' and b['group_key'] == 'ultra-hd'   # the specific edition
+    assert b['type_display'] == 'Developer' and b['group_key'] == 'ultra-hd'   # the specific edition
 
 
 def test_concept_badges_only_the_editions_the_game_routes_to(client):
@@ -572,7 +572,7 @@ def test_the_list_page_leaves_badge_editions_to_the_game_page(client):
     concept = ConceptFactory()
     game = GameFactory(concept=concept, title_platform=['PS5'], defined_trophies=_DEFINED)
     from tests.factories import StageFactory, BadgeSeriesFactory, GroupBadgeFactory, PlatformGroupFactory
-    series = BadgeSeriesFactory(series_slug='gow', name='God of War', badge_type='franchise')
+    series = BadgeSeriesFactory(series_slug='gow', name='God of War', badge_type='series')
     pg = PlatformGroupFactory(key='ultra-hd', name='Ultra HD', platforms=['PS4', 'PS5'])
     GroupBadgeFactory(series=series, platform_group=pg, is_live=True)
     StageFactory(series_slug='gow', stage_number=1).concepts.add(concept)

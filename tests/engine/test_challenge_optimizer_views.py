@@ -822,11 +822,11 @@ def test_the_badge_picker_filters_like_the_gallery(client):
     from tests.factories import PlatformGroupFactory
     _hunter(client)
     legacy = PlatformGroupFactory(key='legacy-pk', platforms=['PS3'])
-    keep = _edition('Uncharted', badge_type='franchise')
-    _edition('Uncharted Legacy', badge_type='franchise', group=legacy)
+    keep = _edition('Uncharted', badge_type='series')
+    _edition('Uncharted Legacy', badge_type='series', group=legacy)
     _edition('Naughty Dog', badge_type='developer')
 
-    body = _body(_badges(client, q='uncharted', type='franchise', group=keep.platform_group.key))
+    body = _body(_badges(client, q='uncharted', type='series', group=keep.platform_group.key))
 
     assert body['total'] == 1 and f'data-cplan-badge="{keep.id}"' in body['html']
 
@@ -864,13 +864,13 @@ def test_another_hunters_badge_still_shows(client):
 
 def test_the_badge_picker_names_each_badges_type(client):
     _hunter(client)
-    franchise = _edition('God of War', badge_type='franchise')
+    megamix = _edition('God of War', badge_type='megamix')
     series = _edition('God of War', badge_type='series')
     user = _edition('God of War', badge_type='user')
 
     html = _body(_badges(client))['html']
 
-    for gb, label in ((franchise, 'Franchise'), (series, 'Series'), (user, 'User')):
+    for gb, label in ((megamix, 'Megamix'), (series, 'Series'), (user, 'User')):
         card = html[html.index(f'data-badge-id="{gb.id}"'):]
         card = card[:card.index('</li>')]
         assert f'{label}&nbsp;<span aria-hidden="true">&middot;</span> {gb.platform_group.name}' in card
@@ -880,9 +880,9 @@ def test_the_badge_picker_names_each_badges_type(client):
 
 def test_saved_badge_picks_are_named_with_their_type():
     from challenges.optimizer_views import _with_pick_names
-    gb = _edition('God of War', badge_type='franchise')
+    gb = _edition('God of War', badge_type='series')
     answers = _with_pick_names({'badge_picks': [gb.id]})
-    assert answers['badge_pick_names'] == {str(gb.id): f'God of War (Franchise, {gb.platform_group.name})'}
+    assert answers['badge_pick_names'] == {str(gb.id): f'God of War (Series, {gb.platform_group.name})'}
 
 
 def test_the_badge_picker_refuses_strangers_in_json(client):
@@ -899,7 +899,7 @@ def test_a_bad_page_number_is_page_one_not_a_500(client):
 def test_step_four_lists_badge_types_with_counts_and_started_cards(client):
     from trophies.models import SeriesBadgeStanding
     profile = _hunter(client)
-    started = _edition('Uncharted', badge_type='franchise', stages=4)
+    started = _edition('Uncharted', badge_type='series', stages=4)
     _edition('Naughty Dog', badge_type='developer')
     SeriesBadgeStanding.objects.create(profile=profile, series_slug=started.series.series_slug, progress_bp=2500,
                                        group_progress={started.platform_group.key: [1, 4]})
@@ -907,7 +907,7 @@ def test_step_four_lists_badge_types_with_counts_and_started_cards(client):
     resp = client.get(reverse('challenge_optimizer'))
 
     types = {t['key']: t['count'] for t in resp.context['badge_types']}
-    assert types == {'franchise': 1, 'developer': 1} and resp.context['badges_total'] == 2
+    assert types == {'series': 1, 'developer': 1} and resp.context['badges_total'] == 2
     assert resp.context['started_count'] == 1
     assert '1 of 4 stages' in resp.content.decode()
 
@@ -1092,12 +1092,12 @@ def test_started_cards_name_their_type_too(client):
     from trophies.models import SeriesBadgeStanding
     from challenges.optimizer_views import badge_step_context
     profile = _hunter(client)
-    gb = _edition('God of War', badge_type='franchise', stages=4)
+    gb = _edition('God of War', badge_type='series', stages=4)
     SeriesBadgeStanding.objects.create(profile=profile, series_slug=gb.series.series_slug, progress_bp=2500,
                                        group_progress={gb.platform_group.key: [1, 4]})
     [card] = badge_step_context(profile)['started_badges']
     html = render_to_string('challenges/partials/_optimizer_badge_card.html', {'card': card, 'selectable': False})
-    assert f'Franchise&nbsp;<span aria-hidden="true">&middot;</span> {gb.platform_group.name}' in html
+    assert f'Series&nbsp;<span aria-hidden="true">&middot;</span> {gb.platform_group.name}' in html
 
 
 def test_step_four_builds_only_the_cards_it_shows(client, django_assert_max_num_queries):

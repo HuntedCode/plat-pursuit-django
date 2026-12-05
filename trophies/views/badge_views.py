@@ -49,7 +49,7 @@ from ..models import (
 )
 from ..forms import BadgeSearchForm
 from trophies.services.badge_detail_service import TIER_BACKDROP, get_badge_detail, group_medallion_layers
-from trophies.services.badge_list_service import build_list_cards, build_series_items, live_editions
+from trophies.services.badge_list_service import build_list_cards, build_series_items, known_badge_types, live_editions
 from trophies.services.badge_rarity import (
     annotate_group_rarity, RARITY_CLASSES, RARITY_FILTER_CHOICES, RARITY_UNEARNED,
 )
@@ -248,12 +248,11 @@ class BadgeListView(ListView):
         ).filter(_live_groups__gt=0).select_related('franchise', 'collection', 'developer')
         g = self.request.GET
 
-        form = self.get_filter_form()
-        if form.is_valid():
-            raw = (form.cleaned_data.get('series_slug') or '').strip()
-            if raw:
-                qs = qs.filter(Q(series_slug__icontains=slugify(raw)) | Q(name__icontains=raw))
-        types = [t for t in g.getlist('badge_type') if t]
+        # Read straight off the request, as the Gallery does: through the form, a type it does not know dropped the search.
+        raw = (g.get('series_slug') or '').strip()
+        if raw:
+            qs = qs.filter(Q(series_slug__icontains=slugify(raw)) | Q(name__icontains=raw))
+        types = known_badge_types(g.getlist('badge_type'))
         if types:
             qs = qs.filter(badge_type__in=types)
 

@@ -16,6 +16,7 @@ See docs/design/rebuild/badge-backend-rebuild.md.
 """
 from django.core.management.base import BaseCommand
 from django.db import transaction
+from trophies.constants import BADGE_TYPE_SERIES
 from trophies.models import Badge, BadgeSeries, GroupBadge, PlatformGroup, Game
 from trophies.services.stage_membership import in_series_q
 
@@ -46,7 +47,8 @@ def _metadata_from(base):
     return {
         'name': base.effective_display_series or base.name,
         'description': base.description,
-        'badge_type': base.badge_type,
+        # The legacy table still has 'franchise' rows; a BadgeSeries has no such type.
+        'badge_type': BADGE_TYPE_SERIES if base.badge_type == 'franchise' else base.badge_type,
         'completion_policy': policy,
         'min_required': min_required,
         'franchise': base.effective_franchise,

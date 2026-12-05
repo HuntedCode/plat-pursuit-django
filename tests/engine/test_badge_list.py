@@ -160,9 +160,23 @@ def test_gallery_search_matches_series(client):
 
 def test_gallery_type_filter(client):
     _series_groups('rs', 'RS', [('ultra-hd', 'Ultra HD')], badge_type='series')
-    _series_groups('fr', 'FR', [('ultra-hd', 'Ultra HD')], badge_type='franchise')
-    html = client.get(GALLERY, {'view': 'gallery', 'badge_type': 'franchise'}).content.decode()
-    assert '/badges/fr/' in html and '/badges/rs/' not in html
+    _series_groups('dev', 'DEV', [('ultra-hd', 'Ultra HD')], badge_type='developer')
+    html = client.get(GALLERY, {'view': 'gallery', 'badge_type': 'developer'}).content.decode()
+    assert '/badges/dev/' in html and '/badges/rs/' not in html
+
+
+@pytest.mark.parametrize('view', ['series', 'gallery'])
+def test_the_franchise_type_is_gone_and_its_old_links_show_every_badge(client, view):
+    """One series per subject (owner, 2026-12): no chip, and no empty page behind an old filtered link."""
+    _series_groups('rs', 'RS', [('ultra-hd', 'Ultra HD')], badge_type='series')
+    _series_groups('dev', 'DEV', [('ultra-hd', 'Ultra HD')], badge_type='developer')
+    html = client.get(SERIES, {'view': view, 'badge_type': 'franchise'}).content.decode()
+    assert '/badges/rs/' in html and '/badges/dev/' in html
+    assert 'name="badge_type" value="series"' in html and 'value="franchise"' not in html
+    both = client.get(SERIES, {'view': view, 'badge_type': ['franchise', 'developer']}).content.decode()
+    assert '/badges/dev/' in both and '/badges/rs/' not in both
+    search = client.get(SERIES, {'view': view, 'badge_type': 'franchise', 'series_slug': 'dev', 'q': 'dev'}).content.decode()
+    assert '/badges/dev/' in search and '/badges/rs/' not in search      # the link's search still counts
 
 
 def test_gallery_anonymous_hides_state_chips_keeps_platform(client):
@@ -441,18 +455,18 @@ def test_series_search_matches_name(client):
 
 def test_series_type_filter_is_db_side(client):
     _series_groups('rs', 'RS', [('ultra-hd', 'Ultra HD')], badge_type='series')
-    _series_groups('fr', 'FR', [('ultra-hd', 'Ultra HD')], badge_type='franchise')
-    html = client.get(SERIES, {'badge_type': 'franchise'}).content.decode()
-    assert '/badges/fr/' in html and '/badges/rs/' not in html
+    _series_groups('dev', 'DEV', [('ultra-hd', 'Ultra HD')], badge_type='developer')
+    html = client.get(SERIES, {'badge_type': 'developer'}).content.decode()
+    assert '/badges/dev/' in html and '/badges/rs/' not in html
 
 
 def test_series_badge_type_filter_ORs(client):
     _series_groups('rs-a', 'RS A', [('ultra-hd', 'Ultra HD')], badge_type='series')
     _series_groups('dev-b', 'Dev B', [('ultra-hd', 'Ultra HD')], badge_type='developer')
-    _series_groups('fr-c', 'FR C', [('ultra-hd', 'Ultra HD')], badge_type='franchise')
+    _series_groups('col-c', 'COL C', [('ultra-hd', 'Ultra HD')], badge_type='collection')
     html = client.get(SERIES, {'badge_type': ['series', 'developer']}).content.decode()
     assert '/badges/rs-a/' in html and '/badges/dev-b/' in html   # both selected types (badge_type__in)
-    assert '/badges/fr-c/' not in html                            # franchise excluded
+    assert '/badges/col-c/' not in html                           # collection excluded
 
 
 # ------------------------------------------------------------------ shared chrome ------------------------

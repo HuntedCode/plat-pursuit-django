@@ -86,7 +86,7 @@ def test_scope_survives_the_admin_form_not_just_the_autocomplete_view(client):
     franchise, collection = _subjects()
 
     resp = client.post('/admin/trophies/badgeseries/add/', {
-        'name': 'Resident Evil', 'series_slug': 'resident-evil', 'badge_type': 'franchise',
+        'name': 'Resident Evil', 'series_slug': 'resident-evil', 'badge_type': 'series',
         'completion_policy': 'all', 'min_required': '0', 'description': '',
         'franchise': str(collection.pk),   # the wrong TYPE, not a bogus id
         'group_badges-TOTAL_FORMS': '0', 'group_badges-INITIAL_FORMS': '0',

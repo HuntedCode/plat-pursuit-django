@@ -6,9 +6,8 @@ Three steps in one transaction, so a failure leaves nothing behind (not even the
   2. `generate_badge_stages <slug>`: one stage per origin game.
   3. `convert_series_to_groups <slug>`: a HIDDEN edition for each platform group the stages reach.
 
-The badge type follows what you pass: a series (alone or with a franchise) is a 'series' badge and takes the
-series' name and slug, a franchise alone is a 'franchise' badge, a developer is a 'developer' badge. Find
-subjects with `badge_candidates`.
+A franchise, a series or both make a 'series' badge, named and slugged after the series when one is passed. A
+developer makes a 'developer' badge. Find subjects with `badge_candidates`.
 
     python manage.py build_badge --franchise god-of-war --dry-run
     python manage.py build_badge --series the-last-of-us --franchise the-last-of-us-franchise
@@ -22,7 +21,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import IntegrityError, transaction
 from django.utils.text import slugify
 
-from trophies.constants import BADGE_TYPE_DEVELOPER, BADGE_TYPE_FRANCHISE, BADGE_TYPE_SERIES
+from trophies.constants import BADGE_TYPE_DEVELOPER, BADGE_TYPE_SERIES
 from trophies.models import BadgeSeries, Company, Franchise, Stage
 from trophies.services.badge_candidate_service import existing_badge
 
@@ -34,18 +33,18 @@ _FLAG_FOR_FIELD = {'franchise': 'franchise', 'collection': 'series', 'developer'
 
 
 def _taken_message(duplicate, fields):
-    """Name what `duplicate` already covers, and the way out when only the franchise of a series build is taken
-    (the sister case: a series badge beside an existing franchise badge)."""
+    """Name what `duplicate` already covers, and the way out when only the franchise of a series build is taken: that
+    series belongs on the existing badge, as a curated badge."""
     taken = [
         field for field in _FLAG_FOR_FIELD
         if fields.get(field) is not None and getattr(duplicate, f'{field}_id') == fields[field].pk
     ]
     message = f'"{duplicate.series_slug}" already covers this {" and ".join(_FLAG_FOR_FIELD[f] for f in taken)}.'
-    # Only when the series itself is free: another badge may hold it, and the hint would lead straight to that.
+    # Only when the series itself is free: another badge may hold it already.
     if taken == ['franchise'] and fields.get('collection') is not None and not existing_badge(
         collection=fields['collection'],
     ):
-        message += ' Drop --franchise to build a series badge beside it.'
+        message += ' Make this series a curated badge on it, in the admin.'
     return message
 
 
@@ -133,7 +132,7 @@ class Command(BaseCommand):
         if series_slug:
             collection = _subject(Franchise, series_slug, "series", source_type='collection')
         named = collection or franchise
-        return {'badge_type': BADGE_TYPE_SERIES if collection else BADGE_TYPE_FRANCHISE, 'name': named.name,
+        return {'badge_type': BADGE_TYPE_SERIES, 'name': named.name,
                 'slug': named.slug, 'franchise': franchise, 'collection': collection}
 
     def _build(self, slug, fields):

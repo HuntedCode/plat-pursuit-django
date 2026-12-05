@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 _RECENT_DAYS = 7   # window for the header's "+N this week" pill + the per-badge "new" ping
 
 # Badge-type sections (for the Set filter) in the Collection's order + the palettes that cycle per section.
-_SECTION_ORDER = ['series', 'franchise', 'collection', 'megamix', 'developer', 'user', 'event']
+_SECTION_ORDER = ['series', 'collection', 'megamix', 'developer', 'user', 'event']
 _PALETTES = ['cobalt', 'amber', 'emerald', 'violet']
 
 #: The model's own choice labels ("User", "Megamix"): the words the Browse Badges chips and game-page badge
@@ -134,8 +134,8 @@ def badge_frame(gb, holds, standings, participants, mastered=frozenset()):
         'is_holographic': held and is_holo,
         'is_mastered': held and gb.id in mastered,
         'series_name': series.name,
-        # The badge's KIND ("Series", "Franchise" ...), on the caption: a series and a franchise badge can share a
-        # name, art and edition, and without it the pair read as one badge twice (review ID-08).
+        # The badge's KIND ("Series", "Developer" ...), on the caption: two badges of different kinds can share a name
+        # (review ID-08).
         'badge_kind': series.get_badge_type_display(),
         'franchise': series.franchise.name if series.franchise_id else None,
         'collection': series.collection.name if series.collection_id else None,

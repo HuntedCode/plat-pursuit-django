@@ -268,12 +268,12 @@ def test_site_suggest_badge_suggests_one_row_per_series(client):
 
 
 def test_site_suggest_tags_each_badge_with_its_type(client):
-    # Sister badges share a subject and a name; the type tag is what tells the two rows apart.
-    GroupBadgeFactory(series=BadgeSeriesFactory(name='Dishonored', series_slug='dishonored-fr', badge_type='franchise'))
+    # Two badges can share a name; the type tag is what tells the two rows apart.
+    GroupBadgeFactory(series=BadgeSeriesFactory(name='Dishonored', series_slug='dishonored-mix', badge_type='megamix'))
     GroupBadgeFactory(series=BadgeSeriesFactory(name='Dishonored', series_slug='dishonored', badge_type='series'))
     items = _badge_items(client, 'dishonored')
     assert sorted((i['sublabel'], i['url']) for i in items) == [
-        ('Franchise', reverse('badge_detail', kwargs={'series_slug': 'dishonored-fr'})),
+        ('Megamix', reverse('badge_detail', kwargs={'series_slug': 'dishonored-mix'})),
         ('Series', reverse('badge_detail', kwargs={'series_slug': 'dishonored'})),
     ]
 

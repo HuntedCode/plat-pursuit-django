@@ -13,13 +13,20 @@ from collections import defaultdict
 from django.db.models import Count, Q
 from django.utils.text import slugify
 
-from trophies.models import GroupBadge, SeriesBadgeStanding, UserGroupBadge
+from trophies.models import BadgeSeries, GroupBadge, SeriesBadgeStanding, UserGroupBadge
 from trophies.services.badge_detail_service import group_medallion_layers
 from trophies.services.badge_rarity import group_rarity
 from trophies.services.rarity import community_size
 
 #: Badges a Series tile shows before it says "+2 more". One row on a desktop, two by two on a phone.
 SERIES_TILE_BADGES = 4
+
+
+def known_badge_types(values):
+    """The badge types in `values` that exist. Both Browse views drop the rest, so an old link to a type that is gone
+    (`?badge_type=franchise`) shows every badge, as its chips do, not an empty page."""
+    known = dict(BadgeSeries.BADGE_TYPES)
+    return [value for value in values if value in known]
 
 
 def live_editions(*, groups=(), badge_types=(), query=''):
@@ -35,7 +42,7 @@ def live_editions(*, groups=(), badge_types=(), query=''):
     groups = [k for k in groups if k]
     if groups:
         qs = qs.filter(platform_group__key__in=groups)
-    badge_types = [t for t in badge_types if t]
+    badge_types = known_badge_types(badge_types)
     if badge_types:
         qs = qs.filter(series__badge_type__in=badge_types)
     query = (query or '').strip()

@@ -36,6 +36,14 @@ takes #1.
 **`is_holo`** is a live cosmetic flag (100% including DLC on every gating stage). It flips both ways and
 is worth no XP.
 
+### One series per subject (owner, 2026-12)
+
+`BadgeSeries.badge_type` has no "Franchise". A subject used to get two badges, a Series one inside a Franchise one, and
+they read as duplicates. The pairs were merged by hand on prod, and trophies 0360 turned the type into Series. The
+`franchise` FIELD stays: it says which games the series should cover. A smaller set inside a series (the old Series
+badge of a pair) is a curated badge. Old `?badge_type=franchise` links show every badge (`known_badge_types`), and saved
+Optimizer plans were moved to Series (challenges 0012). The legacy `Badge` table keeps its old types.
+
 ### Curated badges (owner, 2026-12)
 
 A **curated badge** is a hand-made badge inside a series, over some of its stages: Crash Bandicoot's "Mainline"
@@ -429,9 +437,9 @@ each) a completionist lands ~1.24M. See `test_million_club_calibration`.
 
 ## Shared artwork between sister series
 
-A franchise badge and a series badge are often the same subject wearing two labels -- "God of War"
-the franchise and "God of War" the series. `BadgeSeries.artwork_source` (self-FK, `SET_NULL`) says
-*display that series' art instead of holding your own*.
+Two series can be about one subject (a studio badge and a megamix, say). `BadgeSeries.artwork_source` (self-FK,
+`SET_NULL`) says *display that series' art instead of holding your own*. It was built for the Franchise / Series pairs,
+which are one badge now (above).
 
 | | |
 |---|---|
@@ -444,8 +452,7 @@ the franchise and "God of War" the series. `BadgeSeries.artwork_source` (self-FK
 
 **Why not derive it from the shared `franchise` FK**, which looks free:
 
-1. A franchise has SEVERAL sister series (God of War 2018 and Ragnarok are separate series badges),
-   so derivation has no deterministic answer for whose art wins -- it would silently pick one and
+1. Several series can name one franchise, so derivation has no deterministic answer for whose art wins -- it would silently pick one and
    change its mind when rows are added.
 2. `BadgeSeries.franchise` already means something load-bearing and different. `audit_badge_coverage`
    reads it as *"this series is expected to cover every non-excluded game in that franchise"*, so
@@ -585,7 +592,7 @@ fails open, with no error, is the reason this lives on the field now. Other `Fra
 (e.g. `ConceptFranchise.franchise`) still see both types deliberately; IGDB lists both kinds of link.
 
 **Stages duplicate onto a new slug.** `Stage` joins to a series by a bare `series_slug` string, so a
-franchise badge that mirrors a series badge means re-entering the same concept picks stage by stage.
+series that shares stages with another means re-entering the same concept picks stage by stage.
 `StageAdmin`'s "Duplicate selected stages under a new series slug" action copies a selection wholesale:
 number, title, the standalone concepts, the trophy groups, and each `ConceptBundle`
 with its own members. The originals are untouched, the whole run is one transaction (a committed stage
@@ -613,7 +620,7 @@ saved). "Curated badges" holds the hand-made ones: name, stages, optional art, o
 - Making one live shows it at once, unearned. `evaluate_badges --series <slug>` gives it to everyone who already
   qualifies, dated by when they finished (the nightly run would too).
 
-**Stages can be generated.** For franchise, series and developer badges the stage list follows a formula
+**Stages can be generated.** For series and developer badges the stage list follows a formula
 (one stage per origin game, oldest first or by studio; a standalone expansion such as Death of the
 Outsider is its own origin game, so its own stage), so `generate_badge_stages <series_slug>` builds it
 from the series' franchise/collection/developer and the curator tweaks from there. It reads the same

@@ -124,7 +124,7 @@ def test_base_cards_get_pursuer_hooks(client):
     game = GameFactory(title_name='Hooked Arrival', title_platform=['PS5'])
     stage = StageFactory(series_slug='arr-series')
     stage.concepts.add(game.concept)
-    _live_badge_series('arr-series', 'Arrival Franchise', 'franchise')
+    _live_badge_series('arr-series', 'Arrival Franchise')
 
     content = client.get(reverse('recently_added')).content.decode()
 

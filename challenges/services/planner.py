@@ -449,7 +449,7 @@ def _stages_for(profile, group_badges, *, whole_catalogue):
         return {}
 
     names = {gb.series.series_slug: gb.series.name for gb in group_badges}
-    # A Franchise and a Series badge can share a name, so a stage row names its badge's type too (owner, 2026-10-18).
+    # Badges of two types can share a name, so a stage row names its badge's type too (owner, 2026-10-18).
     types = {gb.series.series_slug: badge_type_label(gb.series.badge_type) for gb in group_badges}
     members = {}   # concept id -> [(stage key, via bundle)]
     titles = {}

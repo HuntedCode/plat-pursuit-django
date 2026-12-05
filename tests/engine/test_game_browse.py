@@ -302,7 +302,7 @@ def test_card_shows_badges_and_contract(client):
     game = GameFactory(title_name='Hooked Game', title_platform=['PS5'])
     stage = StageFactory(series_slug='hooked-series')
     stage.concepts.add(game.concept)
-    _live_badge_series('hooked-series', 'Hooked Franchise', 'franchise')
+    _live_badge_series('hooked-series', 'Hooked Series')
     job = Job.objects.first() or Job.objects.create(slug='test-job', name='Test Job', discipline='combat')
     contract = Contract.objects.create(name='Hooked Contract', slug='hooked-contract', is_live=True)
     contract.jobs.add(job)
@@ -311,7 +311,7 @@ def test_card_shows_badges_and_contract(client):
     url, params = _url()
     content = client.get(url, params).content.decode()
 
-    assert 'In 1 badge series: Hooked Franchise' in content   # the series name rides the chip's title
+    assert 'In 1 badge series: Hooked Series' in content   # the series name rides the chip's title
     assert 'pp-gcard__badges-n' in content   # the count element
     assert 'Hooked Contract' in content      # the contract chip
     assert 'No contract' not in content      # placeholder replaced by the real chip
