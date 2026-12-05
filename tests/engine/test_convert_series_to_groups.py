@@ -130,3 +130,12 @@ def test_rerun_fills_missing_art_on_existing_series():
     BadgeSeriesFactory(series_slug='bf', name='BF')          # scaffolded earlier WITHOUT art
     call_command('convert_series_to_groups', 'bf')           # re-run backfills the art
     assert BadgeSeries.objects.get(series_slug='bf').badge_image.name == 'badges/main/bf.png'
+
+
+def test_a_legacy_franchise_badge_becomes_a_series():
+    """The legacy table keeps its 'franchise' rows; a BadgeSeries has no such type (2026-12)."""
+    _groups()
+    _, _, concept = _old_series('old-fr', badge_type='franchise')
+    GameFactory(concept=concept, title_platform=['PS5'])
+    call_command('convert_series_to_groups', 'old-fr')
+    assert BadgeSeries.objects.get(series_slug='old-fr').badge_type == 'series'

@@ -1709,7 +1709,7 @@
             var name = document.createElement('span');
             name.className = 'pp-cplan__stage-name';
             name.textContent = group.name;
-            // The type first, so a Franchise and a Series badge of one name read apart: "God of War (Franchise, Legacy HD)".
+            // The type first, so badges of two types with one name read apart: "God of War (Series, Legacy HD)".
             var detail = [group.type, group.editions].filter(Boolean).join(', ');
             if (detail) {
                 var ed = document.createElement('span');

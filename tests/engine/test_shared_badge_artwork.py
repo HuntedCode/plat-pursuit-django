@@ -49,7 +49,7 @@ def _with_art(series, funder=None):
 
 def test_a_borrowing_series_displays_the_lenders_art():
     lender = _with_art(_series('gow-series', 'God of War'))
-    borrower = _series('gow-franchise', 'God of War', badge_type='franchise',
+    borrower = _series('gow-franchise', 'God of War', badge_type='series',
                        artwork_source=lender)
     edition = _live_edition(borrower)
 
@@ -63,7 +63,7 @@ def test_the_holo_art_is_borrowed_from_the_same_place():
     """Resolving the main image and the holo separately is how a badge ends up wearing one series'
     art and another's holo."""
     lender = _with_art(_series('gow-series', 'God of War'))
-    borrower = _series('gow-franchise', 'GoW', badge_type='franchise', artwork_source=lender)
+    borrower = _series('gow-franchise', 'GoW', badge_type='series', artwork_source=lender)
 
     assert _live_edition(borrower).effective_holo_image == lender.holo_badge_image
 
@@ -73,7 +73,7 @@ def test_the_funder_credit_travels_with_the_image():
     reading its own field would display someone's paid-for artwork crediting nobody."""
     donor = ProfileFactory(display_psn_username='PaidForIt')
     lender = _with_art(_series('gow-series', 'God of War'), funder=donor)
-    borrower = _series('gow-franchise', 'GoW', badge_type='franchise', artwork_source=lender)
+    borrower = _series('gow-franchise', 'GoW', badge_type='series', artwork_source=lender)
 
     assert _live_edition(borrower).effective_funded_by == donor
 
@@ -83,7 +83,7 @@ def test_a_series_with_its_own_art_ignores_the_source():
     lender_donor = ProfileFactory(display_psn_username='Lender')
     own_donor = ProfileFactory(display_psn_username='Owner')
     lender = _with_art(_series('gow-series', 'God of War'), funder=lender_donor)
-    borrower = _with_art(_series('gow-franchise', 'GoW', badge_type='franchise',
+    borrower = _with_art(_series('gow-franchise', 'GoW', badge_type='series',
                                 artwork_source=lender), funder=own_donor)
     borrower.badge_image = 'badges/series/own.png'
     borrower.save(update_fields=['badge_image'])
@@ -99,7 +99,7 @@ def test_a_per_edition_override_keeps_its_own_credit():
     lender_donor = ProfileFactory(display_psn_username='Lender')
     override_donor = ProfileFactory(display_psn_username='EditionFunder')
     lender = _with_art(_series('gow-series', 'God of War'), funder=lender_donor)
-    borrower = _series('gow-franchise', 'GoW', badge_type='franchise', artwork_source=lender)
+    borrower = _series('gow-franchise', 'GoW', badge_type='series', artwork_source=lender)
 
     edition = _live_edition(borrower)
     edition.badge_image_override = 'badges/group/special.png'
@@ -114,7 +114,7 @@ def test_borrowing_from_a_series_with_no_art_falls_through_to_the_default():
     """A link to a series that has not been drawn yet must not break the medallion -- it renders the
     placeholder, exactly as an unlinked series with no art does."""
     lender = _series('gow-series', 'God of War')          # no art yet
-    borrower = _series('gow-franchise', 'GoW', badge_type='franchise', artwork_source=lender)
+    borrower = _series('gow-franchise', 'GoW', badge_type='series', artwork_source=lender)
 
     layers = _live_edition(borrower).art_layers()
 
@@ -129,7 +129,7 @@ def test_a_borrowing_series_cannot_be_claimed_for_artwork():
     subject that has one."""
     lender = _series('gow-series', 'God of War')
     _live_edition(lender)
-    borrower = _series('gow-franchise', 'GoW', badge_type='franchise', artwork_source=lender)
+    borrower = _series('gow-franchise', 'GoW', badge_type='series', artwork_source=lender)
     _live_edition(borrower, key='legacy-hd')
 
     claimable = set(DonationService.series_needing_artwork().values_list('series_slug', flat=True))
@@ -143,7 +143,7 @@ def test_the_guard_holds_before_the_lender_has_any_art():
     borrower claimable in exactly the window a donor would claim it -- before the art lands."""
     lender = _series('gow-series', 'God of War')     # deliberately undrawn
     _live_edition(lender)
-    borrower = _series('gow-franchise', 'GoW', badge_type='franchise', artwork_source=lender)
+    borrower = _series('gow-franchise', 'GoW', badge_type='series', artwork_source=lender)
     _live_edition(borrower, key='legacy-hd')
 
     claimable = set(DonationService.series_needing_artwork().values_list('series_slug', flat=True))
@@ -197,7 +197,7 @@ def test_a_lender_cannot_start_borrowing():
 
 def test_a_single_hop_validates():
     holder = _with_art(_series('a', 'A'))
-    borrower = _series('b', 'B', badge_type='franchise')
+    borrower = _series('b', 'B', badge_type='series')
     borrower.artwork_source = holder
 
     borrower.clean()   # must not raise
@@ -206,7 +206,7 @@ def test_a_single_hop_validates():
 def test_deleting_the_lender_leaves_the_borrower_intact():
     """SET_NULL, not CASCADE: losing the art must not delete a badge series people hold badges in."""
     lender = _with_art(_series('gow-series', 'God of War'))
-    borrower = _series('gow-franchise', 'GoW', badge_type='franchise', artwork_source=lender)
+    borrower = _series('gow-franchise', 'GoW', badge_type='series', artwork_source=lender)
 
     lender.delete()
 
@@ -265,7 +265,7 @@ def test_claiming_a_borrowing_series_is_refused_by_the_service():
     from django.utils import timezone as tz
 
     lender = _series('gow-series', 'God of War')
-    borrower = _series('gow-franchise', 'GoW', badge_type='franchise', artwork_source=lender)
+    borrower = _series('gow-franchise', 'GoW', badge_type='series', artwork_source=lender)
     _live_edition(borrower)
 
     fr = Fundraiser.objects.create(name='F', slug='f', description='d', start_date=tz.now())
@@ -291,7 +291,7 @@ def test_linking_a_series_with_an_open_claim_is_refused():
     from django.utils import timezone as tz
 
     lender = _series('gow-series', 'God of War')
-    claimed = _series('gow-franchise', 'GoW', badge_type='franchise')
+    claimed = _series('gow-franchise', 'GoW', badge_type='series')
     _live_edition(claimed)
     fr = Fundraiser.objects.create(name='F', slug='f2', description='d', start_date=tz.now())
     profile = ProfileFactory()
@@ -315,7 +315,7 @@ def test_a_completed_claim_does_not_block_linking():
     from django.utils import timezone as tz
 
     lender = _with_art(_series('gow-series', 'God of War'))
-    done = _series('gow-franchise', 'GoW', badge_type='franchise')
+    done = _series('gow-franchise', 'GoW', badge_type='series')
     fr = Fundraiser.objects.create(name='F', slug='f3', description='d', start_date=tz.now())
     profile = ProfileFactory()
     donation = Donation.objects.create(
@@ -341,7 +341,7 @@ def test_an_art_reveal_does_not_overwrite_a_borrowing_series():
     from django.utils import timezone as tz
 
     lender = _with_art(_series('gow-series', 'God of War'))
-    borrower = _series('gow-franchise', 'GoW', badge_type='franchise', artwork_source=lender)
+    borrower = _series('gow-franchise', 'GoW', badge_type='series', artwork_source=lender)
 
     event = ArtRevealEvent.objects.create(name='Reveal', slug='reveal', started_at=tz.now())
     item = ArtRevealItem.objects.create(event=event, series=borrower, order=1,
@@ -367,7 +367,7 @@ def test_a_holo_only_edition_override_does_not_lose_the_borrowed_main_image():
     the grey placeholder today and lost its credit line with it. No error, no log."""
     donor = ProfileFactory(display_psn_username='LenderDonor')
     lender = _with_art(_series('gow-series', 'God of War'), funder=donor)
-    borrower = _series('gow-franchise', 'GoW', badge_type='franchise', artwork_source=lender)
+    borrower = _series('gow-franchise', 'GoW', badge_type='series', artwork_source=lender)
 
     edition = _live_edition(borrower)
     edition.holo_badge_image_override = 'badges/group/holo_only.png'
@@ -386,7 +386,7 @@ def test_a_series_holding_only_a_holo_still_borrows_the_main_image():
     borrowing exists to fill exactly that empty slot -- but `badge_image OR holo_badge_image` read
     the holo as "has its own art" and refused."""
     lender = _with_art(_series('gow-series', 'God of War'))
-    borrower = _series('gow-franchise', 'GoW', badge_type='franchise', artwork_source=lender)
+    borrower = _series('gow-franchise', 'GoW', badge_type='series', artwork_source=lender)
     borrower.holo_badge_image = 'badges/series/own_holo.png'
     borrower.save(update_fields=['holo_badge_image'])
 
@@ -401,7 +401,7 @@ def test_the_holo_follows_whichever_series_supplied_the_main():
     or none -- never the lender's, which would make the medallion change subject the moment a hunter
     masters it."""
     lender = _with_art(_series('gow-series', 'God of War'))       # has main AND holo
-    borrower = _series('gow-franchise', 'GoW', badge_type='franchise', artwork_source=lender)
+    borrower = _series('gow-franchise', 'GoW', badge_type='series', artwork_source=lender)
 
     # Fully borrowing: the lender's holo comes with the lender's main.
     assert _live_edition(borrower).effective_holo_image == lender.holo_badge_image

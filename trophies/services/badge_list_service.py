@@ -13,10 +13,20 @@ from collections import defaultdict
 from django.db.models import Count, Q
 from django.utils.text import slugify
 
-from trophies.models import GroupBadge, SeriesBadgeStanding, UserGroupBadge
+from trophies.models import BadgeSeries, GroupBadge, SeriesBadgeStanding, UserGroupBadge
 from trophies.services.badge_detail_service import group_medallion_layers
 from trophies.services.badge_rarity import group_rarity
 from trophies.services.rarity import community_size
+
+#: Badges a Series tile shows before it says "+2 more". One row on a desktop, two by two on a phone.
+SERIES_TILE_BADGES = 4
+
+
+def known_badge_types(values):
+    """The badge types in `values` that exist. Both Browse views drop the rest, so an old link to a type that is gone
+    (`?badge_type=franchise`) shows every badge, as its chips do, not an empty page."""
+    known = dict(BadgeSeries.BADGE_TYPES)
+    return [value for value in values if value in known]
 
 
 def live_editions(*, groups=(), badge_types=(), query=''):
@@ -32,7 +42,7 @@ def live_editions(*, groups=(), badge_types=(), query=''):
     groups = [k for k in groups if k]
     if groups:
         qs = qs.filter(platform_group__key__in=groups)
-    badge_types = [t for t in badge_types if t]
+    badge_types = known_badge_types(badge_types)
     if badge_types:
         qs = qs.filter(series__badge_type__in=badge_types)
     query = (query or '').strip()
@@ -168,7 +178,8 @@ def build_series_items(series_list, profile) -> list:
     """Per-SERIES tiles for the Series view: each series' live group badges as cards, grouped by series. Reuses
     build_list_cards, so it's the same batched/whale-safe path -- one group-badge fetch for the page + the two
     bulk maps. Returns items in the input series order:
-    {series, card_name, badge_type, total_earned, cards}."""
+    {series, card_name, badge_type, total_earned, cards, more}. `cards` is the first SERIES_TILE_BADGES and `more` how
+    many are left, so a big series never makes its whole row of tiles taller; `total_earned` counts every badge."""
     series_list = list(series_list)
     if not series_list:
         return []
@@ -190,6 +201,7 @@ def build_series_items(series_list, profile) -> list:
             'card_name': _series_card_name(s),
             'badge_type': s.badge_type,
             'total_earned': sum(c['earned_count'] for c in s_cards),
-            'cards': s_cards,
+            'cards': s_cards[:SERIES_TILE_BADGES],
+            'more': max(0, len(s_cards) - SERIES_TILE_BADGES),
         })
     return items

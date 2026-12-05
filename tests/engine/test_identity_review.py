@@ -134,8 +134,8 @@ def test_a_badge_card_names_its_kind():
     from tests.factories import GroupBadgeFactory
     from trophies.services.collection_service import badge_frame
 
-    gb = GroupBadgeFactory(series=BadgeSeriesFactory(badge_type='franchise'), is_live=True)
-    assert badge_frame(gb, {gb.id: False}, {}, 1)['badge_kind'] == 'Franchise'
+    gb = GroupBadgeFactory(series=BadgeSeriesFactory(badge_type='developer'), is_live=True)
+    assert badge_frame(gb, {gb.id: False}, {}, 1)['badge_kind'] == 'Developer'
     for rel in ('templates/components/collection_gallery.html',
                 'templates/trophies/partials/profile_detail/tabs/badges_tab.html'):
         card = _read(rel)
@@ -146,11 +146,11 @@ def test_a_badge_card_names_its_kind():
 def test_the_badge_page_eyebrow_leads_with_the_kind(client):
     from tests.engine.test_badge_detail import _group, _stage
 
-    series = BadgeSeriesFactory(series_slug='nfs-fr', name='Need for Speed', badge_type='franchise')
+    series = BadgeSeriesFactory(series_slug='nfs', name='Need for Speed', badge_type='collection')
     _stage(series, 1, ['PS5'])
     _group(series, 'ultra-hd', 'Ultra HD', ['PS4', 'PS5'])
-    body = client.get(reverse('badge_detail', kwargs={'series_slug': 'nfs-fr'})).content.decode()
-    assert re.search(r'>\s*Franchise badge(?: &middot; [^<]+)?</p>', body)
+    body = client.get(reverse('badge_detail', kwargs={'series_slug': 'nfs'})).content.decode()
+    assert re.search(r'>\s*Collection badge(?: &middot; [^<]+)?</p>', body)
 
 
 # -- ID-09: numbers that say what they count -----------------------------------------------------------------

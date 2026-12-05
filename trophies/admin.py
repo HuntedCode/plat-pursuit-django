@@ -1542,8 +1542,8 @@ class StageAdmin(admin.ModelAdmin):
     def duplicate_to_series(self, request, queryset):
         """Copy the selected stages, wholesale, onto a different `series_slug`.
 
-        Authoring a second edition of a series (a franchise badge that mirrors a series badge, a
-        megamix that reuses another series' stage list) means re-entering the same concept picks one
+        Authoring a series that shares stages with another (a megamix that reuses another series' stage
+        list, a series rebuilt on a new slug) means re-entering the same concept picks one
         stage at a time. The stages themselves are identical; only the slug they join on differs.
 
         Everything that makes a stage a stage travels: number, title, bonus flag, the standalone concepts, the
@@ -5326,7 +5326,7 @@ class BadgeSeriesAdmin(admin.ModelAdmin):
             'fields': ['artwork_source'],
             'description': (
                 "Borrow another series' artwork instead of commissioning a second piece for the same "
-                "subject -- the franchise/series sister case. The funder credit travels with the image, "
+                "subject. The funder credit travels with the image, "
                 "so the donor is credited on both badges. A series set here disappears from the "
                 "fundraiser's claimable list: a donor who wants this subject drawn claims the SOURCE, "
                 "and both light up. Leave blank unless this series genuinely shares a subject."

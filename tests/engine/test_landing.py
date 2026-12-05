@@ -319,14 +319,14 @@ def test_the_badge_showcase_dedupes_to_one_edition_per_series():
 
 def test_the_showcase_refuses_default_art_and_non_series_types():
     """The shelf is the handcrafted-art pitch: a default-subject medallion or a
-    franchise/developer badge beside "illustrated by hand" undercuts the claim."""
+    developer badge beside "illustrated by hand" undercuts the claim."""
     from tests.factories import BadgeSeriesFactory, GroupBadgeFactory, PlatformGroupFactory
 
     pg = PlatformGroupFactory(key='ultra-hd', name='Ultra HD')
     # No custom art anywhere: the medallion would draw the static default subject.
     GroupBadgeFactory(series=BadgeSeriesFactory(), platform_group=pg, is_live=True, earned_count=99)
     # Custom art, wrong type.
-    GroupBadgeFactory(series=BadgeSeriesFactory(badge_type='franchise', badge_image='badges/f.png'),
+    GroupBadgeFactory(series=BadgeSeriesFactory(badge_type='developer', badge_image='badges/f.png'),
                       platform_group=pg, is_live=True, earned_count=98)
     # The one that belongs: series-type, custom art (via the per-group override this time).
     keeper = GroupBadgeFactory(series=BadgeSeriesFactory(),

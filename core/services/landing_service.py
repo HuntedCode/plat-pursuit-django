@@ -33,7 +33,7 @@ def _build_badge_showcase():
     """The most-held live badges, one edition per series, as medallion frames.
 
     SERIES-type badges with CUSTOM artwork only (his call): the shelf is the handcrafted-art
-    pitch, so a default-subject medallion or a franchise/dev/user badge would undercut the very
+    pitch, so a default-subject medallion or a developer/user badge would undercut the very
     claim beside it. The exclude mirrors art_layers' own resolution order (per-group override,
     then series image) so "custom" here can never disagree with what the medallion draws.
 

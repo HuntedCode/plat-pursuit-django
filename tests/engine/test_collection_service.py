@@ -345,14 +345,14 @@ def test_sort_options_and_invalid_fallback():
 def test_themes_reflect_badge_types():
     profile = ProfileFactory()
     _series('rs-x', badge_type='series')
-    _series('fr-x', badge_type='franchise')
+    _series('dev-x', badge_type='developer')
     _standing(profile, 'rs-x', bp=4000)
-    _standing(profile, 'fr-x', bp=4000)
+    _standing(profile, 'dev-x', bp=4000)
 
     ctx = build_collection_context(profile)
 
     names = {t['name'] for t in ctx['themes']}
-    assert names == {'Series', 'Franchise'}   # the model's own labels, singular like the Browse chips
+    assert names == {'Series', 'Developer'}   # the model's own labels, singular like the Browse chips
     assert all(t['palette'] for t in ctx['themes'])
 
 
@@ -390,8 +390,8 @@ def test_own_reads_are_constant_regardless_of_badge_count():
         _series(f'rs-more-{i}', badge_type='series')
         _standing(profile, f'rs-more-{i}', bp=3000)
     for i in range(3):
-        _series(f'fr-{i}', badge_type='franchise')
-        _standing(profile, f'fr-{i}', bp=3000)
+        _series(f'dev-{i}', badge_type='developer')
+        _standing(profile, f'dev-{i}', bp=3000)
 
     with CaptureQueriesContext(connection) as large:
         build_collection_context(profile)

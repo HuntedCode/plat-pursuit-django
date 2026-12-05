@@ -1,8 +1,7 @@
 """Tests for build_badge: one command makes the BadgeSeries, runs generate_badge_stages, then
 convert_series_to_groups, all in one transaction.
 
-The type follows the flags (series alone or with a franchise -> 'series', franchise alone -> 'franchise',
-developer -> 'developer'), the name and slug come from the subject (the series when both are given), and every
+The type follows the flags (a series, a franchise or both -> 'series', developer -> 'developer'), the name and slug come from the subject (the series when both are given), and every
 edition is created hidden. Any failure, and every --dry-run, leaves nothing behind.
 """
 
@@ -64,11 +63,11 @@ def test_franchise_builds_series_stages_and_hidden_editions():
     output = _run('--franchise', 'killzone')
 
     series = BadgeSeries.objects.get(series_slug='killzone')
-    assert (series.name, series.badge_type, series.completion_policy) == ("Killzone", 'franchise', 'all')
+    assert (series.name, series.badge_type, series.completion_policy) == ("Killzone", 'series', 'all')
     assert (series.franchise, series.collection, series.developer) == (franchise, None, None)
     assert _stage_concepts('killzone') == {g.pk for g in games}
     assert _editions(series) == {('legacy-hd', False), ('ultra-hd', False)}
-    assert 'Built "Killzone" (killzone, Franchise): 2 stage(s), hidden editions: Ultra HD, Legacy HD.' in output
+    assert 'Built "Killzone" (killzone, Series): 2 stage(s), hidden editions: Ultra HD, Legacy HD.' in output
     # The stage generator's own "Next: convert_series_to_groups" is silenced: this command just ran it.
     assert "python manage.py convert_series_to_groups" not in output
     assert output.count("Next:") == 1 and "evaluate_badges --series killzone" in output
@@ -206,9 +205,9 @@ def test_a_developer_with_a_badge_is_refused():
     # A series-only badge covers the series however it is asked for again.
     ({'collection': True}, ('--series', 'ico', '--franchise', 'team-ico'), 'already covers this series.'),
     # A franchise badge covers every franchise game, so a series badge that also names the franchise repeats
-    # it. The way out (a sister series badge) is named.
+    # it. The way out (a curated badge on the existing one) is named.
     ({'franchise': True}, ('--series', 'ico', '--franchise', 'team-ico'),
-     'already covers this franchise. Drop --franchise to build a series badge beside it.'),
+     'already covers this franchise. Make this series a curated badge on it, in the admin.'),
 ])
 def test_a_subject_any_badge_names_is_refused(existing, args, message):
     franchise = _subject("Team Ico", "team-ico")
@@ -220,8 +219,8 @@ def test_a_subject_any_badge_names_is_refused(existing, args, message):
         _run(*args, '--slug', 'new-ico')
 
 
-def test_no_drop_franchise_hint_when_another_badge_holds_the_series():
-    """Two badges, one each: dropping --franchise would only hit the series badge, so the hint is withheld."""
+def test_no_curated_hint_when_another_badge_holds_the_series():
+    """Two badges, one each: the series has its badge already, so the hint is withheld."""
     franchise = _subject("Team Ico", "team-ico")
     series_subject = _subject("Ico", "ico", 'collection')
     BadgeSeriesFactory(series_slug='franchise-badge', franchise=franchise)
@@ -240,7 +239,7 @@ def test_a_franchise_with_only_a_series_badge_can_get_its_own():
 
     _run('--franchise', 'souls')
 
-    assert BadgeSeries.objects.get(series_slug='souls').badge_type == 'franchise'
+    assert BadgeSeries.objects.get(series_slug='souls').franchise == franchise
 
 
 def test_leftover_stages_on_the_slug_are_refused_up_front():

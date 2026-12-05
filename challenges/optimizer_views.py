@@ -158,8 +158,8 @@ def run_option(profile, challenge_type):
 
 
 def pick_name(series_name, badge_type, edition):
-    """A picked badge as its chip names it: "God of War (Franchise, Legacy HD)". The type is what tells a Franchise
-    badge from a Series badge of the same name (owner, 2026-10-18). One builder for the live chip (the card's
+    """A picked badge as its chip names it: "God of War (Series, Legacy HD)". The type is what tells two badges
+    of one name apart (owner, 2026-10-18). One builder for the live chip (the card's
     `data-name`) and the saved one (`_with_pick_names`)."""
     return f'{series_name} ({badge_type_label(badge_type)}, {edition})'
 

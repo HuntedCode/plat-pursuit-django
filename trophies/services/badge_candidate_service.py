@@ -58,9 +58,8 @@ def active_editions():
 # parallel tests in test_badge_candidates and test_build_badge pin both.
 # A franchise, series or developer is taken by ANY badge naming it. A badge naming a franchise covers every
 # game in it (`series_candidates` unions what a badge names), so one badge naming both a series and its
-# franchise (The Last of Us) takes both: a second badge for either would repeat it. Sister badges still work
-# because each names only its own row (a God of War franchise badge beside a series badge naming only the
-# series).
+# franchise (The Last of Us) takes both: a second badge for either would repeat it. A badge naming only the
+# franchise leaves the series inside it listed: those are ideas for curated badges on it.
 
 
 def existing_badge(franchise=None, collection=None, developer=None):

@@ -225,7 +225,7 @@ def test_all_badges_covers_every_live_type():
     profile = _member()
     a, b = _contract('Alpha'), _contract('Beta')
     _badge(a, badge_type='developer')
-    _badge(b, badge_type='franchise')
+    _badge(b, badge_type='series')
 
     assert set(_build(profile, _options(badge_all=True))['stages']) == {a.id, b.id}
 

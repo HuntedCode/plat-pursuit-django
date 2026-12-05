@@ -169,11 +169,11 @@ def test_a_single_studio_badge_keeps_one_flat_ladder(rockstar):
 
 def test_other_badge_types_never_walk_a_studio_family(rockstar, monkeypatch):
     # Zero added cost off developer badges: the family walk is never reached, even with a developer set
-    # on a franchise badge, or a developer badge type with no developer.
+    # on a series badge, or a developer badge type with no developer.
     def boom(*args):
         raise AssertionError('the studio family was walked')
     monkeypatch.setattr(badge_detail_service, 'developer_family_ids', boom)
-    franchise = _badge('rs-franchise', rockstar['dev'], badge_type='franchise')
+    franchise = _badge('rs-franchise', rockstar['dev'], badge_type='series')
     unset = _badge('rs-unset', None)
     for slug in ('rs-franchise', 'rs-unset'):
         _stage(slug, 1, rockstar['dev'])

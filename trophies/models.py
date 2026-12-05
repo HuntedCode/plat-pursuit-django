@@ -3501,9 +3501,12 @@ class PlatformGroup(models.Model):
 class BadgeSeries(models.Model):
     """The abstract series-level definition (one row per series_slug). Holds the shared identity, subject
     attribution, and the DEFAULTS (title, artwork, funder) that each GroupBadge inherits unless it overrides
-    them. Replaces the old tier-1 `base_badge` self-FK inheritance hack with an explicit parent."""
+    them. Replaces the old tier-1 `base_badge` self-FK inheritance hack with an explicit parent.
+
+    One series per subject: there is no 'franchise' type (folded into 'series', 2026-12). A smaller set inside a series
+    is a curated badge on it."""
     BADGE_TYPES = [
-        ('series', 'Series'), ('franchise', 'Franchise'), ('collection', 'Collection'),
+        ('series', 'Series'), ('collection', 'Collection'),
         ('developer', 'Developer'), ('user', 'User'), ('event', 'Event'), ('megamix', 'Megamix'),
     ]
     COMPLETION_POLICIES = [
@@ -3548,8 +3551,8 @@ class BadgeSeries(models.Model):
     artwork_source = models.ForeignKey(
         'self', on_delete=models.SET_NULL, null=True, blank=True, related_name='artwork_dependents',
         help_text=(
-            "Borrow this OTHER series' artwork instead of holding your own -- the franchise/series "
-            "sister case, where one subject deserves one piece of art. The funder credit travels with "
+            "Borrow this OTHER series' artwork instead of holding your own, where one subject "
+            "deserves one piece of art. The funder credit travels with "
             "it, so the donor is credited on both. A series pointing here is refused by BOTH the "
             "fundraiser's picker and its claim endpoint; claim the SOURCE and both badges light up."
         ),

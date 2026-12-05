@@ -118,7 +118,7 @@ def test_cards_get_pursuer_hooks(client):
     ConceptGenreFactory(concept=game.concept, genre=genre)
     stage = StageFactory(series_slug='rpg-series')
     stage.concepts.add(game.concept)
-    series = BadgeSeriesFactory(series_slug='rpg-series', name='RPG Legends', badge_type='franchise')
+    series = BadgeSeriesFactory(series_slug='rpg-series', name='RPG Legends', badge_type='series')
     GroupBadgeFactory(series=series, platform_group=PlatformGroupFactory(), is_live=True)
 
     content = client.get(_url(genre)).content.decode()

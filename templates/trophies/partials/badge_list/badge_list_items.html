@@ -4,7 +4,8 @@
     medallions (one per platform group -- Legacy HD / Ultra HD). Each medallion is a SHOWCASE piece carrying an
     owned seal (holo when holographic or mastered), its platform group tinted in the medallion metal (matching the detail
     page), and its LIVE rarity grade. The heading links to the badge detail page; each medallion links straight
-    to that page with its edition tab open (?group=<key>). Expects `item` dicts from build_series_items. {% endcomment %}
+    to that page with its edition tab open (?group=<key>). A series with more than four shows the first four and
+    "+2 more". Expects `item` dicts from build_series_items. {% endcomment %}
     <div class="pp-scard" data-series="{{ item.series.series_slug }}">
         {# Series identity: the affiliation name + type and the series' total earners (summed across groups). #}
         <a class="pp-scard__open" href="{% url 'badge_detail' item.series.series_slug %}" aria-label="{{ item.card_name }} detail">
@@ -27,7 +28,7 @@
                     {% endif %}
                 </span>
                 {# Platform group, tinted in its medallion metal (matches the detail-page switcher). #}
-                <span class="pp-scard__pg">{{ card.group_badge.label }}</span>
+                <span class="pp-scard__pg" title="{{ card.group_badge.label }}">{{ card.group_badge.label }}</span>
                 {% comment %} Live rarity grade (coloured) once there is a community to grade against; the earner
                 count once it has earners; and a "be the first" nudge while no one has earned it yet (instead of a
                 lonely 0). The grade is a share of the whole community, not of the series' pursuers. {% endcomment %}
@@ -37,6 +38,9 @@
             </a>
             {% endfor %}
         </div>
+        {% if item.more %}
+        <a class="pp-scard__more" href="{% url 'badge_detail' item.series.series_slug %}" aria-label="{{ item.more }} more badge{{ item.more|pluralize }} in {{ item.card_name }}">+{{ item.more }} more</a>
+        {% endif %}
     </div>
 {% empty %}
     <div class="pp-slist__empty">

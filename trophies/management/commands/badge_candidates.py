@@ -9,7 +9,8 @@ Rules live in `trophies/services/badge_candidate_service.py`.
     python manage.py badge_candidates --limit 100 --include-existing
 
 Build the one you pick with `build_badge --franchise <slug>` or `build_badge --series <slug>`. Add --franchise
-to a series build to cover the franchise's games too, only when that franchise has no badge of its own.
+to a series build to cover the franchise's games too. A listed series whose franchise already has a badge is better
+made a curated badge on that one, in the admin.
 """
 
 from django.core.management.base import BaseCommand
@@ -70,5 +71,6 @@ class Command(BaseCommand):
             self.stdout.write("* already has a badge.")
         self.stdout.write(
             "Build one: python manage.py build_badge --franchise <slug> | --series <slug> [--franchise <slug>] "
-            "| --developer <company slug>"
+            "| --developer <company slug>\n"
+            "A series whose franchise already has a badge: make it a curated badge on that one, in the admin."
         )

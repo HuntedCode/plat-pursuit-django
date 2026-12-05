@@ -409,8 +409,8 @@ class SiteSuggestView(View):
         # One row per BadgeSeries with a live edition: the set BadgeDetailView serves (it
         # 404s a series with none), and the page is keyed on series_slug. A '' slug can
         # still be written past the SlugField, and would NoReverseMatch the whole endpoint,
-        # so it is excluded. The type tag tells same-named sister badges apart (a
-        # franchise badge and a series badge for one subject).
+        # so it is excluded. The type tag tells same-named badges apart (a
+        # series and a studio, say).
         # The editions are prefetched with their platform_group (representative_group_badge
         # picks the live one in Python), and the series carries the borrowed art and a user
         # badge's submitter, so _badge_art reads no further rows: two queries for the group.

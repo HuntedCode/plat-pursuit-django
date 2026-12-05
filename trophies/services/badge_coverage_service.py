@@ -44,7 +44,7 @@ def series_candidates(series):
     candidate_ids = set()
     if series.franchise_id:
         # Every non-excluded linked concept counts. is_excluded=True is an admin override that says
-        # "despite IGDB linking this game to the franchise, don't expect a franchise badge to cover
+        # "despite IGDB linking this game to the franchise, don't expect a badge on it to cover
         # it" (e.g. a tie-in cameo that IGDB lists but isn't really a franchise title).
         candidate_ids |= set(
             Concept.objects.filter(
