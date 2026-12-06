@@ -131,6 +131,8 @@ Easter egg probability rolls are performed server-side. The client cannot determ
 
 Admin action logs use `user_id` instead of email addresses to avoid PII in log storage. This applies to notification sending, subscription admin actions, and fundraiser claim management.
 
+Credentials stay out of logs too. Discord webhook URLs carry a posting token, so webhook code logs a label and id, never the URL or a `requests` exception's text (which embeds the URL). See [Notification System, Gotcha 12](../architecture/notification-system.md#12-a-webhook-url-is-a-credential).
+
 ## Dependency Advisories
 
 ### Where each dependency tree runs

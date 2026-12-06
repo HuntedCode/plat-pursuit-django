@@ -1,4 +1,5 @@
 import queue
+import re
 import time
 import requests
 import logging
@@ -39,40 +40,70 @@ def check_proxy_ip():
         logger.error(f"Failed to check outbound IP via proxy: {e}")
         raise 
 
+_WEBHOOK_ID = re.compile(r'/webhooks/(\d+)/')
+
+
+def _webhook_label(webhook_url):
+    """A log-safe name for a webhook, because its URL is a credential: the token in it lets anybody
+    who holds the URL post as the webhook. Logs carry which configured webhook it is and its numeric
+    id (what Discord's settings list it by, and useless for posting) -- never the URL.
+
+    The same goes for a `requests` exception's own message, which embeds the URL it was calling
+    ("... for url: https://discord.com/api/webhooks/<id>/<token>"), so failures log the exception's
+    TYPE or the HTTP status, never the exception text. See `post_webhook_sync` below for the same rule.
+    """
+    if not webhook_url:
+        return 'webhook (unset)'
+    if webhook_url == settings.DISCORD_PLATINUM_WEBHOOK_URL:
+        name = 'platinum webhook'
+    elif webhook_url == getattr(settings, 'DISCORD_TEST_WEBHOOK_URL', None):
+        name = 'test webhook'
+    else:
+        name = 'webhook'
+    match = _WEBHOOK_ID.search(str(webhook_url))
+    return f'{name} {match.group(1)}' if match else name
+
+
+def _send_with_retries(payload, webhook_url):
+    """One queued message: post it, retrying 429s and transport errors up to five times."""
+    label = _webhook_label(webhook_url)
+    max_retries = 5
+    retry_count = 0
+    while retry_count < max_retries:
+        try:
+            response = requests.post(webhook_url, json=payload, proxies=PROXIES)
+            response.raise_for_status()
+            logger.info("Sent webhook payload to %s", label)
+            break
+        except requests.exceptions.HTTPError:
+            if response.status_code == 429:
+                retry_after = int(response.headers.get('Retry-After', 1))
+                logger.warning("Rate limited (429) on %s. Retrying after %s seconds.", label, retry_after)
+                time.sleep(retry_after + 0.5)
+                retry_count += 1
+            else:
+                logger.error("Webhook send to %s failed: HTTP %s", label, response.status_code)
+                break
+        except requests.RequestException as e:
+            logger.error("Webhook send to %s failed: %s", label, type(e).__name__)
+            time.sleep(1)
+            retry_count += 1
+    if retry_count >= max_retries:
+        logger.error("Max retries exceeded for %s. Dropping payload.", label)
+
+
 def webhook_sender_worker():
     check_proxy_ip()
 
     while True:
         payload, webhook_url = webhook_queue.get()
-        max_retries = 5
-        retry_count = 0
-        while retry_count < max_retries:
-            try:
-                response = requests.post(webhook_url, json=payload, proxies=PROXIES)
-                response.raise_for_status()
-                logger.info(f"Successfully sent webhook payload to {webhook_url}")
-                break
-            except requests.exceptions.HTTPError as e:
-                if response.status_code == 429:
-                    retry_after = int(response.headers.get('Retry-After', 1))
-                    logger.warning(f"Rate limited (429) on {webhook_url}. Retrying after {retry_after} seconds.")
-                    time.sleep(retry_after + 0.5)
-                    retry_count += 1
-                else:
-                    logger.error(f"Webhook send failed: {e}")
-                    break
-            except requests.RequestException as e:
-                logger.error(f"Webhook send failed: {e}")
-                time.sleep(1)
-                retry_count += 1
-        if retry_count >= max_retries:
-            logger.error(f"Max retries exceeded for webhook to {webhook_url}. Dropping payload.")
+        _send_with_retries(payload, webhook_url)
         webhook_queue.task_done()
         time.sleep(1)
 
 def queue_webhook_send(payload, webhook_url=settings.DISCORD_PLATINUM_WEBHOOK_URL):
     webhook_queue.put((payload, webhook_url))
-    logger.info(f"Queued webhook to send to {webhook_url}")
+    logger.info("Queued webhook to send to %s", _webhook_label(webhook_url))
 
 #: Platinums a sync has earned and not yet announced (a Set of EarnedTrophy ids). Filled per game during
 #: `sync_trophies`, drained ONCE by `sync_complete`, so a hunter who pops twelve platinums in one sync is
@@ -373,7 +404,9 @@ def post_webhook_sync(payload, webhook_url, *, label="Webhook", timeout=10):
         # failure -- the same secret the line below is careful not to print. The type is the part
         # that helps; the URL is the part that must not travel.
         logger.error("%s direct POST raised: %s (URL redacted)", label, type(e).__name__)
-        raise WebhookError(f"{label} POST failed: {type(e).__name__} (see logs; URL redacted)")
+        # `from None`: raised inside this except block, the error would otherwise carry the requests
+        # exception as its context, and any traceback of it would print that URL after all.
+        raise WebhookError(f"{label} POST failed: {type(e).__name__} (see logs; URL redacted)") from None
     if response.status_code >= 400:
         raise WebhookError(f"{label} returned HTTP {response.status_code}: {response.text[:500]}")
     return response

@@ -16,7 +16,6 @@ import json
 import logging
 from datetime import date as date_cls, datetime, timedelta
 
-import requests
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
@@ -30,7 +29,7 @@ from core.services.community_trophy_tracker import (
     eligible_profile_count,
     get_current_records,
 )
-from trophies.discord_utils.discord_notifications import PROXIES
+from trophies.discord_utils.discord_notifications import WebhookError, post_webhook_sync
 
 logger = logging.getLogger(__name__)
 
@@ -224,15 +223,12 @@ class Command(BaseCommand):
         worker pattern. Raises CommandError on transport failure or any 4xx/5xx
         response so cron jobs report the failure and `posted_at` is not
         flipped on a row whose post never landed.
+
+        Goes through `post_webhook_sync`, which keeps the webhook URL (a credential) out of both the
+        log and the raised message. This method used to log the full traceback and interpolate the
+        `requests` exception, whose text embeds the URL, on every transport failure.
         """
         try:
-            response = requests.post(webhook_url, json=payload, proxies=PROXIES, timeout=10)
-        except requests.RequestException as e:
-            logger.exception(f"{error_label} direct POST raised")
-            raise CommandError(f"{error_label} POST failed: {e}")
-
-        if response.status_code >= 400:
-            raise CommandError(
-                f"{error_label} returned HTTP {response.status_code}: {response.text[:500]}"
-            )
-        return response
+            return post_webhook_sync(payload, webhook_url, label=error_label)
+        except WebhookError as e:
+            raise CommandError(str(e)) from None
