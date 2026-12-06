@@ -200,7 +200,7 @@ Discord notifications are completely separate from the in-app notification syste
 1. **Producer**: `send_platinums_earned_notification()` (ONE embed per sync for every platinum earned, queued per game and flushed from `sync_complete`; see [Token Keeper](token-keeper.md#discord-notifications)), `send_badge_earned_notification()` (ONE consolidated embed listing every badge a profile earned this run; badges no longer assign Discord roles and there is no per-badge embed), or `send_subscription_notification()` builds a Discord embed payload and calls `queue_webhook_send(payload, webhook_url)`.
 2. **Queue**: Payloads are pushed onto a `queue.Queue()` (thread-safe, in-memory).
 3. **Consumer**: `webhook_sender_worker()` runs on a daemon thread started in `TrophiesConfig.ready()`. It loops forever, pulling payloads from the queue.
-4. **Delivery with retries**: Each payload is POSTed to the Discord webhook URL (optionally via proxy). On HTTP 429 (rate limit), it sleeps for `Retry-After + 0.5s` and retries. Other HTTP errors or request exceptions also retry with a 1-second backoff. Max 5 retries before dropping.
+4. **Delivery with retries** (`_send_with_retries`): Each payload is POSTed to the Discord webhook URL (optionally via proxy). On HTTP 429 (rate limit), it sleeps for `Retry-After + 0.5s` and retries. Transport errors (connection, timeout) retry with a 1-second backoff. Any other HTTP error is logged and the payload dropped. Max 5 retries before dropping. Every log line names the webhook by `_webhook_label()` ("platinum webhook <id>"), never by URL: see Gotcha 12.
 5. **Cooldown**: A 1-second sleep between each webhook send to stay well within Discord's rate limits.
 
 The proxy is configured via `PROXY_URL` environment variable and validated at startup. On daemon thread start, `check_proxy_ip()` verifies the outbound IP.
@@ -279,6 +279,10 @@ every notification type's `metadata` keeps the shape the old renderers read, inc
 `renderMilestoneDetail()`'s fields. Before designing the new inbox, read the last copy for the full list
 of keys per type: `git show 24aaf68f:static/js/notification-inbox.js`. Prod rows are the only real
 sample; dev has almost none.
+
+### 12. A Webhook URL Is a Credential
+
+A Discord webhook URL ends in a token, and anybody holding the URL can post as the webhook. Never put the URL in a log line, an exception message or a `CommandError`. That includes a `requests` exception's own text, which embeds the URL it called ("... for url: https://discord.com/api/webhooks/<id>/<token>"), so failures log the exception TYPE or the HTTP status only. Name webhooks with `_webhook_label()`, and raise from inside an `except` with `from None`, or the chained exception prints the URL in any traceback. Until 2026-12 the queued sender logged the full URL on every send: the platinum webhook's, and the test webhook's wherever `STRIPE_MODE` was not `live` (donation and supporter posts route there). Treat a token from before then as exposed and replace that webhook. Pinned by `tests/engine/test_discord_webhook_redaction.py`.
 
 ## Management Commands
 
