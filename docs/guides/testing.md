@@ -107,6 +107,9 @@ whole suite.
 
 - **Location.** Cross-cutting / engine tests go in the top-level `tests/` package.
   App-specific tests go in that app's `tests/` package (e.g. `trophies/tests/`).
+  CI runs a bare `pytest`, which collects only the `testpaths` in `pyproject.toml`, so **a new app
+  must be added there**. `tests/engine/test_test_discovery.py` fails, naming the file, on any test
+  module those paths do not reach (an unlisted folder, or one under `norecursedirs`).
 - **Settings.** `plat_pursuit/settings_test.py` inherits prod settings, then
   neutralizes external I/O (locmem cache + email, dummy Stripe key, no HTTPS
   redirect, fast password hasher). Add new neutralizations there, not in tests.
@@ -201,6 +204,12 @@ gate is wired after the first spine tests exist — a gate over zero tests is mo
   general repair. Prefer keeping transactional
   tests out of the committed suite; if one becomes necessary, look at pytest-django's
   `serialized_rollback` before accepting the flush.
+- **Timing tests assert what the code guarantees, stamped where it happens.** The PSN limiter test
+  (`test_the_limiter_paces_calls_as_psnawp_uses_it`) once stamped each call after `try_acquire`
+  returned, so a thread descheduled between its grant and its stamp failed a correctly paced run
+  about 1 time in 200. It now records each grant inside the bucket's successful `put` (under the
+  limiter's lock) and checks the limiter's own slots plus "never granted before its slot", with no
+  tolerance. Widening a threshold or adding a sleep would have hidden the cause and weakened the check.
 - **Management commands named `test_*`.** Several Django commands are literally
   named `test_*.py` (e.g. `test_email_system`). They are NOT pytest tests; the
   `norecursedirs = [..., "*/management"]` rule keeps pytest from collecting them.
