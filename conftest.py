@@ -108,6 +108,12 @@ def django_db_setup(_redis_preflight, django_db_setup, django_db_blocker):
 
     from django.apps import apps as django_apps
 
+    from tests.committed_db import restore_serialized_contents_after_flush
+
+    # Before any test runs: a transactional test now restores the migrated snapshot after its flush instead of
+    # leaving the database empty (tests/committed_db.py).
+    restore_serialized_contents_after_flush()
+
     with django_db_blocker.unblock():
         from trophies.models import Job
 
@@ -126,6 +132,35 @@ def django_db_setup(_redis_preflight, django_db_setup, django_db_blocker):
                 "see docs/guides/testing.md Gotchas.",
                 stacklevel=1,
             )
+            # pytest-django took its snapshot for serialized_rollback BEFORE this repair, so the snapshot has no
+            # jobs either, and every transactional test would put the catalog back to empty. Retake it.
+            from django.db import connections
+
+            for conn in connections.all(initialized_only=True):
+                if hasattr(conn, "_test_serialized_contents"):
+                    conn._test_serialized_contents = conn.creation.serialize_db_to_string()
+
+
+def pytest_collection_modifyitems(config, items):
+    """Refuse to run a test that commits for real without `serialized_rollback=True` (tests/committed_db.py)."""
+    from pytest_django.fixtures import validate_django_db
+
+    from tests.committed_db import transactional_without_restore
+
+    offenders = []
+    for item in items:
+        marker = item.get_closest_marker("django_db")
+        transaction, reset_sequences, _databases, serialized_rollback, _apps = (
+            validate_django_db(marker) if marker else (False, False, None, False, None)
+        )
+        if transactional_without_restore(transaction, reset_sequences, serialized_rollback,
+                                         getattr(item, "fixturenames", ())):
+            offenders.append(item.nodeid)
+    if offenders:
+        raise pytest.UsageError(
+            "These tests commit for real without `serialized_rollback=True`, so their teardown would empty the "
+            "test database (docs/guides/testing.md, Gotchas):\n  " + "\n  ".join(offenders)
+        )
 
 
 @pytest.fixture(autouse=True)

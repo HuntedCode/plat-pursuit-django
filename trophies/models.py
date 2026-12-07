@@ -17,6 +17,7 @@ logger = logging.getLogger("psn_api")
 from datetime import date, timedelta
 from tenacity import retry, stop_after_attempt, wait_fixed, retry_if_exception_type
 from core.client_ip import client_ip
+from trophies.catalogue_guard import GuardedDeleteQuerySet, require_delete_token
 from trophies.managers import (
     ProfileManager, GameManager, ProfileGameManager,
     BadgeManager, BadgeSeriesQuerySet, CommentManager, ChecklistManager,
@@ -1225,6 +1226,9 @@ class Concept(models.Model):
         ),
     )
 
+    # Deleting refuses outside trophies.services.concept_merge (trophies/catalogue_guard.py).
+    objects = GuardedDeleteQuerySet.as_manager()
+
     class Meta:
         indexes = [
             models.Index(fields=['concept_id'], name='concept_id_idx'),
@@ -1236,6 +1240,10 @@ class Concept(models.Model):
             # universal nav-search typeahead, which a btree can't (leading wildcard).
             GinIndex(fields=['unified_title'], name='concept_title_trgm', opclasses=['gin_trgm_ops']),
         ]
+
+    def delete(self, *args, **kwargs):
+        require_delete_token(type(self), [self.pk])
+        return super().delete(*args, **kwargs)
 
     def save(self, *args, **kwargs):
         if self.unified_title:
@@ -1399,21 +1407,23 @@ class Concept(models.Model):
     def merge_in(self, other):
         """Absorb `other` into this Concept, then delete it. Returns whether it was deleted.
 
-        Callers check `other` is empty first, but nothing locks it between that check and the delete,
-        so a Game can attach in between. `Game.concept` is PROTECT, so that delete raises: `other` is
-        then no longer orphaned and is kept, logged, rather than raising into a sync job whose own
-        reassignment has already saved. absorb() is not transactional (and swallows an error inside
-        without a savepoint), so it cannot be wrapped in an atomic block to roll the merge back; the
+        Callers check `other` is empty first, but nothing locks it between that check and the absorb,
+        so a Game can attach in between. The delete is the merge exemption of the catalogue delete guard
+        (`concept_merge.exempt_delete`), which locks `other` and rechecks that it has no games: if one
+        attached, `other` is no longer orphaned and is kept, logged, rather than raising into a sync job
+        whose own reassignment has already saved. absorb() is not transactional (and swallows an error
+        inside without a savepoint), so it cannot be wrapped in an atomic block to roll the merge back; the
         absorbed social data stays on this Concept, where nothing is lost.
         """
-        from django.db.models import ProtectedError
+        from trophies.services.concept_merge import DeletionRefused, Exemption, exempt_delete
 
         self.absorb(other)
         try:
-            other.delete()
-        except ProtectedError:
+            exempt_delete(other, Exemption.MERGE_IN, survivor=self)
+        except DeletionRefused as refused:
             logger.warning(
-                f"Concept {other.concept_id} gained a Game while merging into {self.concept_id}; kept it"
+                f"Concept {other.concept_id} was not deleted after merging into {self.concept_id}; kept it "
+                f"({refused.blockers})"
             )
             return False
         return True
@@ -2342,6 +2352,9 @@ class ConceptTrophyGroup(models.Model):
     icon_url = models.URLField(blank=True, null=True)
     sort_order = models.PositiveIntegerField(default=0)
 
+    # Deleting refuses outside trophies.services.concept_merge (trophies/catalogue_guard.py).
+    objects = GuardedDeleteQuerySet.as_manager()
+
     class Meta:
         unique_together = ['concept', 'trophy_group_id']
         ordering = ['sort_order', 'trophy_group_id']
@@ -2353,6 +2366,10 @@ class ConceptTrophyGroup(models.Model):
 
     def __str__(self):
         return f"{self.display_name} ({self.concept.unified_title})"
+
+    def delete(self, *args, **kwargs):
+        require_delete_token(type(self), [self.pk])
+        return super().delete(*args, **kwargs)
 
 
 class ProfileTrophyGroup(models.Model):

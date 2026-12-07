@@ -21,6 +21,7 @@ the bug regressed.
 import pytest
 
 from trophies.models import Concept, UserConceptRating
+from trophies.services.concept_merge import Exemption, exempt_delete
 from tests.factories import (
     CommentFactory,
     ConceptFactory,
@@ -113,7 +114,7 @@ def test_rating_on_duplicate_ctg_survives_cascade():
     )
 
     survivor.absorb(doomed)
-    doomed.delete()  # fires the CASCADE that would kill a mis-pointed rating
+    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)  # fires the CASCADE that would kill a mis-pointed rating
 
     rating.refresh_from_db()
     assert rating.concept_id == survivor.id
@@ -134,7 +135,7 @@ def test_review_on_duplicate_ctg_survives_cascade():
     )
 
     survivor.absorb(doomed)
-    doomed.delete()
+    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
 
     review.refresh_from_db()
     assert review.concept_id == survivor.id
@@ -152,7 +153,7 @@ def test_base_game_rating_with_null_ctg_repoints_concept_only():
     )
 
     survivor.absorb(doomed)
-    doomed.delete()
+    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
 
     rating.refresh_from_db()
     assert rating.concept_id == survivor.id
@@ -178,7 +179,7 @@ def test_rating_dedups_by_profile_and_group_keeping_survivors():
     )
 
     survivor.absorb(doomed)
-    doomed.delete()
+    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
 
     survivor_rating.refresh_from_db()
     assert survivor_rating.difficulty == 3  # survivor's rating untouched
@@ -205,7 +206,7 @@ def test_absorb_moves_list_entries_to_the_survivor():
     entry = GameListItem.objects.create(game_list=backlog, concept=doomed, position=0)
 
     survivor.absorb(doomed)
-    doomed.delete()
+    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
 
     entry.refresh_from_db()
     assert entry.concept_id == survivor.pk, 'the merge took a curated entry with it'
@@ -228,7 +229,7 @@ def test_absorb_drops_a_list_entry_that_would_collide_rather_than_raising():
     doomed_entry = GameListItem.objects.create(game_list=backlog, concept=doomed, position=1)
 
     survivor.absorb(doomed)
-    doomed.delete()
+    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
 
     assert GameListItem.objects.filter(pk=kept.pk).exists(), 'the survivor entry was dropped'
     assert not GameListItem.objects.filter(pk=doomed_entry.pk).exists()
@@ -252,7 +253,7 @@ def test_absorb_only_drops_the_collision_and_moves_everybody_elses_entry():
     moved = GameListItem.objects.create(game_list=untouched, concept=doomed, position=0)
 
     survivor.absorb(doomed)
-    doomed.delete()
+    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
 
     moved.refresh_from_db()
     assert moved.concept_id == survivor.pk
@@ -283,7 +284,7 @@ def test_absorb_repairs_the_count_and_the_order_it_disturbs():
     tail = GameListItem.objects.create(game_list=backlog, concept=other, position=2)
 
     survivor.absorb(doomed)
-    doomed.delete()
+    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
 
     backlog.refresh_from_db()
     assert backlog.game_count == 2, 'the counter is stranded high and nothing can bring it back'
@@ -307,7 +308,7 @@ def test_absorb_fixes_the_count_on_a_list_that_only_had_the_doomed_concept():
     entry = GameListItem.objects.create(game_list=game_list, concept=doomed, position=0)
 
     survivor.absorb(doomed)
-    doomed.delete()
+    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
 
     entry.refresh_from_db()
     game_list.refresh_from_db()

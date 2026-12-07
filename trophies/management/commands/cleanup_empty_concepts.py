@@ -8,9 +8,10 @@ sits in the DB with no Games linked.
 
 This command finds those, optionally previews them, and deletes them. Social
 data on these empty Concepts is migrated to a target Concept if one exists
-at the same canonical IGDB id, otherwise dropped (the empty Concept never
-had Games whose progress could anchor user-facing social data, so the
-risk surface is small).
+at the same canonical IGDB id. Without a target, the catalogue's guarded
+delete decides (`trophies.services.concept_merge`): a concept still holding
+hunters' content (ratings, reviews, roadmaps, list entries, badge stages, ...)
+is SKIPPED and reported, never dropped. The dry run shows the same verdict.
 
 Usage:
     python manage.py cleanup_empty_concepts --dry-run        # report only
@@ -25,7 +26,10 @@ from django.core.management.base import BaseCommand
 from django.db.models import Count
 from django.db import transaction
 
-from trophies.models import Concept
+from trophies.models import Concept, Game
+from trophies.services.concept_merge import (
+    DeletionRefused, Exemption, concept_deletion_blockers, exempt_delete, guarded_delete,
+)
 from trophies.services.igdb_service import IGDBService
 
 
@@ -96,6 +100,7 @@ class Command(BaseCommand):
 
         deleted = 0
         absorbed_into = 0
+        skipped = 0
         errors = 0
         for c in empties:
             match = getattr(c, 'igdb_match', None)
@@ -117,14 +122,30 @@ class Command(BaseCommand):
                 f'→ absorb into: {target_id_label}'
             )
             if dry_run:
+                if target is None:
+                    blockers = concept_deletion_blockers(c)
+                    if blockers:
+                        self.stdout.write(f'    would SKIP, holds content: {blockers}')
                 continue
             try:
-                with transaction.atomic():
-                    if target is not None:
-                        target.absorb(c)
-                        absorbed_into += 1
-                    c.delete()
-                    deleted += 1
+                if target is None:
+                    guarded_delete(c)
+                else:
+                    with transaction.atomic():
+                        # Locked and rechecked before absorbing: a Game that attached since the scan makes
+                        # the concept no longer empty, and its content must not be moved off it.
+                        locked = Concept.objects.select_for_update().get(pk=c.pk)
+                        if Game.objects.filter(concept=locked).exists():
+                            raise DeletionRefused(locked, {'trophies.Game.concept': 'attached since the scan'})
+                        target.absorb(locked)
+                        exempt_delete(locked, Exemption.CLEANUP_MERGE, survivor=target)
+                    absorbed_into += 1
+                deleted += 1
+            except DeletionRefused as refused:
+                skipped += 1
+                self.stdout.write(self.style.WARNING(
+                    f'    skipped {c.concept_id!r}, holds content: {refused.blockers}'
+                ))
             except Exception as exc:
                 errors += 1
                 self.stderr.write(self.style.ERROR(
@@ -140,5 +161,5 @@ class Command(BaseCommand):
         else:
             self.stdout.write(self.style.SUCCESS(
                 f'Done. Deleted {deleted}, absorbed-into-target {absorbed_into}, '
-                f'errors {errors}.'
+                f'skipped (holds content) {skipped}, errors {errors}.'
             ))
