@@ -109,3 +109,16 @@ def test_a_rating_of_a_trophy_group_being_deleted_fails(paused_delete):
         profile=profile, concept=group.concept, concept_trophy_group=group))
 
     assert not UserConceptRating.objects.filter(profile=profile).exists()
+
+
+def test_a_badge_stage_given_a_trophy_group_of_a_concept_being_deleted_fails(paused_delete):
+    """The writer points only at the trophy group, not the concept, so the concept's lock alone would not stop
+    it: this is what the delete's trophy-group locks are for. Without them the stage row would commit after the
+    count and the cascade would remove it silently."""
+    group = ConceptTrophyGroupFactory()
+    stage = StageFactory()
+
+    _race(paused_delete, group.concept, lambda: Stage.objects.get(pk=stage.pk).trophy_groups.add(group.pk))
+
+    assert not Concept.objects.filter(pk=group.concept_id).exists()
+    assert not Stage.trophy_groups.through.objects.filter(stage_id=stage.pk).exists()

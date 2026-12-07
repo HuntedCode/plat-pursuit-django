@@ -117,3 +117,23 @@ def test_collection_refuses_a_committing_test_without_the_restore():
     conftest.pytest_collection_modifyitems(None, [safe, plain])
     with pytest.raises(pytest.UsageError, match=r'tests/x\.py::unsafe'):
         conftest.pytest_collection_modifyitems(None, [safe, unsafe, plain])
+
+
+def test_collection_refuses_a_unittest_style_committing_class_without_the_restore():
+    root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location('_root_conftest', root / 'conftest.py')
+    conftest = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(conftest)
+
+    class Unsafe(TransactionTestCase):
+        pass
+
+    class Safe(TransactionTestCase):
+        serialized_rollback = True
+
+    def item(nodeid, cls):
+        return types.SimpleNamespace(nodeid=nodeid, cls=cls, fixturenames=(), get_closest_marker=lambda name: None)
+
+    conftest.pytest_collection_modifyitems(None, [item('t.py::Safe::test', Safe)])
+    with pytest.raises(pytest.UsageError, match=r't\.py::Unsafe::test'):
+        conftest.pytest_collection_modifyitems(None, [item('t.py::Unsafe::test', Unsafe)])

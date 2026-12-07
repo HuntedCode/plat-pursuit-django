@@ -143,12 +143,18 @@ def django_db_setup(_redis_preflight, django_db_setup, django_db_blocker):
 
 def pytest_collection_modifyitems(config, items):
     """Refuse to run a test that commits for real without `serialized_rollback=True` (tests/committed_db.py)."""
+    from django.test import TestCase, TransactionTestCase
     from pytest_django.fixtures import validate_django_db
 
     from tests.committed_db import transactional_without_restore
 
     offenders = []
     for item in items:
+        cls = getattr(item, "cls", None)
+        if (cls is not None and issubclass(cls, TransactionTestCase) and not issubclass(cls, TestCase)
+                and not cls.serialized_rollback):
+            offenders.append(item.nodeid)   # a unittest-style committing test class
+            continue
         marker = item.get_closest_marker("django_db")
         transaction, reset_sequences, _databases, serialized_rollback, _apps = (
             validate_django_db(marker) if marker else (False, False, None, False, None)

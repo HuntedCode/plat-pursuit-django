@@ -349,7 +349,8 @@ def _calls(name):
 
 
 def test_only_the_named_sites_use_the_exemptions():
-    """The exemptions are a closed set, each used by one caller. A new caller is a new decision."""
+    """The exemptions are a closed set, each used by one caller. A new caller is a new decision. (Matched on the
+    called name, so an aliased import would get past it; review catches that, this catches the ordinary case.)"""
     assert _calls('exempt_delete') == {
         'trophies/models.py',                                          # merge_in (MERGE_IN)
         'trophies/management/commands/cleanup_empty_concepts.py',     # CLEANUP_MERGE
@@ -434,4 +435,110 @@ def test_cleanup_skips_and_reports_an_empty_concept_that_holds_content(capsys):
     assert not Concept.objects.filter(pk=empty.pk).exists()
     assert Concept.objects.filter(pk=rated.pk).exists()
     assert UserConceptRating.objects.filter(concept=rated).count() == 1
-    assert 'Deleted 1' in out and 'skipped (holds content) 1' in out
+    assert 'Deleted 1' in out and 'kept 1' in out
+
+
+def _cleanup_target(monkeypatch, doomed, target):
+    """Make cleanup resolve `doomed`'s IGDB match to `target` without asking IGDB."""
+    from trophies.services.igdb_service import IGDBService
+
+    IGDBMatchFactory(concept=doomed)
+    monkeypatch.setattr(IGDBService, '_resolve_canonical_igdb_id',
+                        classmethod(lambda cls, data, fallback: target.concept_id))
+
+
+def test_cleanup_with_a_canonical_target_moves_the_content_then_deletes(monkeypatch, capsys):
+    target, doomed = ConceptFactory(concept_id='1001'), ConceptFactory(concept_id='PP_9')
+    rating = UserConceptRatingFactory(concept=doomed)
+    _cleanup_target(monkeypatch, doomed, target)
+
+    call_command('cleanup_empty_concepts', '--concept-id', 'PP_9')
+
+    assert not Concept.objects.filter(pk=doomed.pk).exists()
+    rating.refresh_from_db()
+    assert rating.concept_id == target.pk
+    assert 'absorbed-into-target 1' in capsys.readouterr().out
+
+
+def test_cleanup_keeps_a_concept_that_gained_a_game_since_the_scan(monkeypatch, capsys):
+    """The scan and the absorb are separate moments: a game attaching in between makes the concept no longer
+    empty, so it is kept, and its content is NOT moved off it."""
+    from trophies.management.commands import cleanup_empty_concepts
+
+    target, doomed = ConceptFactory(concept_id='1002'), ConceptFactory(concept_id='PP_10')
+    rating = UserConceptRatingFactory(concept=doomed)
+    _cleanup_target(monkeypatch, doomed, target)
+    real_select = Concept.objects.select_for_update
+
+    def attach_then_lock(*args, **kwargs):
+        GameFactory(concept=doomed)
+        return real_select(*args, **kwargs)
+
+    monkeypatch.setattr(cleanup_empty_concepts.Concept.objects, 'select_for_update', attach_then_lock)
+    call_command('cleanup_empty_concepts', '--concept-id', 'PP_10')
+
+    assert Concept.objects.filter(pk=doomed.pk).exists()
+    rating.refresh_from_db()
+    assert rating.concept_id == doomed.pk
+    out = capsys.readouterr().out
+    assert 'kept 1' in out and 'errors 0' in out
+
+
+def test_merge_in_of_a_concept_a_concurrent_merge_already_deleted_does_not_raise(monkeypatch):
+    survivor, doomed = ConceptFactory(), ConceptFactory()
+    real_absorb = Concept.absorb
+
+    def absorb_then_lose_the_race(self, other):
+        real_absorb(self, other)
+        guarded_delete(Concept.objects.get(pk=other.pk))
+
+    monkeypatch.setattr(Concept, 'absorb', absorb_then_lose_the_race)
+
+    assert survivor.merge_in(doomed) is False
+
+
+def test_a_guarded_queryset_refuses_what_django_refuses():
+    with pytest.raises(TypeError):
+        Concept.objects.values('pk').delete()
+    with pytest.raises(TypeError):
+        Concept.objects.all()[:1].delete()
+
+
+def _exemption_uses():
+    """`(file, Exemption member)` for every `exempt_delete(..., Exemption.X, ...)` call in app code."""
+    from tests.engine._tree import source_files
+
+    found = set()
+    for path, rel in source_files('*.py', skip_dirs=('tests', 'migrations')):
+        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+            if isinstance(node, ast.Call) and getattr(node.func, 'id', getattr(node.func, 'attr', None)) \
+                    == 'exempt_delete' and len(node.args) >= 2:
+                found.add((rel, ast.unparse(node.args[1])))
+    return found
+
+
+def test_each_exemption_is_used_by_its_own_caller_only():
+    assert _exemption_uses() == {
+        ('trophies/models.py', 'Exemption.MERGE_IN'),
+        ('trophies/management/commands/cleanup_empty_concepts.py', 'Exemption.CLEANUP_MERGE'),
+        ('trophies/management/commands/seed_career_demo.py', 'Exemption.DEMO'),
+    }
+
+
+def test_nothing_deletes_around_the_guarded_queryset():
+    """`QuerySet.delete(qs)` called unbound, or a delete through `_base_manager`, would skip the guard. Only the
+    guard itself does the first (on the rows it checked); nothing does the second."""
+    from tests.engine._tree import source_files
+
+    offenders = []
+    for path, rel in source_files('*.py', skip_dirs=('tests', 'migrations')):
+        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == 'delete'):
+                continue
+            receiver = ast.unparse(node.func.value)
+            if receiver.endswith('QuerySet') and rel != 'trophies/catalogue_guard.py':
+                offenders.append(f'{rel}:{node.lineno}')
+            if '_base_manager' in receiver:
+                offenders.append(f'{rel}:{node.lineno}')
+    assert offenders == []

@@ -81,6 +81,8 @@ The `Concept.absorb(other)` method in `trophies/models.py` migrates ALL related 
 
 **IMPORTANT: When adding any new model with a ForeignKey, M2M, or other relationship to `Concept`, you MUST update `Concept.absorb()` to handle that relationship.** Failing to do so will cause data loss when concepts are reassigned during sync.
 
+**Also classify it in `trophies/services/concept_merge.REGISTRY`** (the same goes for relationships to `ConceptTrophyGroup`): a test derives every relationship from the models and fails until the new one has a disposition and a `protected` flag. And never delete a Concept or trophy group directly: `delete()` refuses outside `concept_merge`; use `guarded_delete()` (see [concept-model.md](docs/architecture/concept-model.md), "Deleting a Concept or a trophy group").
+
 Currently handled by `absorb()`:
 - Comments (all types, including historical concept/trophy-level) + votes + reports
 - ConceptTrophyGroups (merged FIRST, by trophy_group_id; orphans cascade-delete). This ordering is load-bearing: ratings/reviews below re-point onto the surviving CTG, so the merge must precede them.

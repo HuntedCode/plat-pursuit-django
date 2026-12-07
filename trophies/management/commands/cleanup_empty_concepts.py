@@ -26,7 +26,7 @@ from django.core.management.base import BaseCommand
 from django.db.models import Count
 from django.db import transaction
 
-from trophies.models import Concept, Game
+from trophies.models import Concept
 from trophies.services.concept_merge import (
     DeletionRefused, Exemption, concept_deletion_blockers, exempt_delete, guarded_delete,
 )
@@ -36,8 +36,8 @@ from trophies.services.igdb_service import IGDBService
 class Command(BaseCommand):
     help = (
         'Delete Concepts with zero Games. Migrates social data to a '
-        'canonical-IGDB-anchored target Concept when one exists, otherwise '
-        'drops the empty row.'
+        'canonical-IGDB-anchored target Concept when one exists; otherwise '
+        "deletes it only if it holds no hunters' content, and reports the rest."
     )
 
     def add_arguments(self, parser):
@@ -71,9 +71,8 @@ class Command(BaseCommand):
         # `attach_cover_games`'s `position__lt=N` bound, so a four-game list renders three covers.
         #
         # Reachable, not theoretical: the adder searches concepts by title alone, and a concept
-        # with no trophy list is a perfectly ordinary list entry (`covers.py` says so). A `PP_*`
-        # stub with no games and no IGDB canonical falls straight through to the bare `c.delete()`
-        # below.
+        # with no trophy list is a perfectly ordinary list entry (`covers.py` says so). The guarded
+        # delete below would refuse such a concept anyway; filtering here keeps it out of the report.
         #
         # Excluded rather than repaired with a `post_delete` receiver: a concept somebody has
         # curated into a list is not "empty" in the sense this command means, and a signal on a
@@ -132,11 +131,10 @@ class Command(BaseCommand):
                     guarded_delete(c)
                 else:
                     with transaction.atomic():
-                        # Locked and rechecked before absorbing: a Game that attached since the scan makes
-                        # the concept no longer empty, and its content must not be moved off it.
+                        # Locked before absorbing, so no Game can attach from here on. One that attached
+                        # since the scan makes `exempt_delete` refuse, and this atomic block then rolls the
+                        # absorb back: the concept keeps its content.
                         locked = Concept.objects.select_for_update().get(pk=c.pk)
-                        if Game.objects.filter(concept=locked).exists():
-                            raise DeletionRefused(locked, {'trophies.Game.concept': 'attached since the scan'})
                         target.absorb(locked)
                         exempt_delete(locked, Exemption.CLEANUP_MERGE, survivor=target)
                     absorbed_into += 1
@@ -144,7 +142,7 @@ class Command(BaseCommand):
             except DeletionRefused as refused:
                 skipped += 1
                 self.stdout.write(self.style.WARNING(
-                    f'    skipped {c.concept_id!r}, holds content: {refused.blockers}'
+                    f'    kept {c.concept_id!r}: {refused.blockers}'
                 ))
             except Exception as exc:
                 errors += 1
@@ -161,5 +159,5 @@ class Command(BaseCommand):
         else:
             self.stdout.write(self.style.SUCCESS(
                 f'Done. Deleted {deleted}, absorbed-into-target {absorbed_into}, '
-                f'skipped (holds content) {skipped}, errors {errors}.'
+                f'kept {skipped}, errors {errors}.'
             ))

@@ -15,11 +15,16 @@ class Command(BaseCommand):
         self.stdout.write("TokenKeeper started - 3 instances live!")
 
         def signal_handler(sig, frame):
-            self.stdout.write("Signal received, shutting down TokenKeeper...")
+            # Drain first: job threads are daemons, so exiting at once cut every in-flight job off mid-way
+            # (a concept merge among them). drain() stops intake, waits up to its deadline, and re-queues
+            # whatever is still running. A second signal during the drain exits at once.
+            self.stdout.write(f"Signal received, draining TokenKeeper (up to {token_keeper.drain_seconds}s)...")
+            token_keeper.drain()
             token_keeper._cleanup()
             self.stdout.write("TokenKeeper stopped and Redis state cleaned")
             sys.exit(0)
-        
+
+
         signal.signal(signal.SIGINT, signal_handler)
         signal.signal(signal.SIGTERM, signal_handler)
 

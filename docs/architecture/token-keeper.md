@@ -193,6 +193,26 @@ bulk_priority_jobs   (lowest priority)
 
 **Sync Completion Detection**: When all per-profile counters reach zero and a `pending_sync_complete:{profile_id}` key exists, `_complete_job()` triggers the `sync_complete` job. An atomic guard (`sync_complete_in_progress:{profile_id}`) ensures only one sync_complete runs per profile at a time.
 
+### Graceful Shutdown (SIGTERM drain)
+
+Job threads are daemons, so whatever is still running when the worker process exits is cut off mid-way. Until 2026-12 the SIGTERM handler cleaned up Redis and exited at once, killing every in-flight job on every deploy, including a concept merge half-way through. Now (`trophies/job_drain.py`, wired in `start_token_keeper` and `_job_worker_loop`):
+
+| Step | What happens |
+|---|---|
+| SIGTERM | The handler calls `token_keeper.drain()`, then `_cleanup()`, then exits. A second signal during the drain exits at once |
+| No new jobs | Draining turns on (under the lock-error lock, so a pending lock-error restart is abandoned rather than undoing it). Workers poll with `BRPOP ... timeout=JOB_POLL_SECONDS` (2 s), so idle ones stop within one poll. A worker that pops a job as draining begins pushes it back, untouched, to the end the queue is served from |
+| In-flight jobs | Each worker records its job (`JobDrain.started`); the drain joins the workers until `TOKEN_KEEPER_DRAIN_SECONDS` (default 25) |
+| Overruns | A job still running at the deadline is logged (`OVERRAN the drain`, with type, profile, queue, args) and re-queued to be served next with `skip_counter`, so its per-profile count stays owed by exactly one copy. Its thread, if it finishes before the exit, does not mark it complete (`JobDrain.finished()` returns False). An overrunning `sync_complete` also releases its `sync_complete_in_progress` guard, or the re-queued copy would park itself as pending for 30 minutes |
+
+**Platform setting (founder).** Render stops a service by sending SIGTERM, then SIGKILL after the service's shutdown delay (default 30 s, up to 300 s). The drain must finish, and cleanup run, inside that delay:
+
+`shutdown delay = TOKEN_KEEPER_DRAIN_SECONDS + cleanup margin`, with `TOKEN_KEEPER_DRAIN_SECONDS` at least the duration most jobs finish within.
+
+- The code default (25 s) fits Render's default 30 s with a 5 s margin, so nothing breaks if the setting is never changed.
+- Recommended: measure job durations from the worker logs first (`DONE dur=` on every job, `SLOW` above 300 s). Then set the worker's shutdown delay to cover the 99th percentile plus a margin. As a starting point, a 120 s shutdown delay with `TOKEN_KEEPER_DRAIN_SECONDS=105` leaves 15 s for cleanup (a few Redis deletes and re-queues, well under a second) and for the platform. The longest jobs (a whale's slow-path `profile_refresh`) can still overrun; they are re-queued, not lost.
+
+**What the drain cannot do.** The deploy that first ships it is still stopped by the old handler, so in-flight jobs on that deploy die as before. And a re-queued overrun can start on a new worker while its old thread is still in its last moments before the exit; the jobs re-run safely (the same as the existing lock-error retry), but this is why the cleanup margin should not be zero.
+
 ## PSN API Service
 
 `PsnApiService` is a stateless service class that translates between PSN API data structures (from the `psnawp_api` library) and Django models. It is called exclusively by TokenKeeper job methods.

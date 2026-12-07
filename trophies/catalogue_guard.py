@@ -51,8 +51,12 @@ class GuardedDeleteQuerySet(models.QuerySet):
     """`delete()` refuses unless the token covers every row it would delete (see the module docstring)."""
 
     def delete(self):
+        # Django's own refusals first, so a guarded queryset fails exactly where a plain one would.
+        self._not_support_combined_queries('delete')
         if self.query.is_sliced:
             raise TypeError("Cannot use 'limit' or 'offset' with delete().")
+        if self.query.distinct_fields or self._fields is not None:
+            raise TypeError('Cannot call delete() after .distinct(*fields) or .values().')
         pks = list(self.values_list('pk', flat=True))
         require_delete_token(self.model, pks)
         # Delete exactly the rows that were checked, not whatever the filter matches a moment later.

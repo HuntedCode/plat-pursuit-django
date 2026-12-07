@@ -29,6 +29,7 @@ from django.db.models import Exists, OuterRef, Q
 from django.db.models.fields.reverse_related import ManyToOneRel
 
 from trophies.catalogue_guard import deletion_allowed
+from trophies.util_modules.constants import DEMO_NP
 
 logger = logging.getLogger(__name__)
 
@@ -255,7 +256,6 @@ def exempt_delete(concept, reason, *, survivor=None):
 
     Raises `DeletionRefused` when the precondition does not hold.
     """
-    from trophies.management.commands.seed_career_demo import DEMO_NP
     from trophies.models import Concept, Game
 
     reason = Exemption(reason)

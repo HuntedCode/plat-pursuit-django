@@ -25,6 +25,8 @@ The most critical operation in the system is `Concept.absorb(other)`. When a con
 | `trophies/token_keeper.py` | `_job_sync_title_id()`: the sync pipeline entry point that calls `create_concept_from_details()`, `game.add_concept()`, and `Concept.create_default_concept()` |
 | `trophies/management/commands/backfill_default_concepts.py` | One-time backfill command for games missing concepts |
 | `trophies/services/igdb_service.py` (`_link_concept_to_family`) | GameFamily linking — runs on every IGDB match acceptance, keyed on `igdb_id` |
+| `trophies/services/concept_merge.py` | The relationship `REGISTRY` (every relationship into Concept and ConceptTrophyGroup, classified) and the only deletion routes: `guarded_delete`, `exempt_delete` |
+| `trophies/catalogue_guard.py` | The model-level delete guard: `Concept`/`ConceptTrophyGroup` refuse a plain `delete()` without a token from `concept_merge` |
 
 ## Data Model
 
@@ -117,7 +119,7 @@ families are created inline during IGDB enrichment via `get_or_create`. See
 4. Update `self.concept` to the new concept, clear `concept_stale`, save
 5. Invalidate game page caches (`game:imageurls:*`)
 6. Check if `old_concept` is now orphaned (has zero remaining games):
-   - If orphaned: call `concept.absorb(old_concept)` then `old_concept.delete()`
+   - If orphaned: `concept.merge_in(old_concept)`: `absorb()`, then the merge exemption of the delete guard (`exempt_delete(..., MERGE_IN)`), which locks `old_concept` and rechecks it has no games
    - Invalidate comment and rating caches on the surviving concept
 
 ### Data Migration via `Concept.absorb(other)` (CRITICAL)
@@ -155,6 +157,20 @@ This method migrates ALL related data from `other` (the orphaned concept) to `se
 14. **IGDB enrichment + IGDBMatch (gated on `inherit_match`)**: The enrichment through-rows (`ConceptCompany`, `ConceptGenre`, `ConceptTheme`, `ConceptEngine`, `ConceptFranchise`) plus the `IGDBMatch` itself are a deterministic projection of one IGDB game, so they migrate together and ONLY when `self` has no `IGDBMatch` of its own (`inherit_match = hasattr(other, 'igdb_match') and not hasattr(self, 'igdb_match')`). When `self` keeps its own match, `other`'s enrichment belongs to a different IGDB game and is dropped (it cascade-deletes with `other`), not merged. On the inherit path companies merge roles (OR of the developer/publisher/porting/supporting flags) and genres/themes/engines/franchises dedup by their respective id. Migrating these unconditionally was the re-anchor bug — re-pointing an erroneously-matched concept stacked both matches' developers/genres/franchises onto the survivor.
 
 15. **title_ids merge**: Appends any title IDs from `other.title_ids` that are not already in `self.title_ids`. Deduplicates during merge.
+
+### Deleting a Concept or a trophy group (`concept_merge`)
+
+A concept and its trophy groups carry hunters' content, and a plain delete cascades all of it away. So both models refuse `delete()` on an instance, a queryset or a related manager (`UnguardedDeleteError`) unless the caller holds a token naming exactly those rows, and only `concept_merge` issues tokens.
+
+| Route | When | What it checks |
+|---|---|---|
+| `guarded_delete(concept)` | Cleanup with no canonical target, the admin's "Delete if empty", the anchor service's losing stub | Locks the concept, then its trophy groups (pk order). Counts games and every **protected** relationship in the registry, on the concept and on each of its groups. Any count refuses (`DeletionRefused`, naming them). Empty groups, empty roadmap shells and IGDB rows go with it |
+| `guarded_delete(trophy_group)` | The curated group service removing a pack | Locks the concept, then the group. Counts only that group's own rows (ratings, reviews, written roadmaps, stage membership): a group can go while its concept keeps content elsewhere |
+| `exempt_delete(concept, reason)` | `MERGE_IN` (`merge_in`), `CLEANUP_MERGE` (cleanup with a target), `DEMO` (`seed_career_demo`) | A closed set. Each rechecks its precondition under the lock: the merge ones need no games and a real, different survivor; `DEMO` needs the demo prefix. The merge exemptions keep today's merge behaviour until the checked merge replaces them |
+
+A writer that commits a row pointing at the concept or group before the locks is counted. One that commits after waits on them (Postgres checks the foreign key at commit, and needs a key-share lock on the parent), then fails once the delete commits. Nothing saved is lost either way.
+
+**An empty roadmap shell** is one nobody has written in: every content field at its default, `last_edited_by` null, and no child rows of any kind (steps, guides, collectibles, revisions, notes, note reads, edit locks, hidden authors, trial writers). It is derived from the model, so a field added later counts as content until classified otherwise.
 
 ### Default Concept Creation (`Concept.create_default_concept`)
 
@@ -195,6 +211,10 @@ This method migrates ALL related data from `other` (the orphaned concept) to `se
 
 - **Forgetting to update `absorb()` causes data loss.** Any new model with a FK, M2M, or other relationship to Concept MUST have its migration logic added to `absorb()`. When a concept is reassigned and the old one becomes orphaned, `absorb()` runs and then the orphan is deleted. Any relationships not handled by `absorb()` will cascade-delete or become null with no recovery. The "Concept Model: Critical `absorb()` Method" checklist in the project [CLAUDE.md](../../CLAUDE.md) tracks every relationship currently handled and must be updated alongside the code.
 
+- **A new relationship must also be classified in `concept_merge.REGISTRY`.** A test derives every relationship into Concept and ConceptTrophyGroup from the models (hidden ones included) and fails until the new one has an entry: its disposition, whether its rows stop a deletion (`protected`), and why. A protected one also needs a row maker in `tests/engine/test_concept_merge.py`.
+
+- **Never delete a Concept or trophy group directly.** `delete()` raises `UnguardedDeleteError` outside `concept_merge`, in code, the shell and the admin alike. Use `guarded_delete`. A new exemption is a design decision, not a convenience: a test pins which file uses which one. Raw SQL and `_base_manager` deletes get round the guard and stay an operational rule (a test pins that no app code does either).
+
 - **`concept_lock` prevents sync from overwriting concepts.** When `concept_lock` is True on a Game, `add_concept()` returns immediately without any changes. This is used by admins to manually assign concepts that differ from what the PSN API returns. If a locked game's concept needs changing, the lock must be explicitly removed first.
 
 - **`concept_stale` is a re-sync trigger, not a data quality flag.** It signals that the game's concept should be re-looked-up on the next sync pass. It is checked in `update_profile_game_with_title_stats()` and cleared by `add_concept()`. Setting it does not invalidate any caches or user data.
@@ -219,6 +239,8 @@ This method migrates ALL related data from `other` (the orphaned concept) to `se
 |---------|---------|-------|
 | `backfill_default_concepts` | Create stub concepts for games that have no concept assigned | `python manage.py backfill_default_concepts [--dry-run] [--batch-size 50]` |
 | `backfill_game_families_from_igdb` | One-shot historical pass: populate `GameFamily` records from existing accepted IGDB matches. Live path (`_apply_enrichment`) handles new matches automatically. | `python manage.py backfill_game_families_from_igdb [--dry-run]` |
+| `cleanup_empty_concepts` | Delete gameless concepts. With a canonical target it locks, rechecks and merges; without one the guarded delete decides, and a concept still holding content is kept and reported (the dry run shows the same verdict) | `python manage.py cleanup_empty_concepts [--dry-run] [--pp-only] [--concept-id ID] [--limit N]` |
+| `check_catalogue_integrity` | Read-only (Postgres enforces it): lists gameless concepts that still hold hunters' content, the trace a merge cut off part-way leaves. Run before and after a deploy and compare | `python manage.py check_catalogue_integrity` |
 
 ## Related Docs
 

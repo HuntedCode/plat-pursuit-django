@@ -1420,6 +1420,10 @@ class Concept(models.Model):
         self.absorb(other)
         try:
             exempt_delete(other, Exemption.MERGE_IN, survivor=self)
+        except Concept.DoesNotExist:
+            # Two syncs emptied the same concept and both merged it; the other one deleted it first.
+            logger.info(f"Concept {other.concept_id} was already deleted by a concurrent merge")
+            return False
         except DeletionRefused as refused:
             logger.warning(
                 f"Concept {other.concept_id} was not deleted after merging into {self.concept_id}; kept it "
