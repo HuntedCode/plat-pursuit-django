@@ -29,7 +29,9 @@ from trophies.services.npsso_age import (
 from trophies.util_modules.constants import TITLE_ID_BLACKLIST, TITLE_STATS_SUPPORTED_PLATFORMS
 from trophies.util_modules.language import detect_asian_language
 from trophies.services import region_service
-from trophies.job_drain import JOB_POLL_SECONDS, JobDrain, drain_seconds_from_env, requeue_overrun
+from trophies.job_drain import (
+    JOB_POLL_SECONDS, JobDrain, drain_seconds_from_env, requeue_overrun, sync_trophies_lock_key,
+)
 from trophies.services.profile_stats_service import update_profile_games, update_profile_trophy_counts
 from trophies.services.badge_apply import evaluate_for_sync
 from trophies.discord_utils.discord_notifications import flush_platinum_announcements
@@ -623,19 +625,22 @@ class TokenKeeper:
                     )
                     self._record_db_lock_error()
                     time.sleep(delay)
-                    # A drain that hit its deadline during the sleep has re-queued this job already; claim it back
-                    # first, or two copies would owe one count.
-                    if tracked and not self._drain.finished():
-                        requeued = True
-                    elif job_type and args is not None and profile_id and queue_name:
-                        tracked = False
-                        PSNManager.assign_job(
-                            job_type, args=args, profile_id=profile_id,
-                            priority_override=queue_name, skip_counter=True
-                        )
-                        requeued = True
-                    else:
-                        tracked = False
+                    # A drain that hit its deadline during the sleep has re-queued this job already. Claim it back
+                    # first, or two copies would owe one count; settled here, so the finally does not claim again.
+                    owned = self._drain.claim() if tracked else None
+                    tracked = False
+                    try:
+                        if owned is False:
+                            requeued = True     # the drain's copy owes the count
+                        elif job_type and args is not None and profile_id and queue_name:
+                            PSNManager.assign_job(
+                                job_type, args=args, profile_id=profile_id,
+                                priority_override=queue_name, skip_counter=True
+                            )
+                            requeued = True
+                    finally:
+                        if owned:
+                            self._drain.release()
 
                     # Block until DB is back before popping more jobs
                     if is_connection_error:
@@ -671,11 +676,16 @@ class TokenKeeper:
                 # Reset any instances stuck in busy state for too long
                 self._check_stuck_instances()
             finally:
-                # A job the drain gave up on was re-queued; counting it here would count it twice.
-                abandoned = tracked and not self._drain.finished()
-                if (profile_id and queue_name not in ('high_priority', 'orchestrator') and not requeued
-                        and not abandoned):
-                    self._complete_job(profile_id, queue_name)
+                # Claimed back from the drain to be counted here. False means the drain re-queued it at its
+                # deadline, and counting it here would count it twice.
+                owned = tracked and self._drain.claim()
+                try:
+                    if (profile_id and queue_name not in ('high_priority', 'orchestrator') and not requeued
+                            and (owned or not tracked)):
+                        self._complete_job(profile_id, queue_name)
+                finally:
+                    if owned:
+                        self._drain.release()
                 # Django's CONN_MAX_AGE (600s) handles stale connection recycling
                 # automatically. Avoid closing here: each close() forces a new
                 # TCP+TLS handshake on the next query, which is expensive at
@@ -1817,7 +1827,7 @@ class TokenKeeper:
         # Health-check re-queuing can dispatch multiple high_priority jobs
         # for games sharing a concept, causing AB/BA deadlocks via
         # ShovelwareDetectionService's concept-sibling updates.
-        lock_key = f"sync_trophies_lock:{np_communication_id}"
+        lock_key = sync_trophies_lock_key(np_communication_id)
         acquired = redis_client.set(lock_key, f"{profile_id}", nx=True, ex=120)
         if not acquired:
             logger.info(

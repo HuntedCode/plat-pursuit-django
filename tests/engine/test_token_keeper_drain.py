@@ -14,9 +14,8 @@ from pathlib import Path
 import fakeredis
 import pytest
 
-from trophies import psn_manager
-from trophies import job_drain
-from trophies.job_drain import JobDrain, requeue_overrun
+from trophies import job_drain, psn_manager
+from trophies.job_drain import JobDrain, requeue_overrun, sync_trophies_lock_key
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE = 7
@@ -30,15 +29,21 @@ def _until(condition, message='condition never held', seconds=5):
         time.sleep(0.01)
 
 
-class _Worker:
-    """A worker thread doing what the loop does around one job, inside its counted loop: start, run, finished,
-    then count it complete only if `finished()` says the drain did not take it over."""
+def _drain(drain, requeue, deadline_seconds=None):
+    """What `TokenKeeper.drain()` does with its JobDrain."""
+    assert drain.begin()
+    return drain.wait(requeue, deadline_seconds)
 
-    def __init__(self, drain, job_type='sync_profile_data', queue='low_priority'):
+
+class _Worker:
+    """A worker thread doing what the loop does around one job, inside its counted loop: start, run, then claim it
+    back and count it (taking `counting` seconds) only if the drain did not re-queue it."""
+
+    def __init__(self, drain, counting=0.0):
         self.release = threading.Event()
         self.running = threading.Event()
         self.completed = 0
-        self.job = (job_type, [], PROFILE, queue)
+        self.counting = counting
         self.drain = drain
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -46,20 +51,29 @@ class _Worker:
 
     def _run(self):
         with self.drain.worker_loop():
-            assert self.drain.start(*self.job)
+            assert self.drain.start('sync_profile_data', [], PROFILE, 'low_priority')
             self.running.set()
             self.release.wait(10)
-            if self.drain.finished():
-                self.completed += 1
+            if self.drain.claim():
+                try:
+                    time.sleep(self.counting)          # _complete_job's Redis round-trips
+                    self.completed += 1
+                finally:
+                    self.drain.release()
+
+
+def _in_background(fn):
+    result = []
+    thread = threading.Thread(target=lambda: result.append(fn()), daemon=True)
+    thread.start()
+    return thread, result
 
 
 def test_an_in_flight_job_finishes_inside_the_deadline_and_is_counted_once():
     drain, requeued = JobDrain(10), []
     worker = _Worker(drain)
 
-    result = []
-    drainer = threading.Thread(target=lambda: result.append(drain.drain(requeued.append)))
-    drainer.start()
+    drainer, result = _in_background(lambda: _drain(drain, requeued.append))
     _until(lambda: drain.draining)
     time.sleep(0.3)
     assert drainer.is_alive(), 'the drain must wait for the running job, not read it as an overrun at once'
@@ -75,7 +89,7 @@ def test_a_job_still_running_at_the_deadline_is_logged_requeued_and_never_counte
     drain, requeued = JobDrain(10), []
     worker = _Worker(drain)
 
-    overrun = drain.drain(requeued.append, deadline_seconds=0.2)
+    overrun = _drain(drain, requeued.append, deadline_seconds=0.2)
 
     assert [job['job_type'] for job in overrun] == ['sync_profile_data']
     assert requeued == overrun
@@ -85,16 +99,32 @@ def test_a_job_still_running_at_the_deadline_is_logged_requeued_and_never_counte
     assert worker.completed == 0, 'the re-queued copy owes the count; the abandoned thread must not settle it'
 
 
-def test_a_failed_requeue_is_logged_and_the_drain_still_returns(caplog):
+def test_a_job_that_finishes_at_the_deadline_is_counted_before_the_drain_returns():
+    """It claimed itself just before the deadline and is still counting: not an overrun, and the drain gives it
+    the grace to finish counting rather than letting the process exit under it."""
+    drain, requeued = JobDrain(10), []
+    worker = _Worker(drain, counting=0.6)
+    threading.Timer(0.1, worker.release.set).start()
+
+    overrun = _drain(drain, requeued.append, deadline_seconds=0.3)
+
+    assert overrun == [] and requeued == []
+    assert worker.completed == 1, 'the drain returned while the job was still being counted'
+
+
+def test_a_job_whose_requeue_failed_is_still_counted_by_its_thread(caplog):
+    """No copy was queued, so the count is still the thread's to settle if it finishes before the exit."""
     drain = JobDrain(10)
     worker = _Worker(drain)
 
     def broken(job):
         raise ConnectionError('redis gone')
 
-    assert len(drain.drain(broken, deadline_seconds=0.1)) == 1
+    assert len(_drain(drain, broken, deadline_seconds=0.1)) == 1
     assert 'could not be re-queued' in caplog.text
     worker.release.set()
+    worker.thread.join(5)
+    assert worker.completed == 1
 
 
 def test_a_worker_still_polling_is_waited_for_and_cannot_start_a_job_it_takes_late():
@@ -108,13 +138,10 @@ def test_a_worker_still_polling_is_waited_for_and_cannot_start_a_job_it_takes_la
             took_job.wait(10)
             refused.append(drain.start('sync_profile_data', [], PROFILE, 'low_priority') is False)
 
-    poller = threading.Thread(target=poll, daemon=True)
-    poller.start()
+    threading.Thread(target=poll, daemon=True).start()
     _until(lambda: drain._loops == 1, 'the poller never registered its loop')
 
-    result = []
-    drainer = threading.Thread(target=lambda: result.append(drain.drain(lambda job: None)))
-    drainer.start()
+    drainer, result = _in_background(lambda: _drain(drain, lambda job: None))
     _until(lambda: drain.draining)
     time.sleep(0.3)
     assert drainer.is_alive(), 'a worker that may still take a job must be waited for'
@@ -128,10 +155,17 @@ def test_a_worker_still_polling_is_waited_for_and_cannot_start_a_job_it_takes_la
 def test_starting_a_job_is_refused_once_draining_has_begun():
     drain = JobDrain(10)
     assert drain.start('sync_profile_data', [], PROFILE, 'low_priority') is True
-    assert drain.finished() is True
+    assert drain.claim() is True
+    drain.release()
     drain.begin()
     assert drain.start('sync_profile_data', [], PROFILE, 'low_priority') is False
-    assert drain.finished() is False
+    assert drain.claim() is False
+
+
+def test_draining_begins_once():
+    drain = JobDrain(10)
+    assert drain.begin() is True
+    assert drain.begin() is False
 
 
 @pytest.mark.parametrize('raw, expected', [
@@ -150,19 +184,12 @@ def test_the_drain_deadline_from_the_environment_is_read_defensively(monkeypatch
     assert job_drain.drain_seconds_from_env() == expected
 
 
-def test_the_default_deadline_leaves_the_cleanup_margin_inside_the_platform_default():
-    """Render's default shutdown delay is 30s; the docs promise at least 10s of it for cleanup."""
+def test_the_default_deadline_and_grace_leave_the_cleanup_margin_inside_the_platform_default():
+    """Render's default shutdown delay is 30s; the docs promise at least 10s of it for cleanup, which includes
+    the completion grace."""
     assert job_drain.DEFAULT_DRAIN_SECONDS <= 30 - 10
     assert job_drain.MAX_DRAIN_SECONDS <= 300 - 10
-
-
-def test_draining_starts_once():
-    drain = JobDrain(10)
-    assert drain.begin() is True
-    assert drain.begin() is False
-    started = time.monotonic()
-    assert drain.drain(lambda job: None) == []
-    assert time.monotonic() - started < 1
+    assert job_drain.COMPLETING_GRACE_SECONDS < 10
 
 
 @pytest.fixture
@@ -202,14 +229,23 @@ def test_an_overrunning_sync_complete_releases_its_guard(redis):
 
 def test_an_overrunning_trophy_sync_releases_its_game_lock(redis):
     """Otherwise the re-queued copy meets the dead thread's lock and skips the game as a duplicate."""
-    redis.set('sync_trophies_lock:NPWR00001_00', str(PROFILE))
-    redis.set('sync_trophies_lock:NPWR00002_00', '9')
+    redis.set(sync_trophies_lock_key('NPWR00001_00'), str(PROFILE))
+    redis.set(sync_trophies_lock_key('NPWR00002_00'), str(PROFILE))
 
     requeue_overrun(_job('sync_trophies', ['NPWR00001_00', 'PS5']), redis, psn_manager.PSNManager.assign_job)
 
-    assert not redis.exists('sync_trophies_lock:NPWR00001_00')
-    assert redis.exists('sync_trophies_lock:NPWR00002_00'), 'only the overrunning game\'s lock'
+    assert not redis.exists(sync_trophies_lock_key('NPWR00001_00'))
+    assert redis.exists(sync_trophies_lock_key('NPWR00002_00')), "only the overrunning game's lock"
     assert json.loads(redis.lindex('low_priority_jobs', -1))['job_type'] == 'sync_trophies'
+
+
+def test_a_game_lock_another_profile_now_holds_is_left_alone(redis):
+    """Past its expiry the lock may belong to another profile's sync of the same game."""
+    redis.set(sync_trophies_lock_key('NPWR00001_00'), '9')
+
+    requeue_overrun(_job('sync_trophies', ['NPWR00001_00', 'PS5']), redis, psn_manager.PSNManager.assign_job)
+
+    assert redis.get(sync_trophies_lock_key('NPWR00001_00')) == b'9'
 
 
 # --- the wiring in token_keeper.py and start_token_keeper.py ----------------------------------------------------
@@ -230,9 +266,21 @@ def _line_of(calls, name):
     return next(line for line, attr in calls if attr == name)
 
 
+def _releases_in_a_finally(node):
+    """Some `try` under `node` releases the claim in its `finally`, guarded by owning it."""
+    return any(isinstance(n, ast.Try) and n.finalbody
+               and 'if owned:\n    self._drain.release()' in '\n'.join(ast.unparse(s) for s in n.finalbody)
+               for n in ast.walk(node))
+
+
 def test_each_worker_loop_is_counted_for_the_drain():
     wrapper = ast.unparse(_function('trophies/token_keeper.py', '_job_worker_loop'))
     assert 'with self._drain.worker_loop():' in wrapper and 'self._run_jobs()' in wrapper
+
+
+def test_the_trophy_sync_takes_the_lock_the_drain_releases():
+    sync = ast.unparse(_function('trophies/token_keeper.py', '_job_sync_trophies'))
+    assert 'lock_key = sync_trophies_lock_key(np_communication_id)' in sync
 
 
 def test_the_worker_loop_polls_puts_back_late_jobs_and_tracks_in_flight_ones():
@@ -250,9 +298,11 @@ def test_the_worker_loop_polls_puts_back_late_jobs_and_tracks_in_flight_ones():
     first_job = min(line for line, attr in calls if attr.startswith('_job_'))
     assert _line_of(calls, 'brpop') < late.lineno < first_job
 
-    final = next(n for n in ast.walk(loop) if isinstance(n, ast.Try) and n.finalbody)
+    final = next(n for n in loop.body[0].body if isinstance(n, ast.Try) and n.finalbody)
     finally_src = '\n'.join(ast.unparse(n) for n in final.finalbody)
-    assert '_drain.finished()' in finally_src and 'not abandoned' in finally_src
+    assert 'owned = tracked and self._drain.claim()' in finally_src
+    assert '(owned or not tracked)' in finally_src, 'a job the drain re-queued must not be counted here'
+    assert _releases_in_a_finally(ast.Module(body=final.finalbody, type_ignores=[]))
 
 
 def test_the_db_error_retry_claims_its_job_back_from_the_drain_before_requeuing_it():
@@ -261,7 +311,15 @@ def test_the_db_error_retry_claims_its_job_back_from_the_drain_before_requeuing_
     handler = next(h for n in ast.walk(loop) if isinstance(n, ast.Try) for h in n.handlers
                    if h.type is not None and ast.unparse(h.type) == 'OperationalError')
     calls = _attr_calls(handler)
-    assert _line_of(calls, 'sleep') < _line_of(calls, 'finished') < _line_of(calls, 'assign_job')
+    assert _line_of(calls, 'sleep') < _line_of(calls, 'claim') < _line_of(calls, 'assign_job')
+
+    source = ast.unparse(handler)
+    assert 'owned = self._drain.claim() if tracked else None' in source
+    assert 'tracked = False' in source, 'settled here: the finally must not claim it again'
+    drains_copy = next(n for n in ast.walk(handler) if isinstance(n, ast.If) and ast.unparse(n.test) == 'owned is False')
+    assert [ast.unparse(s) for s in drains_copy.body] == ['requeued = True'], 'the drain\'s copy owes the count'
+    assert 'assign_job' in ast.unparse(drains_copy.orelse[0])
+    assert _releases_in_a_finally(handler)
 
 
 def test_draining_and_the_restart_reset_exclude_each_other():
@@ -280,6 +338,8 @@ def test_sigterm_drains_before_it_cleans_up_and_exits_and_a_second_signal_is_ign
     calls = [attr for _, attr in _attr_calls(handler)]
     assert calls.index('drain') < calls.index('_cleanup') < calls.index('exit')
 
-    first = next(n for n in handler.body if not isinstance(n, ast.Expr))   # past the docstring/comments
+    first = handler.body[0]
     assert isinstance(first, ast.If) and isinstance(first.body[0], ast.Return), \
         'a second signal would re-enter the handler on the same thread'
+    assert ast.unparse(first.test) == 'not stopping.acquire(blocking=False)', \
+        'check and set in one call, so a second signal cannot land between them'

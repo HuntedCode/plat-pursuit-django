@@ -211,10 +211,10 @@ def concepts_holding_content(concepts):
         if not relation.protected:
             continue
         field = relation.key.rsplit('.', 1)[1]
-        if relation.target == CONCEPT:
-            holding.update(_rows(relation, concept_pks).values_list(field, flat=True).distinct())
-        else:
-            holding.update(_rows(relation, group_pks).values_list(f'{field}__concept', flat=True).distinct())
+        rows, column = ((_rows(relation, concept_pks), field) if relation.target == CONCEPT
+                        else (_rows(relation, group_pks), f'{field}__concept'))
+        # order_by(): a model's default ordering would join the DISTINCT and return a row per row.
+        holding.update(rows.order_by().values_list(column, flat=True).distinct())
     return holding
 
 

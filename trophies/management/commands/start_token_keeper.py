@@ -1,6 +1,7 @@
 import time
 import signal
 import sys
+import threading
 from django.core.management.base import BaseCommand
 from trophies.token_keeper import TokenKeeper
 
@@ -14,17 +15,17 @@ class Command(BaseCommand):
             return
         self.stdout.write("TokenKeeper started - 3 instances live!")
 
-        stopping = []
+        stopping = threading.Lock()
 
         def signal_handler(sig, frame):
             # Drain first: job threads are daemons, so exiting at once cut every in-flight job off mid-way
             # (a concept merge among them). drain() stops intake, waits up to its deadline, and re-queues
             # whatever is still running. A second signal is ignored: handling it would interrupt the first
             # handler on this same thread, while it may hold a lock the second needs, or exit before the
-            # overruns are re-queued. The platform's SIGKILL is the hard stop.
-            if stopping:
+            # overruns are re-queued. The platform's SIGKILL is the hard stop. A non-blocking acquire checks
+            # and sets in one call, so a second signal cannot slip in between the two.
+            if not stopping.acquire(blocking=False):
                 return
-            stopping.append(sig)
             self.stdout.write(f"Signal received, draining TokenKeeper (up to {token_keeper.drain_seconds}s)...")
             token_keeper.drain()
             token_keeper._cleanup()
