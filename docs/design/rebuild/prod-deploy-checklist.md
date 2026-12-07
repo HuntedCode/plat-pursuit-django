@@ -1844,9 +1844,10 @@ No migration. The founder holds every step; the full procedure is kept in the pr
       queues empty and no instance busy. The deploy that ships the drain is still stopped by the old handler, so the
       old workers should be idle when it lands.
 - [ ] **2. Baseline:** `python manage.py check_catalogue_integrity` from the worker shell (read-only); keep the output.
-- [ ] **3. After deploying:** the worker runs the merge commit; `check_catalogue_integrity` again, and nothing new
-      compared with the baseline; re-enable `refresh_profiles`.
+- [ ] **3. After deploying:** the worker runs the merge commit; its logs show whether the new worker hit
+      `TokenKeeper already running` while the old one shut down (Render overlaps them; note how long it lasted);
+      `check_catalogue_integrity` again, and nothing new compared with the baseline; re-enable `refresh_profiles`.
 - [ ] **4. Platform setting (any time after):** raise the worker's shutdown delay and set
-      `TOKEN_KEEPER_DRAIN_SECONDS` to match (shutdown delay = drain seconds + at least 10 to 15 s). Starting point
-      until job durations are measured from the logs: 120 s and 105 s. Untouched, the defaults (30 s and 25 s) still
-      fit. See [token-keeper.md](../../architecture/token-keeper.md), Graceful Shutdown.
+      `TOKEN_KEEPER_DRAIN_SECONDS` to match (shutdown delay = drain seconds + at least 10 s). Starting point
+      until job durations are measured from the logs: 120 s and 105 s. Untouched, the defaults (30 s and 20 s) still
+      fit. Check step 3's overlap first: a longer drain lengthens it. See [token-keeper.md](../../architecture/token-keeper.md), Graceful Shutdown.

@@ -4,6 +4,7 @@ Concurrency (a guarded delete racing a writer on another connection) is in `test
 """
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -176,6 +177,31 @@ def test_an_empty_concept_goes_with_its_empty_groups_roadmap_shells_and_igdb_row
     assert not ConceptTrophyGroup.objects.filter(pk=group.pk).exists()
     assert not Roadmap.objects.filter(pk=shell.pk).exists()
     assert not IGDBMatch.objects.filter(pk=match.pk).exists()
+
+
+@pytest.mark.parametrize('key', sorted(MAKERS))
+def test_the_bulk_content_check_finds_each_protected_relationship_like_the_per_concept_one(key):
+    """`concepts_holding_content` is the post-deploy check's fast path; it must find exactly what
+    `concept_deletion_blockers` would, relationship by relationship."""
+    holder, empty = ConceptFactory(), ConceptFactory()
+    MAKERS[key](holder, ConceptTrophyGroupFactory(concept=holder))
+    group = ConceptTrophyGroupFactory(concept=empty)
+    Roadmap.objects.create(concept=empty, concept_trophy_group=group, created_by=ProfileFactory())   # a shell
+
+    found = concept_merge.concepts_holding_content(Concept.objects.filter(pk__in=[holder.pk, empty.pk]))
+
+    assert found == {holder.pk}
+    assert concept_deletion_blockers(holder) and not concept_deletion_blockers(empty)
+
+
+def test_the_bulk_content_check_stays_inside_the_concepts_it_was_given():
+    """A badge stage can hold concepts outside the set; they are not reported. This relies on Django reading the
+    many-to-many values through the join its filter made, which this test pins."""
+    inside, outside = ConceptFactory(), ConceptFactory()
+    StageFactory().concepts.add(inside, outside)
+    UserConceptRatingFactory(concept=outside)
+
+    assert concept_merge.concepts_holding_content(Concept.objects.filter(pk=inside.pk)) == {inside.pk}
 
 
 def test_a_guarded_delete_of_a_concept_that_is_already_gone_says_so():
@@ -526,8 +552,9 @@ def test_each_exemption_is_used_by_its_own_caller_only():
 
 
 def test_nothing_deletes_around_the_guarded_queryset():
-    """`QuerySet.delete(qs)` called unbound, or a delete through `_base_manager`, would skip the guard. Only the
-    guard itself does the first (on the rows it checked); nothing does the second."""
+    """`QuerySet.delete(qs)` called unbound, or a delete through Concept's or ConceptTrophyGroup's `_base_manager`,
+    would skip the guard. Only the guard itself does the first (on the rows it checked); nothing does the second.
+    Other models' base managers are theirs to use."""
     from tests.engine._tree import source_files
 
     offenders = []
@@ -539,6 +566,6 @@ def test_nothing_deletes_around_the_guarded_queryset():
             receiver = ast.unparse(node.func.value)
             if receiver.endswith('QuerySet') and rel != 'trophies/catalogue_guard.py':
                 offenders.append(f'{rel}:{node.lineno}')
-            if '_base_manager' in receiver:
+            if re.search(r'\b(Concept|ConceptTrophyGroup)\._base_manager\b', receiver):
                 offenders.append(f'{rel}:{node.lineno}')
     assert offenders == []

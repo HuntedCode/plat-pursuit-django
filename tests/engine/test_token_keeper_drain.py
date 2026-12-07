@@ -15,15 +15,24 @@ import fakeredis
 import pytest
 
 from trophies import psn_manager
+from trophies import job_drain
 from trophies.job_drain import JobDrain, requeue_overrun
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE = 7
 
 
+def _until(condition, message='condition never held', seconds=5):
+    """Wait for another thread; fail rather than hang if it never gets there."""
+    end = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < end, message
+        time.sleep(0.01)
+
+
 class _Worker:
-    """A worker thread doing what the loop does around one job: started, run, finished, then count it complete
-    only if `finished()` says the drain did not take it over."""
+    """A worker thread doing what the loop does around one job, inside its counted loop: start, run, finished,
+    then count it complete only if `finished()` says the drain did not take it over."""
 
     def __init__(self, drain, job_type='sync_profile_data', queue='low_priority'):
         self.release = threading.Event()
@@ -36,11 +45,12 @@ class _Worker:
         assert self.running.wait(5)
 
     def _run(self):
-        self.drain.started(*self.job)
-        self.running.set()
-        self.release.wait(10)
-        if self.drain.finished():
-            self.completed += 1
+        with self.drain.worker_loop():
+            assert self.drain.start(*self.job)
+            self.running.set()
+            self.release.wait(10)
+            if self.drain.finished():
+                self.completed += 1
 
 
 def test_an_in_flight_job_finishes_inside_the_deadline_and_is_counted_once():
@@ -48,10 +58,9 @@ def test_an_in_flight_job_finishes_inside_the_deadline_and_is_counted_once():
     worker = _Worker(drain)
 
     result = []
-    drainer = threading.Thread(target=lambda: result.append(drain.drain([worker.thread], requeued.append)))
+    drainer = threading.Thread(target=lambda: result.append(drain.drain(requeued.append)))
     drainer.start()
-    while not drain.draining:
-        time.sleep(0.01)
+    _until(lambda: drain.draining)
     time.sleep(0.3)
     assert drainer.is_alive(), 'the drain must wait for the running job, not read it as an overrun at once'
     worker.release.set()
@@ -66,7 +75,7 @@ def test_a_job_still_running_at_the_deadline_is_logged_requeued_and_never_counte
     drain, requeued = JobDrain(10), []
     worker = _Worker(drain)
 
-    overrun = drain.drain([worker.thread], requeued.append, deadline_seconds=0.2)
+    overrun = drain.drain(requeued.append, deadline_seconds=0.2)
 
     assert [job['job_type'] for job in overrun] == ['sync_profile_data']
     assert requeued == overrun
@@ -83,9 +92,68 @@ def test_a_failed_requeue_is_logged_and_the_drain_still_returns(caplog):
     def broken(job):
         raise ConnectionError('redis gone')
 
-    assert len(drain.drain([worker.thread], broken, deadline_seconds=0.1)) == 1
+    assert len(drain.drain(broken, deadline_seconds=0.1)) == 1
     assert 'could not be re-queued' in caplog.text
     worker.release.set()
+
+
+def test_a_worker_still_polling_is_waited_for_and_cannot_start_a_job_it_takes_late():
+    """A worker with nothing in flight can still be about to take a job: the drain waits for its loop to exit, and
+    a job it takes once draining has begun is refused, to be put back."""
+    drain = JobDrain(10)
+    took_job, refused = threading.Event(), []
+
+    def poll():
+        with drain.worker_loop():
+            took_job.wait(10)
+            refused.append(drain.start('sync_profile_data', [], PROFILE, 'low_priority') is False)
+
+    poller = threading.Thread(target=poll, daemon=True)
+    poller.start()
+    _until(lambda: drain._loops == 1, 'the poller never registered its loop')
+
+    result = []
+    drainer = threading.Thread(target=lambda: result.append(drain.drain(lambda job: None)))
+    drainer.start()
+    _until(lambda: drain.draining)
+    time.sleep(0.3)
+    assert drainer.is_alive(), 'a worker that may still take a job must be waited for'
+    took_job.set()
+    drainer.join(10)
+
+    assert refused == [True]
+    assert result == [[]]
+
+
+def test_starting_a_job_is_refused_once_draining_has_begun():
+    drain = JobDrain(10)
+    assert drain.start('sync_profile_data', [], PROFILE, 'low_priority') is True
+    assert drain.finished() is True
+    drain.begin()
+    assert drain.start('sync_profile_data', [], PROFILE, 'low_priority') is False
+    assert drain.finished() is False
+
+
+@pytest.mark.parametrize('raw, expected', [
+    (None, job_drain.DEFAULT_DRAIN_SECONDS),
+    ('105', 105),
+    ('25.5', job_drain.DEFAULT_DRAIN_SECONDS),
+    ('soon', job_drain.DEFAULT_DRAIN_SECONDS),
+    ('900', job_drain.MAX_DRAIN_SECONDS),
+    ('-5', 0),
+])
+def test_the_drain_deadline_from_the_environment_is_read_defensively(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv('TOKEN_KEEPER_DRAIN_SECONDS', raising=False)
+    else:
+        monkeypatch.setenv('TOKEN_KEEPER_DRAIN_SECONDS', raw)
+    assert job_drain.drain_seconds_from_env() == expected
+
+
+def test_the_default_deadline_leaves_the_cleanup_margin_inside_the_platform_default():
+    """Render's default shutdown delay is 30s; the docs promise at least 10s of it for cleanup."""
+    assert job_drain.DEFAULT_DRAIN_SECONDS <= 30 - 10
+    assert job_drain.MAX_DRAIN_SECONDS <= 300 - 10
 
 
 def test_draining_starts_once():
@@ -93,7 +161,7 @@ def test_draining_starts_once():
     assert drain.begin() is True
     assert drain.begin() is False
     started = time.monotonic()
-    assert drain.drain([], lambda job: None) == []
+    assert drain.drain(lambda job: None) == []
     assert time.monotonic() - started < 1
 
 
@@ -132,6 +200,18 @@ def test_an_overrunning_sync_complete_releases_its_guard(redis):
     assert json.loads(redis.lindex('low_priority_jobs', -1))['job_type'] == 'sync_complete'
 
 
+def test_an_overrunning_trophy_sync_releases_its_game_lock(redis):
+    """Otherwise the re-queued copy meets the dead thread's lock and skips the game as a duplicate."""
+    redis.set('sync_trophies_lock:NPWR00001_00', str(PROFILE))
+    redis.set('sync_trophies_lock:NPWR00002_00', '9')
+
+    requeue_overrun(_job('sync_trophies', ['NPWR00001_00', 'PS5']), redis, psn_manager.PSNManager.assign_job)
+
+    assert not redis.exists('sync_trophies_lock:NPWR00001_00')
+    assert redis.exists('sync_trophies_lock:NPWR00002_00'), 'only the overrunning game\'s lock'
+    assert json.loads(redis.lindex('low_priority_jobs', -1))['job_type'] == 'sync_trophies'
+
+
 # --- the wiring in token_keeper.py and start_token_keeper.py ----------------------------------------------------
 
 
@@ -150,22 +230,38 @@ def _line_of(calls, name):
     return next(line for line, attr in calls if attr == name)
 
 
+def test_each_worker_loop_is_counted_for_the_drain():
+    wrapper = ast.unparse(_function('trophies/token_keeper.py', '_job_worker_loop'))
+    assert 'with self._drain.worker_loop():' in wrapper and 'self._run_jobs()' in wrapper
+
+
 def test_the_worker_loop_polls_puts_back_late_jobs_and_tracks_in_flight_ones():
-    loop = _function('trophies/token_keeper.py', '_job_worker_loop')
+    loop = _function('trophies/token_keeper.py', '_run_jobs')
     calls = _attr_calls(loop)
 
     brpop = next(n for n in ast.walk(loop) if isinstance(n, ast.Call) and getattr(n.func, 'attr', '') == 'brpop')
     assert any(k.arg == 'timeout' for k in brpop.keywords), 'an unbounded BRPOP never sees the drain'
 
-    late = next(n for n in ast.walk(loop) if isinstance(n, ast.If) and 'draining' in ast.unparse(n.test))
+    late = next(n for n in ast.walk(loop) if isinstance(n, ast.If) and '_drain.start(' in ast.unparse(n.test))
+    assert ast.unparse(late.test).startswith('not ')
     assert 'rpush' in ast.unparse(late) and any(isinstance(n, ast.Break) for n in ast.walk(late))
+    assert 'requeued = True' in ast.unparse(late), 'a job put back is not counted complete'
 
     first_job = min(line for line, attr in calls if attr.startswith('_job_'))
-    assert _line_of(calls, 'brpop') < late.lineno < _line_of(calls, 'started') < first_job
+    assert _line_of(calls, 'brpop') < late.lineno < first_job
 
     final = next(n for n in ast.walk(loop) if isinstance(n, ast.Try) and n.finalbody)
     finally_src = '\n'.join(ast.unparse(n) for n in final.finalbody)
     assert '_drain.finished()' in finally_src and 'not abandoned' in finally_src
+
+
+def test_the_db_error_retry_claims_its_job_back_from_the_drain_before_requeuing_it():
+    """The retry sleeps 2 to 5s; a drain that hit its deadline meanwhile has re-queued the job already."""
+    loop = _function('trophies/token_keeper.py', '_run_jobs')
+    handler = next(h for n in ast.walk(loop) if isinstance(n, ast.Try) for h in n.handlers
+                   if h.type is not None and ast.unparse(h.type) == 'OperationalError')
+    calls = _attr_calls(handler)
+    assert _line_of(calls, 'sleep') < _line_of(calls, 'finished') < _line_of(calls, 'assign_job')
 
 
 def test_draining_and_the_restart_reset_exclude_each_other():
@@ -179,7 +275,11 @@ def test_draining_and_the_restart_reset_exclude_each_other():
     assert restart.rindex('with self._db_lock_lock', 0, reset) < restart.rindex('self._drain.draining', 0, reset)
 
 
-def test_sigterm_drains_before_it_cleans_up_and_exits():
-    calls = [attr for _, attr in _attr_calls(_function('trophies/management/commands/start_token_keeper.py',
-                                                       'signal_handler'))]
+def test_sigterm_drains_before_it_cleans_up_and_exits_and_a_second_signal_is_ignored():
+    handler = _function('trophies/management/commands/start_token_keeper.py', 'signal_handler')
+    calls = [attr for _, attr in _attr_calls(handler)]
     assert calls.index('drain') < calls.index('_cleanup') < calls.index('exit')
+
+    first = next(n for n in handler.body if not isinstance(n, ast.Expr))   # past the docstring/comments
+    assert isinstance(first, ast.If) and isinstance(first.body[0], ast.Return), \
+        'a second signal would re-enter the handler on the same thread'

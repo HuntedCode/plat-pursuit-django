@@ -195,6 +195,29 @@ def concept_deletion_blockers(concept):
     return blockers
 
 
+def concepts_holding_content(concepts):
+    """The pks of the concepts in the queryset `concepts` that `concept_deletion_blockers` would find content on.
+
+    One query per protected relation however many concepts there are, where calling `concept_deletion_blockers` on
+    each costs a dozen or so per concept. A many-to-many row (a badge stage) can name concepts outside the set too;
+    the values come through the same join the filter made, so only those inside it are returned.
+    """
+    from trophies.models import ConceptTrophyGroup
+
+    concept_pks = concepts.values('pk')
+    group_pks = ConceptTrophyGroup._base_manager.filter(concept__in=concept_pks).values('pk')
+    holding = set()
+    for relation in REGISTRY:
+        if not relation.protected:
+            continue
+        field = relation.key.rsplit('.', 1)[1]
+        if relation.target == CONCEPT:
+            holding.update(_rows(relation, concept_pks).values_list(field, flat=True).distinct())
+        else:
+            holding.update(_rows(relation, group_pks).values_list(f'{field}__concept', flat=True).distinct())
+    return holding
+
+
 def _after_locks(obj):
     """Test seam: runs once the locks are held, before anything is counted."""
 

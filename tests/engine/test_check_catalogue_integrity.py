@@ -44,11 +44,12 @@ def test_postgres_refuses_any_write_inside_it(monkeypatch):
     """The check's queries run where a write cannot happen. A write slipped into them fails, and nothing lands."""
     ConceptFactory(concept_id='PP_ANY')
 
-    def tries_to_write(concept):
+    def tries_to_write(concepts):
         Concept.objects.create(concept_id='PP_WRITTEN')
-        return {}
+        return set()
 
-    monkeypatch.setattr(check_catalogue_integrity, 'concept_deletion_blockers', tries_to_write)
+    # The bulk step runs on every check, whatever the data.
+    monkeypatch.setattr(check_catalogue_integrity, 'concepts_holding_content', tries_to_write)
 
     with pytest.raises(DatabaseError, match='read-only transaction'):
         _run()

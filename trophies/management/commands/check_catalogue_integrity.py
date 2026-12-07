@@ -14,10 +14,10 @@ Usage:
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
-from django.db.models import Count
+from django.db.models import Exists, OuterRef
 
-from trophies.models import Concept
-from trophies.services.concept_merge import concept_deletion_blockers
+from trophies.models import Concept, Game
+from trophies.services.concept_merge import concept_deletion_blockers, concepts_holding_content
 
 
 class Command(BaseCommand):
@@ -36,10 +36,12 @@ class Command(BaseCommand):
         self.stdout.write(f'{len(found)} gameless concept(s) holding content.')
 
     def _concepts_holding_content(self):
-        gameless = (Concept.objects.annotate(game_count=Count('games')).filter(game_count=0)
-                    .order_by('concept_id').only('pk', 'concept_id'))
+        # Narrowed in a fixed number of queries first; the per-concept detail runs only on what it finds, which
+        # after a clean deploy is nothing.
+        gameless = Concept.objects.filter(~Exists(Game.objects.filter(concept=OuterRef('pk'))))
+        holding = Concept.objects.filter(pk__in=concepts_holding_content(gameless)).order_by('concept_id')
         found = []
-        for concept in gameless.iterator():
+        for concept in holding.only('pk', 'concept_id'):
             blockers = concept_deletion_blockers(concept)
             if blockers:
                 found.append((concept.concept_id, concept.pk, blockers))

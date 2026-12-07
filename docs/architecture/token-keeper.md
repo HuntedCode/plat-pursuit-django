@@ -195,23 +195,28 @@ bulk_priority_jobs   (lowest priority)
 
 ### Graceful Shutdown (SIGTERM drain)
 
-Job threads are daemons, so whatever is still running when the worker process exits is cut off mid-way. Until 2026-12 the SIGTERM handler cleaned up Redis and exited at once, killing every in-flight job on every deploy, including a concept merge half-way through. Now (`trophies/job_drain.py`, wired in `start_token_keeper` and `_job_worker_loop`):
+Job threads are daemons, so whatever is still running when the worker process exits is cut off mid-way. Until 2026-12 the SIGTERM handler cleaned up Redis and exited at once, killing every in-flight job on every deploy, including a concept merge half-way through. Now (`trophies/job_drain.py`, wired in `start_token_keeper`, `_job_worker_loop` and `_run_jobs`):
 
 | Step | What happens |
 |---|---|
-| SIGTERM | The handler calls `token_keeper.drain()`, then `_cleanup()`, then exits. A second signal during the drain exits at once |
-| No new jobs | Draining turns on (under the lock-error lock, so a pending lock-error restart is abandoned rather than undoing it). Workers poll with `BRPOP ... timeout=JOB_POLL_SECONDS` (2 s), so idle ones stop within one poll. A worker that pops a job as draining begins pushes it back, untouched, to the end the queue is served from |
-| In-flight jobs | Each worker records its job (`JobDrain.started`); the drain joins the workers until `TOKEN_KEEPER_DRAIN_SECONDS` (default 25) |
-| Overruns | A job still running at the deadline is logged (`OVERRAN the drain`, with type, profile, queue, args) and re-queued to be served next with `skip_counter`, so its per-profile count stays owed by exactly one copy. Its thread, if it finishes before the exit, does not mark it complete (`JobDrain.finished()` returns False). An overrunning `sync_complete` also releases its `sync_complete_in_progress` guard, or the re-queued copy would park itself as pending for 30 minutes |
+| SIGTERM | The handler calls `token_keeper.drain()`, then `_cleanup()`, then exits. A second signal is ignored (handling it would interrupt the first handler on the same thread); the platform's SIGKILL is the hard stop |
+| No new jobs | Draining turns on (under the lock-error lock, so a pending lock-error restart is abandoned rather than undoing it). Workers poll with `BRPOP ... timeout=JOB_POLL_SECONDS` (2 s), so idle ones stop within one poll. Starting a job and checking for the drain are one step (`JobDrain.start`): a worker that pops a job once draining has begun gets False and pushes it back, untouched and uncounted, to the end the queue is served from |
+| In-flight jobs | Each worker's whole loop runs inside `JobDrain.worker_loop()`, and the drain waits until every loop has exited, up to `TOKEN_KEEPER_DRAIN_SECONDS` (default 20, read defensively and clamped to 0 to 290). It counts loops rather than joining `_job_workers`, because a lock-error restart leaves the thread that ran it, and old workers slower than its join, outside that list |
+| Overruns | A job still running at the deadline is logged (`OVERRAN the drain`, with type, profile, queue, args) and re-queued to be served next with `skip_counter`, so its per-profile count stays owed by exactly one copy. Its thread, if it finishes before the exit, does not mark it complete (`JobDrain.finished()` returns False). The dying thread never reaches the `finally` that releases its Redis guard, so the re-queue releases it: `sync_complete_in_progress` for `sync_complete` (or the copy parks itself as pending for 30 minutes) and `sync_trophies_lock:{game}` for `sync_trophies` (or the copy skips the game as a duplicate for 2 minutes). The lock-error retry claims its job back from the drain (`finished()`) before re-queuing it, so a job the drain already re-queued is not queued twice |
 
 **Platform setting (founder).** Render stops a service by sending SIGTERM, then SIGKILL after the service's shutdown delay (default 30 s, up to 300 s). The drain must finish, and cleanup run, inside that delay:
 
 `shutdown delay = TOKEN_KEEPER_DRAIN_SECONDS + cleanup margin`, with `TOKEN_KEEPER_DRAIN_SECONDS` at least the duration most jobs finish within.
 
-- The code default (25 s) fits Render's default 30 s with a 5 s margin, so nothing breaks if the setting is never changed.
+- The code default (20 s) fits Render's default 30 s with a 10 s margin, so nothing breaks if the setting is never changed. Keep the margin at 10 s or more.
 - Recommended: measure job durations from the worker logs first (`DONE dur=` on every job, `SLOW` above 300 s). Then set the worker's shutdown delay to cover the 99th percentile plus a margin. As a starting point, a 120 s shutdown delay with `TOKEN_KEEPER_DRAIN_SECONDS=105` leaves 15 s for cleanup (a few Redis deletes and re-queues, well under a second) and for the platform. The longest jobs (a whale's slow-path `profile_refresh`) can still overrun; they are re-queued, not lost.
 
-**What the drain cannot do.** The deploy that first ships it is still stopped by the old handler, so in-flight jobs on that deploy die as before. And a re-queued overrun can start on a new worker while its old thread is still in its last moments before the exit; the jobs re-run safely (the same as the existing lock-error retry), but this is why the cleanup margin should not be zero.
+**What the drain cannot do.**
+
+- The deploy that first ships it is still stopped by the old handler, so in-flight jobs on that deploy die as before.
+- A re-queued overrun can start on another worker while its old thread is still in its last moments before the exit. Its guard was released for the copy, so for those moments the two can overlap. The window is the time from the re-queue to the process exit (a few Redis deletes), which is why the cleanup margin is not zero, but it is not nothing: a job that overruns repeatedly is worth investigating from its `OVERRAN` lines rather than raising the deadline blindly.
+- A hang is not caught: a re-queue blocked on an unresponsive Redis waits until the platform's SIGKILL.
+- **Deploy overlap.** Render starts the new worker before it stops the old one, and a new TokenKeeper refuses to start while `token_keeper:running:{MACHINE_ID}` exists. The old one deletes that key in `_cleanup()`, which now runs after the drain, so a longer drain lengthens the time the new worker cannot start. This predates the drain; check a deploy's worker logs for `TokenKeeper already running` before raising the shutdown delay.
 
 ## PSN API Service
 

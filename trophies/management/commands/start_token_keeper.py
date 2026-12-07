@@ -14,10 +14,17 @@ class Command(BaseCommand):
             return
         self.stdout.write("TokenKeeper started - 3 instances live!")
 
+        stopping = []
+
         def signal_handler(sig, frame):
             # Drain first: job threads are daemons, so exiting at once cut every in-flight job off mid-way
             # (a concept merge among them). drain() stops intake, waits up to its deadline, and re-queues
-            # whatever is still running. A second signal during the drain exits at once.
+            # whatever is still running. A second signal is ignored: handling it would interrupt the first
+            # handler on this same thread, while it may hold a lock the second needs, or exit before the
+            # overruns are re-queued. The platform's SIGKILL is the hard stop.
+            if stopping:
+                return
+            stopping.append(sig)
             self.stdout.write(f"Signal received, draining TokenKeeper (up to {token_keeper.drain_seconds}s)...")
             token_keeper.drain()
             token_keeper._cleanup()

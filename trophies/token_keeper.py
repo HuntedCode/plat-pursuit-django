@@ -186,7 +186,7 @@ class TokenKeeper:
             if not self._drain.begin():
                 return []
             self._shutdown_requested = True
-        return self._drain.wait(self._job_workers, self._requeue_overrun)
+        return self._drain.wait(self._requeue_overrun)
 
     def _requeue_overrun(self, job):
         requeue_overrun(job, redis_client, PSNManager.assign_job)
@@ -534,6 +534,12 @@ class TokenKeeper:
     # Job Assignment & Handling
 
     def _job_worker_loop(self):
+        # Counted for the drain from start to exit, which covers the poll and the moment between taking a job and
+        # starting it, and workers a lock-error restart leaves outside `_job_workers`.
+        with self._drain.worker_loop():
+            self._run_jobs()
+
+    def _run_jobs(self):
         while not self._shutdown_requested:
             profile_id = None
             queue_name = None
@@ -547,17 +553,17 @@ class TokenKeeper:
                 if popped is None:
                     continue
                 queue_b, job_json = popped
-                if self._drain.draining:
-                    # Popped as the drain began: back where the next worker reads first, untouched.
-                    redis_client.rpush(queue_b, job_json)
-                    break
                 queue_name = queue_b.decode()[:-5] # remove '_jobs'
                 job_data = json.loads(job_json)
                 job_type = job_data['job_type']
                 args = job_data['args']
                 profile_id = job_data['profile_id']
                 job_start = time.time()
-                self._drain.started(job_type, args, profile_id, queue_name)
+                if not self._drain.start(job_type, args, profile_id, queue_name):
+                    # Taken as the drain began: back where the next worker reads first, untouched, and uncounted.
+                    redis_client.rpush(queue_b, job_json)
+                    requeued = True
+                    break
                 tracked = True
                 logger.info(f"[profile {profile_id}] {job_type} START queue={queue_name}")
 
@@ -617,12 +623,19 @@ class TokenKeeper:
                     )
                     self._record_db_lock_error()
                     time.sleep(delay)
-                    if job_type and args is not None and profile_id and queue_name:
+                    # A drain that hit its deadline during the sleep has re-queued this job already; claim it back
+                    # first, or two copies would owe one count.
+                    if tracked and not self._drain.finished():
+                        requeued = True
+                    elif job_type and args is not None and profile_id and queue_name:
+                        tracked = False
                         PSNManager.assign_job(
                             job_type, args=args, profile_id=profile_id,
                             priority_override=queue_name, skip_counter=True
                         )
                         requeued = True
+                    else:
+                        tracked = False
 
                     # Block until DB is back before popping more jobs
                     if is_connection_error:
