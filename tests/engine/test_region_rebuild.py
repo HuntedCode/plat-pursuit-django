@@ -662,7 +662,7 @@ def test_the_walk_job_dispatch_binds_to_its_signature():
     assert params == ['self', 'title_id', 'platform', 'np_communication_id', 'chain']
     # queue_lookup queues [title_id, platform, np_communication_id, chain]; chain defaults for older jobs.
     dispatch = next(
-        n for n in ast.walk(_method(tree, '_job_worker_loop'))
+        n for n in ast.walk(_method(tree, '_run_jobs'))
         if isinstance(n, ast.Call) and getattr(n.func, 'attr', '') == '_job_resolve_title_id_region'
     )
     assert [ast.unparse(a) for a in dispatch.args] == ['args[0]', 'args[1]', 'args[2]', 'len(args) > 3 and args[3]']

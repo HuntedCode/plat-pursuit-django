@@ -18,7 +18,7 @@ The Token Keeper is PlatPursuit's core background engine for synchronizing PSN t
   again -- and the second raise escaped into the job worker's broad handler, whose `finally` still marks
   the job complete. An outage at an IP-echo service made every sync fail silently while reporting
   success. Now cached for an hour and fail-safe.
-- **A broad `except Exception` on this path is a data-loss switch, not a safety net.** `_job_worker_loop`
+- **A broad `except Exception` on this path is a data-loss switch, not a safety net.** The job loop (`_run_jobs`)
   catches every job method, and its `finally` still decrements the job counter, so `sync_complete` fires
   as though the job succeeded. Anything that raises inside a job is therefore invisible AND destructive.
   Put function-level imports OUTSIDE their inner `try` so an ImportError is loud: that is exactly how
