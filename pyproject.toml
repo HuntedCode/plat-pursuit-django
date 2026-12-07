@@ -12,8 +12,13 @@ exclude = '''
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "plat_pursuit.settings_test"
 python_files = ["test_*.py", "tests.py", "*_test.py"]
-# Discover tests inside the apps + the top-level tests/ package.
-testpaths = ["tests", "trophies", "core", "users", "notifications", "fundraiser", "api"]
+# Discover tests inside the apps + the top-level tests/ package. CI runs a bare `pytest`, which collects
+# ONLY these paths, so every app must be listed: tests/engine/test_test_discovery.py fails on any test
+# module these paths do not reach.
+testpaths = [
+    "tests", "trophies", "core", "users", "notifications", "fundraiser", "api",
+    "gamelists", "challenges", "art_reveal", "milestones",
+]
 # Don't descend into these (venv ships its own test_*.py files; management/
 # commands contain Django commands literally named test_* that are NOT pytest).
 norecursedirs = ["venv", "node_modules", ".git", "static", "staticfiles", "*/migrations", "*/management"]

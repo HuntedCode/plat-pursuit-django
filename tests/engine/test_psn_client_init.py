@@ -11,7 +11,6 @@ psnawp's own classes.
 import ast
 import pathlib
 import threading
-import time
 
 import pytest
 from psnawp_api import PSNAWP
@@ -96,27 +95,60 @@ def test_every_client_the_token_keeper_builds_gets_its_proxy():
         assert not (isinstance(proxy, ast.Constant) and proxy.value is None), f'token_keeper.py:{call.lineno} passes proxy_url=None'
 
 
+INTERVAL_MS = 200
+
+
 @pytest.mark.parametrize('callers', [1, 3])
 def test_the_limiter_paces_calls_as_psnawp_uses_it(callers):
     """psnawp calls limiter.try_acquire("psnawp-limiter") before each request and expects it to
     wait its turn (pyrate-limiter 4 blocks; our old v3 setup gave up after max_delay). One builder is shared by
-    a worker's threads, so concurrent calls must queue too."""
-    builder = ProxiedRequestBuilder(HEADERS, Rate(1, 200))  # one call per 200 ms
-    stamps = []
-    start = time.monotonic()
+    a worker's threads, so concurrent calls must queue too.
+
+    EACH GRANT IS RECORDED WHERE THE LIMITER MAKES IT: inside the bucket's successful `put`, which the
+    limiter only calls while holding its lock. This test used to stamp after `try_acquire` returned,
+    which timed when each thread next ran rather than when it was granted: a thread descheduled between
+    the two made a correctly paced pair look too close, and the test failed about 1 run in 200.
+
+    Two checks per grant, both exact:
+    - its SLOT (the item timestamp the limiter stores and paces on, in whole monotonic milliseconds) is
+      at least one interval after the previous grant's slot. That is the per-gap pacing guarantee; an
+      unpaced limiter, or one per thread, puts slots together.
+    - it is never granted before its slot. After a wait the limiter advances the slot by the sleep it
+      planned instead of re-reading the clock, so this is what proves the wait really happened.
+    Together: every call goes out at least one full interval after the previous call's slot. The raw
+    wall-clock gap between two grants is deliberately not asserted: the limiter paces from slots, so a
+    gap can shrink by however late the earlier grant's thread ran after its slot. That lateness is
+    scheduler noise, the same thing that made the old version flaky.
+    """
+    builder = ProxiedRequestBuilder(HEADERS, Rate(1, INTERVAL_MS))
+    [bucket] = builder.limiter.buckets()
+    put = bucket.put
+    grants = []  # (slot, time of the grant), both in the bucket's own ms clock, in grant order
+    results = []
+
+    def put_and_record(item):
+        # Read BEFORE the put: a lower bound on the grant time, which is what "never granted before its
+        # slot" needs (a reading taken after could be late and hide an early grant). The bucket's own
+        # clock, so the comparison stays like for like if the limiter's clock ever changes.
+        now = bucket.now()
+        granted = put(item)
+        if granted:
+            grants.append((item.timestamp, now))
+        return granted
+
+    bucket.put = put_and_record
 
     def call():
-        assert builder.limiter.try_acquire('psnawp-limiter')
-        stamps.append(time.monotonic() - start)
+        results.append(builder.limiter.try_acquire('psnawp-limiter'))
 
     threads = [threading.Thread(target=call) for _ in range(callers * 2)]
     for t in threads:
         t.start()
     for t in threads:
         t.join(timeout=10)
-    assert len(stamps) == callers * 2
-    stamps.sort()
-    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
-    # Paced gaps are about 0.25 s (rate plus the limiter's buffer); unpaced ones are near 0. The
-    # wide margin absorbs a thread descheduled between its acquire and its stamp on slow CI.
-    assert all(gap >= 0.1 for gap in gaps), gaps
+    assert results == [True] * (callers * 2), results
+    assert len(grants) == callers * 2
+    early = [(slot, at) for slot, at in grants if at < slot]
+    assert not early, f'granted before its slot (the wait did not happen): {early}'
+    slot_gaps = [b - a for (a, _), (b, _) in zip(grants, grants[1:])]
+    assert all(gap >= INTERVAL_MS for gap in slot_gaps), slot_gaps
