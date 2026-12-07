@@ -202,7 +202,9 @@ gate is wired after the first spine tests exist — a gate over zero tests is mo
   - with it, the migrated snapshot is restored right AFTER the flush (a conftest patch; Django alone restores it
     only at the start of the next committing test), so the database ends each one as it began.
     `tests/engine/test_committed_db.py` proves it by running a committing test inside another and comparing the
-    whole serialized database;
+    whole serialized database. The snapshot holds datetimes to the millisecond (Django's serializer), so restored
+    seeded timestamps lose their sub-millisecond digits, and a value like `04.000Z` comes back spelled `04Z`: compare
+    serialized databases through that test's `_as_restored`, never as raw strings;
   - `conftest.py`'s `django_db_setup` wrapper still re-seeds an empty Job catalog (and retakes the snapshot) for a
     DB damaged before this; `pytest --create-db` is the general repair.
 - **Concurrency tests use `tests/concurrency.py`.** Two connections only see each other's work, and wait on each

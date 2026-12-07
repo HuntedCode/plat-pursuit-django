@@ -7,6 +7,7 @@ and that foreign keys into Concept and ConceptTrophyGroup are checked at commit,
 """
 
 import importlib.util
+import re
 import types
 import unittest
 from pathlib import Path
@@ -31,10 +32,11 @@ def test_a_committing_test_leaves_the_seeded_database_exactly_as_it_found_it():
     """
     from trophies.models import Concept, Job
 
-    snapshot = connection._test_serialized_contents
+    snapshot = _as_restored(connection._test_serialized_contents)
     jobs = Job.objects.count()
     assert jobs > 0, 'the seeded Job catalog is the canary; an empty one proves nothing'
-    assert connection.creation.serialize_db_to_string() == snapshot, 'the database did not start at the snapshot'
+    assert _as_restored(connection.creation.serialize_db_to_string()) == snapshot, \
+        'the database did not start at the snapshot'
 
     committed = []
 
@@ -50,8 +52,25 @@ def test_a_committing_test_leaves_the_seeded_database_exactly_as_it_found_it():
     assert result.wasSuccessful(), result.errors + result.failures
 
     assert Job.objects.count() == jobs, 'the flush emptied the seeded catalog and nothing put it back'
-    assert committed and not Concept.objects.filter(concept_id__in=committed).exists(),         'the committed concept survived the teardown'
-    assert connection.creation.serialize_db_to_string() == snapshot
+    assert committed and not Concept.objects.filter(concept_id__in=committed).exists(), \
+        'the committed concept survived the teardown'
+    assert _as_restored(connection.creation.serialize_db_to_string()) == snapshot
+
+
+def _as_restored(serialized):
+    """The serialized database as a restore leaves it. The serializer cuts datetimes to milliseconds, so a seeded
+    timestamp with under a millisecond of microseconds is written `...04.000Z`, restored as exactly `...04`, and
+    serialized from then on as `...04Z`: the same value, spelled two ways. Normalised to the short spelling."""
+    return re.sub(r'(T\d\d:\d\d:\d\d)\.000(Z|[+-]\d\d:\d\d)"', r'\1\2"', serialized)
+
+
+def test_a_timestamp_restored_at_millisecond_precision_compares_equal():
+    """The CI failure of 2026-12-07: one seeded Job's created_at had under a millisecond of microseconds."""
+    seeded = '"created_at": "2026-12-07T05:34:04.000Z"}'
+    restored = '"created_at": "2026-12-07T05:34:04Z"}'
+    assert _as_restored(seeded) == _as_restored(restored)
+    assert _as_restored('"t": "2026-12-07T05:34:04.120Z"') == '"t": "2026-12-07T05:34:04.120Z"', \
+        'only an all-zero millisecond part is the same value'
 
 
 @pytest.mark.django_db
