@@ -413,6 +413,10 @@ class TokenKeeper:
         """Infinite loop: Check health every interval."""
         while not self._shutdown_requested:
             time.sleep(self.health_interval)
+            # Checked again after the sleep: a shutdown begun meanwhile deletes the running key in its cleanup, and
+            # setting it again here would refuse every replacement worker for the key's hour.
+            if self._shutdown_requested:
+                break
             redis_client.set(f"token_keeper:running:{self.machine_id}", "1", ex=3600)
             # Check for stuck instances on every health loop iteration
             self._check_stuck_instances()

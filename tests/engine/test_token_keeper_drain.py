@@ -7,6 +7,8 @@ wiring is pinned on its source with `ast`, like the other token_keeper tests.
 
 import ast
 import json
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -336,10 +338,82 @@ def test_draining_and_the_restart_reset_exclude_each_other():
 def test_sigterm_drains_before_it_cleans_up_and_exits_and_a_second_signal_is_ignored():
     handler = _function('trophies/management/commands/start_token_keeper.py', 'signal_handler')
     calls = [attr for _, attr in _attr_calls(handler)]
-    assert calls.index('drain') < calls.index('_cleanup') < calls.index('exit')
+    assert calls.index('drain') < calls.index('_cleanup') < calls.index('_exit')
+    shutdown = handler.body[-1]
+    assert isinstance(shutdown, ast.Try) and ast.unparse(shutdown.finalbody[-1]) == 'os._exit(code)', \
+        'the exit must happen even when the drain or the cleanup raises'
+    assert 'exit' not in calls, 'sys.exit() lets overrunning job threads run on (see the test below)'
 
     first = handler.body[0]
     assert isinstance(first, ast.If) and isinstance(first.body[0], ast.Return), \
         'a second signal would re-enter the handler on the same thread'
     assert ast.unparse(first.test) == 'not stopping.acquire(blocking=False)', \
         'check and set in one call, so a second signal cannot land between them'
+
+
+#: Runs the real SIGTERM handler in its own process. `trophies.token_keeper` is replaced by a stand-in before the
+#: command imports it (the real module starts a live TokenKeeper). The stand-in's drain leaves one job thread
+#: overrunning inside a thread pool, as the orchestrator's page fetch does; the thread writes a tick every 20 ms.
+_HANDLER_RUN = '''
+import signal, sys, threading, time, types
+from concurrent.futures import ThreadPoolExecutor
+
+log = open(sys.argv[1], 'a', buffering=1)
+
+
+class TokenKeeper:
+    drain_seconds = 0
+
+    def drain(self):
+        def overrun():
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fetch = pool.submit(time.sleep, 1.0)
+                while not fetch.done():
+                    log.write('tick\\n')
+                    time.sleep(0.02)
+        threading.Thread(target=overrun, daemon=True).start()
+        time.sleep(0.1)
+        return []
+
+    def _cleanup(self):
+        log.write('exit\\n')
+        if sys.argv[2] == 'cleanup-fails':
+            raise RuntimeError('Redis refused the cleanup')
+
+
+sys.modules['trophies.token_keeper'] = types.SimpleNamespace(TokenKeeper=TokenKeeper)
+from trophies.management.commands import start_token_keeper
+
+start_token_keeper.time = types.SimpleNamespace(sleep=lambda seconds: signal.raise_signal(signal.SIGTERM))
+start_token_keeper.Command().handle()
+'''
+
+
+@pytest.mark.parametrize('cleanup, returncode', [('cleanup-works', 0), ('cleanup-fails', 1)])
+def test_no_job_thread_runs_on_once_the_handler_exits(tmp_path, cleanup, returncode):
+    """The drain has re-queued the overrun by now, so anything its old thread still does runs beside the copy.
+    Under sys.exit() the interpreter waits for the thread pool first, and the old thread runs for that whole second
+    (about 45 ticks after the exit). os._exit() stops it at once, also when the cleanup raised (Redis refusing
+    writes), which would otherwise fall back to the slow exit. The bound leaves room for a stalled CI runner."""
+    log = tmp_path / 'ticks.log'
+    run = subprocess.run([sys.executable, '-c', _HANDLER_RUN, str(log), cleanup], cwd=ROOT, capture_output=True,
+                         text=True, timeout=60)
+    assert run.returncode == returncode, run.stderr
+    if returncode:
+        assert 'Redis refused the cleanup' in run.stderr
+    else:
+        assert 'TokenKeeper stopped and Redis state cleaned' in run.stdout
+
+    lines = log.read_text().split()
+    assert 'tick' in lines[:lines.index('exit')], 'the overrun was not running when the handler began'
+    assert lines[lines.index('exit') + 1:].count('tick') < 10, 'the overrunning thread ran on after the exit'
+
+
+def test_the_health_loop_stops_before_setting_the_running_key_again():
+    """A shutdown that began during its sleep deletes the running key; setting it again would refuse every
+    replacement worker for an hour."""
+    loop = next(n for n in _function('trophies/token_keeper.py', '_health_loop').body if isinstance(n, ast.While))
+    after_sleep = [ast.unparse(s) for s in loop.body[:3]]
+    assert after_sleep[0] == 'time.sleep(self.health_interval)'
+    assert after_sleep[1] == 'if self._shutdown_requested:\n    break'
+    assert 'token_keeper:running:' in after_sleep[2]
