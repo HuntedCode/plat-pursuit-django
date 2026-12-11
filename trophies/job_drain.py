@@ -17,6 +17,7 @@ Separate from `trophies/token_keeper.py` because importing that module starts a 
 `tests/engine/test_token_keeper_drain.py` tests this module and pins the worker loop's use of it.
 """
 
+import json
 import logging
 import os
 import threading
@@ -143,7 +144,9 @@ class JobDrain:
                 try:
                     requeue(job)
                 except Exception:
-                    logger.exception(f"[profile {job['profile_id']}] {job['job_type']} could not be re-queued")
+                    logger.exception(f"[profile {job['profile_id']}] {job['job_type']} could not be re-queued; "
+                                     f"to re-queue it by hand (docs/architecture/token-keeper.md): "
+                                     f"{recovery_json(job)}")
                 else:
                     del self._in_flight[ident]
             if not self._changed.wait_for(lambda: not self._completing, timeout=COMPLETING_GRACE_SECONDS):
@@ -154,6 +157,11 @@ class JobDrain:
         else:
             logger.warning(f"TokenKeeper drained cleanly in {time.monotonic() - started:.1f}s")
         return [job for _, job in overrun]
+
+
+def recovery_json(job):
+    """The job as one JSON object holding exactly what `PSNManager.assign_job` needs to queue it again."""
+    return json.dumps({key: job[key] for key in ('job_type', 'args', 'profile_id', 'queue_name')})
 
 
 def requeue_overrun(job, redis_client, assign_job):

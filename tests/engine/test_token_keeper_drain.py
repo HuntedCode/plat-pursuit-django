@@ -123,7 +123,10 @@ def test_a_job_whose_requeue_failed_is_still_counted_by_its_thread(caplog):
         raise ConnectionError('redis gone')
 
     assert len(_drain(drain, broken, deadline_seconds=0.1)) == 1
-    assert 'could not be re-queued' in caplog.text
+    failed = next(r.getMessage() for r in caplog.records if 'could not be re-queued' in r.getMessage())
+    assert json.loads(failed[failed.index('{'):]) == {
+        'job_type': 'sync_profile_data', 'args': [], 'profile_id': PROFILE, 'queue_name': 'low_priority'}, \
+        'the line must carry the whole job, ready to re-queue by hand'
     worker.release.set()
     worker.thread.join(5)
     assert worker.completed == 1
