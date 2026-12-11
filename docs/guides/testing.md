@@ -191,19 +191,34 @@ gate is wired after the first spine tests exist — a gate over zero tests is mo
   from the compose default — another reason tests use the disposable `db-test`.
 - **`--reuse-db` staleness.** The test DB is reused for speed. After a new
   migration, run `pytest --create-db` once so the schema rebuilds.
-- **Transactional tests truncate migration-seeded data — and `--reuse-db` keeps the
-  damage.** Any test using a transactional DB (`live_server`, `TransactionTestCase`,
-  `django_db(transaction=True)` — including a throwaway Playwright repro) flushes EVERY
-  table at teardown. Data migrations only run at DB creation, so catalog rows they seeded
-  (the 25 Jobs from `0247_seed_jobs`, notification templates, ...) stay gone for every
-  later test and every later RUN. This gutted the Job catalog in 2026-08: every
-  contract-claim test silently banked 0 XP (XP splits across a contract's jobs) and the
-  failures pointed nowhere near the cause. `conftest.py`'s `django_db_setup` wrapper now
-  re-seeds an empty Job catalog and raises a warning (visible in the run's warnings
-  summary) when it does; if OTHER seeded data goes missing, `pytest --create-db` is the
-  general repair. Prefer keeping transactional
-  tests out of the committed suite; if one becomes necessary, look at pytest-django's
-  `serialized_rollback` before accepting the flush.
+- **Committed (transactional) tests must ask for the restore, and the suite enforces it.** A test that commits for
+  real (`django_db(transaction=True)`, `transactional_db`, `live_server`, or a `TransactionTestCase` class) is
+  cleaned up by FLUSHING every table. Data migrations only run when the test DB is created, so on its own that
+  flush left catalog rows they seeded (the 25 Jobs from `0247_seed_jobs`, notification templates, ...) gone for
+  every later test and, with `--reuse-db`, every later RUN. That gutted the Job catalog in 2026-08: every
+  contract-claim test silently banked 0 XP. Now:
+  - mark a committing test `@pytest.mark.django_db(transaction=True, serialized_rollback=True)`. The root conftest
+    refuses to collect one without `serialized_rollback` (`tests/committed_db.py`);
+  - with it, the migrated snapshot is restored right AFTER the flush (a conftest patch; Django alone restores it
+    only at the start of the next committing test), so the database ends each one as it began.
+    `tests/engine/test_committed_db.py` proves it by running a committing test inside another and comparing the
+    whole serialized database. The snapshot holds datetimes to the millisecond (Django's serializer), so restored
+    seeded timestamps lose their sub-millisecond digits, and a value like `04.000Z` comes back spelled `04Z`: compare
+    serialized databases through that test's `_as_restored`, never as raw strings;
+  - `conftest.py`'s `django_db_setup` wrapper still re-seeds an empty Job catalog (and retakes the snapshot) for a
+    DB damaged before this; `pytest --create-db` is the general repair.
+- **Concurrency tests use `tests/concurrency.py`.** Two connections only see each other's work, and wait on each
+  other's locks, outside the per-test transaction, so these are committed tests. `concurrency.start(fn, name)` runs
+  `fn` on its own thread and connection with `lock_timeout` 5s and `statement_timeout` 10s; `wait_until_blocked()`
+  waits on what Postgres reports (`pg_blocking_pids`), never a sleep; `finish()` joins with a deadline and
+  terminates a hung backend. `tests/engine/test_concept_merge_races.py` is the pattern: pause the code under test at
+  a seam once it holds its locks, start the writer, wait until it is blocked, release.
+- **PostgreSQL 18, matching production.** CI's service image and `docker-compose.test.yml` are both `postgres:18`
+  (a test pins the major version), because lock, timeout and deferred-constraint behaviour is what the committed
+  tests check. From 18 the image keeps its data under `/var/lib/postgresql/18/docker`, so the compose tmpfs is
+  mounted on `/var/lib/postgresql`. After pulling this change, recreate the container
+  (`docker compose -f docker-compose.test.yml up -d --force-recreate`) and run once with `--create-db`. The dev
+  database (`docker-compose.yml`) is separate and unchanged.
 - **Timing tests assert what the code guarantees, stamped where it happens.** The PSN limiter test
   (`test_the_limiter_paces_calls_as_psnawp_uses_it`) once stamped each call after `try_acquire`
   returned, so a thread descheduled between its grant and its stamp failed a correctly paced run

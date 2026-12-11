@@ -9,6 +9,7 @@ import pytest
 from django.core.management import call_command
 
 from trophies.models import ConceptFranchise, ConceptGenre, Franchise, Genre
+from trophies.services.concept_merge import Exemption, exempt_delete
 from trophies.services.igdb_service import IGDBService
 from tests.factories import ConceptFactory, GameFactory, IGDBMatchFactory
 
@@ -72,7 +73,7 @@ def test_absorb_excluded_wins_on_duplicate_franchise_link():
     # franchise is the merged one on the survivor (CASCADE removes the
     # duplicate row that absorb() leaves on `other`, matching how
     # ConceptCompany / ConceptGenre merges work).
-    absorbed.delete()
+    exempt_delete(absorbed, Exemption.MERGE_IN, survivor=survivor)
     assert ConceptFranchise.objects.filter(franchise=fr).count() == 1
 
 

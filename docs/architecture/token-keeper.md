@@ -18,7 +18,7 @@ The Token Keeper is PlatPursuit's core background engine for synchronizing PSN t
   again -- and the second raise escaped into the job worker's broad handler, whose `finally` still marks
   the job complete. An outage at an IP-echo service made every sync fail silently while reporting
   success. Now cached for an hour and fail-safe.
-- **A broad `except Exception` on this path is a data-loss switch, not a safety net.** `_job_worker_loop`
+- **A broad `except Exception` on this path is a data-loss switch, not a safety net.** The job loop (`_run_jobs`)
   catches every job method, and its `finally` still decrements the job counter, so `sync_complete` fires
   as though the job succeeded. Anything that raises inside a job is therefore invisible AND destructive.
   Put function-level imports OUTSIDE their inner `try` so an ImportError is loud: that is exactly how
@@ -192,6 +192,37 @@ bulk_priority_jobs   (lowest priority)
 **Bulk Priority**: Profiles with more than `sync:bulk_threshold` (default: 5000) total jobs are automatically routed to `bulk_priority` to prevent "whale" accounts from starving normal users. The `redis_admin --move-whale-jobs` command can retroactively move jobs from low to bulk priority.
 
 **Sync Completion Detection**: When all per-profile counters reach zero and a `pending_sync_complete:{profile_id}` key exists, `_complete_job()` triggers the `sync_complete` job. An atomic guard (`sync_complete_in_progress:{profile_id}`) ensures only one sync_complete runs per profile at a time.
+
+### Graceful Shutdown (SIGTERM drain)
+
+Job threads are daemons, so whatever is still running when the worker process exits is cut off mid-way. Until 2026-12 the SIGTERM handler cleaned up Redis and exited at once, killing every in-flight job on every deploy, including a concept merge half-way through. Now (`trophies/job_drain.py`, wired in `start_token_keeper`, `_job_worker_loop` and `_run_jobs`):
+
+| Step | What happens |
+|---|---|
+| SIGTERM | The handler calls `token_keeper.drain()`, then `_cleanup()`, then exits at once with `os._exit(0)`. Not `sys.exit()`: that lets daemon job threads keep running through interpreter shutdown, which first waits for every thread pool (the orchestrator fetches pages on one), so an overrun's old thread ran on beside its re-queued copy for as long as a PSN call took. A second signal is ignored (handling it would interrupt the first handler on the same thread); the platform's SIGKILL is the hard stop |
+| No new jobs | Draining turns on (under the lock-error lock, so a pending lock-error restart is abandoned rather than undoing it). Workers poll with `BRPOP ... timeout=JOB_POLL_SECONDS` (2 s), so idle ones stop within one poll. Starting a job and checking for the drain are one step (`JobDrain.start`): a worker that pops a job once draining has begun gets False and pushes it back, untouched and uncounted, to the end the queue is served from |
+| In-flight jobs | Each worker's whole loop runs inside `JobDrain.worker_loop()`, and the drain waits until every loop has exited, up to `TOKEN_KEEPER_DRAIN_SECONDS` (default 20, read defensively and clamped to 0 to 290). It counts loops rather than joining `_job_workers`, because a lock-error restart leaves the thread that ran it, and old workers slower than its join, outside that list |
+| Overruns | A job still running at the deadline is logged (`OVERRAN the drain`, with type, profile, queue, args) and re-queued to be served next with `skip_counter`, so its per-profile count stays owed by exactly one copy. A worker counts its job only after claiming it back (`JobDrain.claim()`), which returns False once the drain has re-queued it, so its thread, if it finishes before the exit, does not count it again. The dying thread never reaches the `finally` that releases its Redis guard, so the re-queue releases it: `sync_complete_in_progress` for `sync_complete` (or the copy parks itself as pending for 30 minutes) and the per-game lock for `sync_trophies` if this profile still holds it (`job_drain.sync_trophies_lock_key`; otherwise the copy skips the game as a duplicate for 2 minutes). The lock-error retry claims its job back before re-queuing it, so a job the drain already re-queued is not queued twice |
+| Edge of the deadline | A job that claimed itself just before the deadline is not an overrun; the drain gives it `COMPLETING_GRACE_SECONDS` (2 s, part of the cleanup margin) to finish counting before the exit. A re-queue that fails (logged `could not be re-queued`) leaves the job with its thread, which still counts it if it finishes before the exit |
+
+**Platform setting (founder).** Render stops a service by sending SIGTERM, then SIGKILL after the service's shutdown delay (default 30 s, up to 300 s). The drain must finish, and cleanup run, inside that delay:
+
+`shutdown delay = TOKEN_KEEPER_DRAIN_SECONDS + cleanup margin`, with `TOKEN_KEEPER_DRAIN_SECONDS` at least the duration most jobs finish within.
+
+- The code default (20 s) fits Render's default 30 s with a 10 s margin, so nothing breaks if the setting is never changed. Keep the margin at 10 s or more.
+- Recommended: measure job durations from the worker logs first (`DONE dur=` on every job, `SLOW` above 300 s). Then set the worker's shutdown delay to cover the 99th percentile plus a margin. As a starting point, a 120 s shutdown delay with `TOKEN_KEEPER_DRAIN_SECONDS=105` leaves 15 s for cleanup (a few Redis deletes and re-queues, well under a second) and for the platform. The longest jobs (a whale's slow-path `profile_refresh`) can still overrun; they are re-queued, not lost.
+
+**What the drain cannot do.**
+
+- The deploy that first ships it is still stopped by the old handler, so in-flight jobs on that deploy die as before.
+- Exactly-once counting is not exactly-once running. Queues are shared by every TokenKeeper, so a re-queued overrun can be popped by another machine's worker while its old thread is still alive, and its guard was released for the copy. The old thread lives until the exit: the rest of the re-queues, the completion grace (only while some other job is mid-count, usually milliseconds, at most `COMPLETING_GRACE_SECONDS`, 2 s) and `_cleanup()` (a few Redis deletes). The copy is very unlikely to change the catalogue that early: `sync_title_id`, `sync_trophy_groups`, `sync_trophies` and `profile_refresh` each make a PSN call first (`sync_title_id` only gets-or-creates its keyed TitleID row before it), and `sync_complete` pauses 1 s before its first database write. Only a grace that runs long can outlast those. The handler exits with `os._exit` even when the drain or cleanup raises, so an error cannot fall back to the slow exit. An open transaction of the old thread rolls back when the process dies; what it already committed stays, as when any job is cut off. A job that overruns repeatedly is worth investigating from its `OVERRAN` lines rather than raising the deadline blindly.
+- A job whose re-queue fails (Redis refusing writes) and whose thread does not finish before the exit is lost, as every in-flight job was before the drain. Its `could not be re-queued` line ends with the whole job as JSON. A counted job (`low_priority`, `medium_priority`, `bulk_priority`) leaves its profile an owed count, so the stuck-sync check never finishes that sync and it needs a hand; `high_priority` and `orchestrator` jobs are not counted, and the stuck-sync check recovers their profiles. To re-queue one by hand:
+  1. Wait 30 minutes after the stop. Every guard the dead thread held has expired by then (game lock 2 minutes, `sync_complete` guard 30), and the stuck-sync check has recovered any uncounted job's profile.
+  2. If the profile is no longer `syncing`, stop: the next sync redoes the work.
+  3. From a worker shell, once per logged line, with the JSON from the line in single quotes: `JOB='<JSON>' python manage.py shell -c "import json, os; from trophies.psn_manager import PSNManager; j = json.loads(os.environ['JOB']); PSNManager.assign_job(j['job_type'], args=j['args'], profile_id=j['profile_id'], priority_override=j['queue_name'], skip_counter=True)"`. `skip_counter`, because the count is still owed; the job settles it when it finishes.
+- A hang is not caught: a re-queue blocked on an unresponsive Redis waits until the platform's SIGKILL.
+- A worker sleeping through a lock-error restart's cooldown (`DB_LOCK_COOLDOWN`, 30 s) or waiting for the database (`_wait_for_db`) does not wake for the drain, so a shutdown then uses the whole deadline and its job is re-queued as an overrun. Nothing is lost.
+- **Deploy overlap.** Render's documented zero-downtime sequence, which covers background workers, starts the new instance first and sends the old one SIGTERM 60 s later ([render.com/docs/deploys](https://render.com/docs/deploys#zero-downtime-deploys)), so a replacement's first start meets the old worker's running key whatever the drain length. A new TokenKeeper checks `token_keeper:running:{MACHINE_ID}` while the module is imported (`token_keeper = TokenKeeper()` at the bottom of `token_keeper.py`), before it signs in to PSN. If the key exists it raises `RuntimeError: TokenKeeper already running for machine ...` and the process exits with status 1. Nothing in the code retries or waits; only the platform starting it again does. The running worker refreshes the key every 60 s (1 hour expiry) and deletes it in `_cleanup()`, after the drain, so a longer drain lengthens the time the new worker cannot start. A worker killed before its cleanup leaves the key for up to an hour. This predates the drain; what Render does with the refused start is checked from the deploy logs before the shutdown delay is raised.
 
 ## PSN API Service
 
@@ -507,7 +538,7 @@ python manage.py redis_admin --move-whale-jobs
 
 | Key Pattern | Type | TTL | Description |
 |-------------|------|-----|-------------|
-| `token_keeper:running:{machine_id}` | string | 3600s | Singleton guard, refreshed every health loop |
+| `token_keeper:running:{machine_id}` | string | 3600s | Singleton guard, refreshed every health loop (never once a shutdown has begun: cleanup deletes it, and a late refresh would refuse replacements for the hour) |
 | `token_keeper:instance:{machine_id}:{group_id}:{inst_id}:token` | string | none | Stores raw NPSSO token for each instance |
 | `token_keeper:pending_refresh:{machine_id}:{group_id}:{inst_id}` | string | 3600s | Flag: instance needs refresh but was busy |
 | `token_keeper_stats:{machine_id}` | pub/sub channel | n/a | Real-time stats broadcast |

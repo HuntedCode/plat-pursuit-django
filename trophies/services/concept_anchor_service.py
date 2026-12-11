@@ -540,11 +540,13 @@ def place_concept_less_game(game):
     create_default_concept retries on IntegrityError, which cannot recover inside an atomic block.
 
     Returns `(outcome, concept)`, outcome one of PLACED_ANCHORED / PLACED_STUBBED /
-    PLACED_ELSEWHERE. Raises on a failure; callers isolate per game.
+    PLACED_ELSEWHERE. Raises on a failure; callers isolate per game. The losing stub goes through the
+    catalogue's guarded delete like any other concept (the Game lock above it keeps the lock order).
     """
     from django.db import transaction
 
     from trophies.models import Concept, Game
+    from trophies.services.concept_merge import guarded_delete
 
     anchored = try_anchor_new_game(game)
     if anchored is not None:
@@ -556,7 +558,7 @@ def place_concept_less_game(game):
     with transaction.atomic():
         current = Game.objects.select_for_update().get(pk=game.pk)
         if current.concept_id is not None:
-            stub.delete()
+            guarded_delete(stub)
             game.refresh_from_db(fields=['concept'])
             return PLACED_ELSEWHERE, game.concept
         current.add_concept(stub)

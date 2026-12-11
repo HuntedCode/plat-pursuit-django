@@ -966,6 +966,7 @@ class ConceptAdmin(admin.ModelAdmin):
         'lock_franchises', 'unlock_franchises',
         'clear_title_review',
         'clear_anchor_last_attempt',
+        'delete_if_empty',
     ]
     inlines = [ConceptGameInline, ConceptCompanyInline, ConceptFranchiseInline]
 
@@ -1318,6 +1319,31 @@ class ConceptAdmin(admin.ModelAdmin):
             f"Cleared anchor_migration_last_attempt_at on {count} concept(s). "
             f"They'll be re-evaluated on the next anchor_concepts run.",
         )
+
+    def has_delete_permission(self, request, obj=None):
+        """No plain delete: it would cascade hunters' content away. `delete_if_empty` is the route."""
+        return False
+
+    @admin.action(description="Delete if empty (skips concepts with games or hunters' content)")
+    def delete_if_empty(self, request, queryset):
+        """Delete each selected concept through the catalogue's guarded delete, which locks it, counts its games
+        and protected content (ratings, reviews, written roadmaps, list entries, badge stages, ...) and refuses
+        if there are any. Empty trophy groups, roadmap shells and IGDB rows go with it."""
+        from trophies.services.concept_merge import DeletionRefused, guarded_delete
+
+        deleted, skipped = 0, []
+        for concept in queryset:
+            try:
+                guarded_delete(concept)
+                deleted += 1
+            except DeletionRefused as refused:
+                skipped.append(f'{concept.concept_id} ({refused.blockers})')
+            except Concept.DoesNotExist:
+                continue
+        if deleted:
+            messages.success(request, f'Deleted {deleted} empty concept(s).')
+        if skipped:
+            messages.warning(request, f'Kept {len(skipped)} concept(s) that still hold content: ' + '; '.join(skipped))
 
     @admin.action(description="Duplicate selected concepts")
     def duplicate_concept(self, request, queryset):
@@ -3247,6 +3273,16 @@ class ConceptTrophyGroupAdmin(admin.ModelAdmin):
         # The Stage admin's trophy-group autocomplete labels each row with its list's title (__str__), which
         # would otherwise be a query per result.
         return super().get_queryset(request).select_related('concept')
+
+    def get_readonly_fields(self, request, obj=None):
+        # Re-pointing an existing group at another concept would carry its ratings, reviews and roadmap
+        # along outside any merge.
+        return ('concept',) if obj else ()
+
+    def has_delete_permission(self, request, obj=None):
+        # A plain delete cascades the group's ratings, reviews and roadmap. Groups go with their concept
+        # (ConceptAdmin's "Delete if empty") or through the curated group service.
+        return False
 
 
 @admin.register(GameListItem)

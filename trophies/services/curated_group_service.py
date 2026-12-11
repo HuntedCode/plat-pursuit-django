@@ -12,9 +12,10 @@ trophy writer, the base group's counts, has_trophy_groups).
 
 `apply_split` takes the WHOLE desired state of a list's curated groups. Trophies in no pack go back to
 the base group, and a curated group no pack names is removed, so the same call creates, edits and
-undoes a split. It refuses to remove a group whose concept group holds ratings, reviews or badge-stage
-membership, since the cascade would take them (such a pack can be renamed or shrunk, never deleted). Roadmaps are deliberately not handled (owner's call,
-2026-11): a removed group's roadmap cascades with it.
+undoes a split. It refuses to remove a group whose concept group holds ratings, reviews, a written roadmap
+or badge-stage membership, since the cascade would take them (such a pack can be renamed or shrunk, never
+deleted). An empty roadmap shell goes with the group. The concept group itself is removed through the
+catalogue's guarded delete (`concept_merge.guarded_delete`), which recounts all of that under its locks.
 
 Each id belongs to ONE pack site-wide: concept groups, ratings, badge stages and Concept.absorb all
 match groups by id string, so two different packs sharing an id could be merged by a concept merge or a
@@ -38,6 +39,7 @@ from core.services import audit
 from trophies.models import (
     ConceptTrophyGroup, Game, ProfileGame, ProfileTrophyGroup, Trophy, TrophyGroup, clean_title_field,
 )
+from trophies.services.concept_merge import DeletionRefused, guarded_delete, trophy_group_deletion_blockers
 from trophies.util_modules.curated_groups import (
     BASE_GROUP, CURATED_PREFIX, MAX_CURATED_GROUPS, curated_group_id, curated_q, is_curated_group_id,
 )
@@ -271,21 +273,29 @@ def _id_for_new_pack(name, sibling_ids, current, kept, taken):
 
 
 def _refuse_if_in_use(game, group_id):
-    """A removed curated group's concept group may hold hunters' ratings and reviews, and badge stages
-    may count it; deleting it cascades all of that. If another version of the game still has the group,
-    the concept group survives and nothing is lost."""
+    """A removed curated group's concept group may hold hunters' ratings and reviews and a written roadmap,
+    and badge stages may count it; deleting it cascades all of that. If another version of the game still
+    has the group, the concept group survives and nothing is lost. This is the early, readable refusal; the
+    guarded delete in `_drop_orphaned_concept_groups` makes the binding check under its locks."""
     if not game.concept_id or _siblings_with_group(game, group_id):
         return
     ctg = ConceptTrophyGroup.objects.filter(concept_id=game.concept_id, trophy_group_id=group_id).first()
     if ctg is None:
         return
-    if ctg.user_ratings.exists() or ctg.reviews.exists():
+    blockers = trophy_group_deletion_blockers(ctg)
+    if {'trophies.UserConceptRating.concept_trophy_group', 'trophies.Review.concept_trophy_group'} & blockers.keys():
         raise CuratedGroupError(
             f'"{ctg.display_name}" has hunters\' ratings or reviews, which deleting it would delete too. '
             f'Keep it: it can be renamed or given fewer trophies, but not removed.')
-    if ctg.stages.exists():
+    if 'trophies.Roadmap.concept_trophy_group' in blockers:
+        raise CuratedGroupError(
+            f'"{ctg.display_name}" has a written roadmap, which deleting it would delete too. '
+            f'Keep it: it can be renamed or given fewer trophies, but not removed.')
+    if 'trophies.Stage.trophy_groups' in blockers:
         raise CuratedGroupError(
             f'"{ctg.display_name}" counts toward a badge stage. Take it off the stage first, or keep it.')
+    if blockers:
+        raise CuratedGroupError(f'"{ctg.display_name}" still holds content ({blockers}). Keep it.')
 
 
 def _siblings_with_group(game, group_id):
@@ -294,12 +304,22 @@ def _siblings_with_group(game, group_id):
 
 def _drop_orphaned_concept_groups(game, group_ids):
     """sync_for_concept never deletes, so a concept group for a removed curated group would linger as an
-    empty DLC entry. Dropped only when no version of the game has it any more (ratings were refused above)."""
+    empty DLC entry. Dropped only when no version of the game has it any more, through the guarded delete:
+    content that arrived after `_refuse_if_in_use` looked refuses the whole split, which rolls back."""
     if not game.concept_id:
         return
     for group_id in group_ids:
-        if not _siblings_with_group(game, group_id):
-            ConceptTrophyGroup.objects.filter(concept_id=game.concept_id, trophy_group_id=group_id).delete()
+        if _siblings_with_group(game, group_id):
+            continue
+        ctg = ConceptTrophyGroup.objects.filter(concept_id=game.concept_id, trophy_group_id=group_id).first()
+        if ctg is None:
+            continue
+        try:
+            guarded_delete(ctg)
+        except DeletionRefused as refused:
+            raise CuratedGroupError(
+                f'"{ctg.display_name}" gained content while the split ran ({refused.blockers}). '
+                f'Nothing was changed. Try again.') from refused
 
 
 def recount_curated_list(game):

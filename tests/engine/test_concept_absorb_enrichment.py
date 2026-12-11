@@ -18,6 +18,7 @@ CLAUDE.md). `inherit_match` gates the whole enrichment migration on it.
 import pytest
 
 from trophies.models import ConceptCompany, ConceptGenre, IGDBMatch
+from trophies.services.concept_merge import Exemption, exempt_delete
 from tests.factories import (
     CompanyFactory,
     ConceptCompanyFactory,
@@ -59,7 +60,7 @@ def test_drops_doomed_enrichment_when_survivor_keeps_its_own_match():
     doomed_genre = ConceptGenreFactory(concept=doomed)
 
     survivor.absorb(doomed)
-    doomed.delete()  # the doomed match + its enrichment cascade away here
+    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)  # the doomed match + its enrichment cascade away here
 
     # survivor's own match is untouched
     assert IGDBMatch.objects.get(concept=survivor).pk == survivor_match.pk

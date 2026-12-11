@@ -18,7 +18,9 @@ jobs:
 
     services:
       postgres:
-        image: postgres:15
+        # Production's major version. Tests that depend on server behaviour (lock and timeout semantics,
+        # deferred constraints) must run against what production runs. Keep docker-compose.test.yml in step.
+        image: postgres:18
         env:
           POSTGRES_DB: plat_pursuit_dev
           POSTGRES_USER: plat_user

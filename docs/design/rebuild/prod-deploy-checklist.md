@@ -1834,3 +1834,20 @@ rebuilds in that window keep labels as they are rather than improving them. That
 
 - [ ] **1. `migrate`** (trophies 0360: any series still typed "Franchise" becomes "Series"; challenges 0012: the same in
       saved Optimizer answers). Both are small updates. Nothing else to run: no badge, hold, point or title changes.
+
+## 2026-12-06 - Catalogue deletion guards and the worker drain (branch `feature/catalogue/deletion-guards`)
+
+No migration. The founder holds every step; the full procedure is kept in the private operations notes.
+
+- [ ] **1. Before deploying:** a quiet hour; the `refresh_profiles` cron suspended about 30 minutes ahead; no staff
+      concept actions or manual commands in the window; the staff token monitor (`/monitoring/tokens/`) shows the
+      queues empty and no instance busy. The deploy that ships the drain is still stopped by the old handler, so the
+      old workers should be idle when it lands.
+- [ ] **2. Baseline:** `python manage.py check_catalogue_integrity` from the worker shell (read-only); keep the output.
+- [ ] **3. After deploying:** the worker runs the merge commit; its logs show whether the new worker hit
+      `TokenKeeper already running` while the old one shut down (Render overlaps them; note how long it lasted);
+      `check_catalogue_integrity` again, and nothing new compared with the baseline; re-enable `refresh_profiles`.
+- [ ] **4. Platform setting (any time after):** raise the worker's shutdown delay and set
+      `TOKEN_KEEPER_DRAIN_SECONDS` to match (shutdown delay = drain seconds + at least 10 s). Starting point
+      until job durations are measured from the logs: 120 s and 105 s. Untouched, the defaults (30 s and 20 s) still
+      fit. Check step 3's overlap first: a longer drain lengthens it. See [token-keeper.md](../../architecture/token-keeper.md), Graceful Shutdown.

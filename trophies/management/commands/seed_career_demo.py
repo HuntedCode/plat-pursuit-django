@@ -21,10 +21,10 @@ from trophies.models import (
     Game, IGDBMatch, Job, Profile, ProfileGame, ProfileJobXP, ProgressionMilestone, Trophy,
 )
 from trophies.services import contract_service
-from trophies.util_modules.constants import JOB_XP_PER_LEVEL
+from trophies.services.concept_merge import Exemption, exempt_delete
+from trophies.util_modules.constants import DEMO_NP, JOB_XP_PER_LEVEL
 
 DEMO_PREFIX = 'demo-'
-DEMO_NP = 'DEMO'
 # Target job levels for the ladder demo: a couple Expert (50), some Adept (25), Apprentice (10), etc.
 _LADDER_TARGETS = [50, 40, 27, 18, 12, 8, 5, 3]
 
@@ -67,7 +67,8 @@ class Command(BaseCommand):
         EarnedContract.objects.filter(profile=profile, contract__slug__startswith=DEMO_PREFIX).delete()
         Contract.objects.filter(slug__startswith=DEMO_PREFIX).delete()
         Game.objects.filter(np_communication_id__startswith=DEMO_NP).delete()     # cascades Trophy/ProfileGame/EarnedTrophy
-        Concept.objects.filter(concept_id__startswith=DEMO_NP).delete()           # cascades IGDBMatch (OneToOne)
+        for concept in Concept.objects.filter(concept_id__startswith=DEMO_NP):   # cascades IGDBMatch (OneToOne)
+            exempt_delete(concept, Exemption.DEMO)
         ContractXPGrant.objects.filter(profile=profile, source='seed').delete()
         contract_service.recompute_profile_job_xp(profile)   # rebuild the cache from the real ledger
         self.stdout.write("  reset prior demo data (real XP + milestones preserved).")

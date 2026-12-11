@@ -318,21 +318,26 @@ def test_sync_complete_still_reconciles_orphans():
 
 def test_deleting_a_concept_that_still_has_games_raises():
     # Under SET_NULL this silently orphaned the Games (an admin delete skipped absorb() entirely).
+    # The database layer under the catalogue delete guard: even a delete the guard allows cannot take a game.
     from django.db.models import ProtectedError
+
+    from trophies.catalogue_guard import deletion_allowed
 
     concept = ConceptFactory()
     game = GameFactory(concept=concept)
 
-    with pytest.raises(ProtectedError):
+    with pytest.raises(ProtectedError), deletion_allowed(Concept, [concept.pk]):
         concept.delete()
     game.refresh_from_db()
     assert game.concept == concept
 
 
 def test_an_empty_concept_still_deletes():
+    from trophies.services.concept_merge import guarded_delete
+
     concept = ConceptFactory()
 
-    concept.delete()
+    guarded_delete(concept)
 
     assert not Concept.objects.filter(pk=concept.pk).exists()
 

@@ -29,6 +29,9 @@ from trophies.services.npsso_age import (
 from trophies.util_modules.constants import TITLE_ID_BLACKLIST, TITLE_STATS_SUPPORTED_PLATFORMS
 from trophies.util_modules.language import detect_asian_language
 from trophies.services import region_service
+from trophies.job_drain import (
+    JOB_POLL_SECONDS, JobDrain, drain_seconds_from_env, requeue_overrun, sync_trophies_lock_key,
+)
 from trophies.services.profile_stats_service import update_profile_games, update_profile_trophy_counts
 from trophies.services.badge_apply import evaluate_for_sync
 from trophies.discord_utils.discord_notifications import flush_platinum_announcements
@@ -42,6 +45,10 @@ from trophies.services.psn_metadata_service import (
 )
 
 logger = logging.getLogger("psn_api")
+
+#: Every job queue, highest priority first (BRPOP serves the first non-empty one).
+JOB_QUEUES = ['orchestrator_jobs', 'high_priority_jobs', 'medium_priority_jobs', 'low_priority_jobs',
+              'bulk_priority_jobs']
 
 
 class PSNOutageError(Exception):
@@ -146,6 +153,7 @@ class TokenKeeper:
         self._restart_cooldown = int(os.getenv("DB_LOCK_COOLDOWN", 30))  # Cooldown before restart
         self._shutdown_requested = False
         self._db_lock_lock = threading.Lock()  # Thread safety for error tracking
+        self._init_drain_state()
 
         # PSN outage circuit breaker
         self._psn_outage_active = False
@@ -167,6 +175,24 @@ class TokenKeeper:
         redis_client.set(running_key, "1", ex=3600)
         atexit.register(self._cleanup)
     
+    def _init_drain_state(self):
+        """The SIGTERM drain (trophies/job_drain.py)."""
+        self._drain = JobDrain(drain_seconds_from_env())
+        self.drain_seconds = self._drain.deadline_seconds
+
+    def drain(self):
+        """Stop taking jobs, let in-flight ones finish up to the deadline, re-queue the rest (job_drain.JobDrain).
+        Workers and the health and stats loops stop; a pending lock-error restart is abandoned."""
+        # Under the lock-error lock, so a restart cannot reset the shutdown flag between these two lines.
+        with self._db_lock_lock:
+            if not self._drain.begin():
+                return []
+            self._shutdown_requested = True
+        return self._drain.wait(self._requeue_overrun)
+
+    def _requeue_overrun(self, job):
+        requeue_overrun(job, redis_client, PSNManager.assign_job)
+
     def _publish_stats_loop(self):
         while not self._shutdown_requested:
             time.sleep(self.stats_interval)
@@ -246,8 +272,12 @@ class TokenKeeper:
         logger.info(f"Waiting {self._restart_cooldown}s for database to recover...")
         time.sleep(self._restart_cooldown)
 
-        # Reset shutdown flag and error tracking (inside lock for thread safety)
+        # Reset shutdown flag and error tracking (inside lock for thread safety). A drain that began meanwhile
+        # wins: this process is shutting down, not restarting.
         with self._db_lock_lock:
+            if self._drain.draining:
+                logger.warning("TokenKeeper restart abandoned: the process is draining for shutdown")
+                return
             self._shutdown_requested = False
             self._db_lock_errors = []
 
@@ -383,6 +413,10 @@ class TokenKeeper:
         """Infinite loop: Check health every interval."""
         while not self._shutdown_requested:
             time.sleep(self.health_interval)
+            # Checked again after the sleep: a shutdown begun meanwhile deletes the running key in its cleanup, and
+            # setting it again here would refuse every replacement worker for the key's hour.
+            if self._shutdown_requested:
+                break
             redis_client.set(f"token_keeper:running:{self.machine_id}", "1", ex=3600)
             # Check for stuck instances on every health loop iteration
             self._check_stuck_instances()
@@ -506,6 +540,12 @@ class TokenKeeper:
     # Job Assignment & Handling
 
     def _job_worker_loop(self):
+        # Counted for the drain from start to exit, which covers the poll and the moment between taking a job and
+        # starting it, and workers a lock-error restart leaves outside `_job_workers`.
+        with self._drain.worker_loop():
+            self._run_jobs()
+
+    def _run_jobs(self):
         while not self._shutdown_requested:
             profile_id = None
             queue_name = None
@@ -513,14 +553,24 @@ class TokenKeeper:
             job_type = None
             args = None
             requeued = False
+            tracked = False
             try:
-                queue_b, job_json = redis_client.brpop(['orchestrator_jobs', 'high_priority_jobs', 'medium_priority_jobs', 'low_priority_jobs', 'bulk_priority_jobs'])
+                popped = redis_client.brpop(JOB_QUEUES, timeout=JOB_POLL_SECONDS)
+                if popped is None:
+                    continue
+                queue_b, job_json = popped
                 queue_name = queue_b.decode()[:-5] # remove '_jobs'
                 job_data = json.loads(job_json)
                 job_type = job_data['job_type']
                 args = job_data['args']
                 profile_id = job_data['profile_id']
                 job_start = time.time()
+                if not self._drain.start(job_type, args, profile_id, queue_name):
+                    # Taken as the drain began: back where the next worker reads first, untouched, and uncounted.
+                    redis_client.rpush(queue_b, job_json)
+                    requeued = True
+                    break
+                tracked = True
                 logger.info(f"[profile {profile_id}] {job_type} START queue={queue_name}")
 
                 if job_type == 'sync_profile_data':
@@ -579,12 +629,22 @@ class TokenKeeper:
                     )
                     self._record_db_lock_error()
                     time.sleep(delay)
-                    if job_type and args is not None and profile_id and queue_name:
-                        PSNManager.assign_job(
-                            job_type, args=args, profile_id=profile_id,
-                            priority_override=queue_name, skip_counter=True
-                        )
-                        requeued = True
+                    # A drain that hit its deadline during the sleep has re-queued this job already. Claim it back
+                    # first, or two copies would owe one count; settled here, so the finally does not claim again.
+                    owned = self._drain.claim() if tracked else None
+                    tracked = False
+                    try:
+                        if owned is False:
+                            requeued = True     # the drain's copy owes the count
+                        elif job_type and args is not None and profile_id and queue_name:
+                            PSNManager.assign_job(
+                                job_type, args=args, profile_id=profile_id,
+                                priority_override=queue_name, skip_counter=True
+                            )
+                            requeued = True
+                    finally:
+                        if owned:
+                            self._drain.release()
 
                     # Block until DB is back before popping more jobs
                     if is_connection_error:
@@ -620,8 +680,16 @@ class TokenKeeper:
                 # Reset any instances stuck in busy state for too long
                 self._check_stuck_instances()
             finally:
-                if profile_id and queue_name not in ('high_priority', 'orchestrator') and not requeued:
-                    self._complete_job(profile_id, queue_name)
+                # Claimed back from the drain to be counted here. False means the drain re-queued it at its
+                # deadline, and counting it here would count it twice.
+                owned = tracked and self._drain.claim()
+                try:
+                    if (profile_id and queue_name not in ('high_priority', 'orchestrator') and not requeued
+                            and (owned or not tracked)):
+                        self._complete_job(profile_id, queue_name)
+                finally:
+                    if owned:
+                        self._drain.release()
                 # Django's CONN_MAX_AGE (600s) handles stale connection recycling
                 # automatically. Avoid closing here: each close() forces a new
                 # TCP+TLS handshake on the next query, which is expensive at
@@ -1763,7 +1831,7 @@ class TokenKeeper:
         # Health-check re-queuing can dispatch multiple high_priority jobs
         # for games sharing a concept, causing AB/BA deadlocks via
         # ShovelwareDetectionService's concept-sibling updates.
-        lock_key = f"sync_trophies_lock:{np_communication_id}"
+        lock_key = sync_trophies_lock_key(np_communication_id)
         acquired = redis_client.set(lock_key, f"{profile_id}", nx=True, ex=120)
         if not acquired:
             logger.info(
