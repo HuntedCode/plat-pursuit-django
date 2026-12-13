@@ -260,21 +260,22 @@ def _drop(drops, keeps):
         for pk, fields in rows.items():
             apps.get_model(label)._base_manager.filter(pk=pk).update(**fields)
 
-    entries = drops.get(LIST_ITEM, [])
-    gaps = list(GameListItem._base_manager.filter(pk__in=entries).values_list('game_list_id', 'position'))
+    # A list holds a concept once, so each of these lists loses exactly one entry: close that one gap (positions are
+    # dense by contract), then recount. One statement each for all the lists: this runs inside sync, under the locks.
+    going = GameListItem._base_manager.filter(pk__in=drops.get(LIST_ITEM, []))
+    lists = list(going.values_list('game_list_id', flat=True))
+    if lists:
+        GameListItem._base_manager.filter(
+            game_list__in=lists, position__gt=Subquery(going.filter(game_list=OuterRef('game_list')).values('position')),
+        ).update(position=F('position') - 1)
+
     for label, pks in drops.items():
         apps.get_model(label)._base_manager.filter(pk__in=pks).delete()
 
-    # A list holds a concept once, so each of these lists lost exactly one entry: close that one gap (positions are
-    # dense by contract), then recount them all in one statement. Never row by row: this runs inside sync.
-    for game_list_id, gap in gaps:
-        GameListItem._base_manager.filter(game_list_id=game_list_id, position__gt=gap).update(
-            position=F('position') - 1)
-    if gaps:
+    if lists:
         count = (GameListItem._base_manager.filter(game_list=OuterRef('pk')).order_by()
                  .values('game_list').annotate(c=Count('pk')).values('c'))
-        GameList._base_manager.filter(pk__in=[game_list_id for game_list_id, _ in gaps]).update(
-            game_count=Coalesce(Subquery(count), 0))
+        GameList._base_manager.filter(pk__in=lists).update(game_count=Coalesce(Subquery(count), 0))
 
 
 # --- the checks ----------------------------------------------------------------------------------------------------

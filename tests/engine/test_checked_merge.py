@@ -326,6 +326,28 @@ def test_a_collection_entry_is_dropped_without_losing_a_note(kept_note, doomed_n
     assert sorted(game_list.items.values_list('position', flat=True)) == [0, 1]
 
 
+def test_every_list_that_loses_an_entry_closes_its_own_gap():
+    """One statement for all of them, so each list must be repaired by its own gap and no other's."""
+    survivor, doomed = ConceptFactory(), ConceptFactory()
+    fillers = [ConceptFactory() for _ in range(3)]
+    orders = [[doomed, *fillers, survivor], [survivor, fillers[0], doomed, fillers[1]], [fillers[0], survivor, doomed]]
+    lists = []
+    for order in orders:
+        game_list = GameList.objects.create(owner=ProfileFactory(), name='Backlog', game_count=len(order))
+        for position, concept in enumerate(order):
+            GameListItem.objects.create(game_list=game_list, concept=concept, position=position)
+        lists.append(game_list)
+
+    assert _merge(survivor, doomed)
+
+    for game_list, order in zip(lists, orders):
+        left = [concept.pk for concept in order if concept is not doomed]
+        assert list(game_list.items.order_by('position').values_list('concept_id', 'position')) == [
+            (pk, position) for position, pk in enumerate(left)]
+        game_list.refresh_from_db()
+        assert game_list.game_count == len(left)
+
+
 def test_two_different_notes_refuse():
     survivor, doomed = ConceptFactory(), ConceptFactory()
     _, _, duplicate = _list_with_both(survivor, doomed, 'Mine', 'Other')
