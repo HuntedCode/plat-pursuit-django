@@ -711,8 +711,7 @@ class SubscriptionService:
             return False
 
         # Find a premium-granting subscription. `trialing` counts: Stripe grants access during a
-        # trial, and before this it fell through EVERY branch below into deactivate_subscription
-        # -- the audit command's repoint arm handed trialing rescues straight to that cliff.
+        # trial, and before this it fell through EVERY branch below into deactivate_subscription.
         active_sub = Subscription.objects.filter(
             customer__id=user.stripe_customer_id,
             stripe_data__status__in=['active', 'trialing']

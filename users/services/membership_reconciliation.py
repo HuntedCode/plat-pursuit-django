@@ -4,9 +4,10 @@ It looks in both directions: premium nobody pays for, and payments that give nob
 messages no member and cancels nothing. What to do about a finding is a person's decision.
 
 Two rules shape it:
-  - AN INCOMPLETE ANSWER IS NEVER A CLEAN ONE. Whatever could not be read is named in `Report.problems`. From
-    then on nobody is called unpaid: what is missing could be the very payment that covers them, through a
-    provider or a customer we have no record of. Anyone not shown to be paying is counted as not checked.
+  - AN INCOMPLETE ANSWER IS NEVER A CLEAN ONE. Whatever could not be read is named in `Report.problems`. If a
+    list or a subscription is missing, nobody is called unpaid: it could be the very payment that covers them,
+    through a link we have no record of. Anyone not shown to be paying is counted as not checked. One member's
+    unreadable invoices say nothing about anybody else, so then it is only that member.
   - NOTHING PERSONAL COMES OUT. Findings carry our internal user id, a status and dates. Never an email, a name
     or a provider's id, because this output is mailed and logged.
 
@@ -360,7 +361,7 @@ def _report_links(member, live_stripe, live_paypal, report):
         report.add('shared_link', member.id)
     if member.premium and live:
         paying_through = {name for name, subs in (('stripe', live_stripe), ('paypal', live_paypal)) if subs}
-        if member.provider not in paying_through and (member.provider or not member.gifted):
+        if member.provider not in paying_through:
             report.add('wrong_provider', member.id,
                        f"recorded {member.provider or 'none'}, paying through {' and '.join(sorted(paying_through))}")
     customers = {s['customer'].get('id') if isinstance(s.get('customer'), dict) else s.get('customer')

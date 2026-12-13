@@ -292,7 +292,8 @@ Premium with no `subscription_provider` was given by us. **No provider event can
 - **If that member also pays**, the paid tier is used while they pay. When it ends they return to the gifted tier
   and are not told that their membership ended.
 - **An unmarked gift is just as safe.** If its owner starts paying, the gift is recorded at that moment.
-- **To end a gift:** clear *Gifted tier* and *Premium tier*. The staff "force deactivate" action refuses while the mark is set.
+- **To end a gift:** clear *Gifted tier* in the admin, then use the staff "force deactivate" action, which refuses
+  while the mark is set. Do not clear *Premium tier* by hand: that leaves the member's Discord role in place.
 - **A gift earns no tenure.** It opens no `SubscriptionPeriod`.
 
 ### The Access Rule
@@ -311,9 +312,9 @@ Premium with no `subscription_provider` was given by us. **No provider event can
 
 - It asks Stripe and PayPal directly. The local dj-stripe copy is compared with Stripe, never believed.
 - It names members by internal user id only. No emails, names or provider ids, because it is mailed and logged.
-- **INCOMPLETE** means something could not be read, and the command exits with an error. Nobody is called unpaid in
-  an incomplete report, because what is missing could be the payment that covers them. Anyone not shown to be paying
-  is counted as not checked. Do not act on it.
+- **INCOMPLETE** means something could not be read, and the command exits with an error. Do not act on it. If a
+  list or a subscription is missing, nobody is called unpaid, because it could be the payment that covers them:
+  anyone not shown to be paying is counted as not checked. If one member's invoices are missing, only that member is.
 - **Gifts** counts members we gave premium, including gifts recorded automatically. If it is higher than the number
   you gave, look at who is marked in the admin.
 - PayPal does not document how its subscription list is filtered. The report checks the list against the

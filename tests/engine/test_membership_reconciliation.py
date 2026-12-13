@@ -283,6 +283,19 @@ def test_an_invoice_that_was_cut_short_is_reported_even_without_premium(provider
     assert kinds(report(), user) == ['unknown']
 
 
+def test_a_missing_date_is_never_read_as_over(providers):
+    on_stripe = member(tier=None, stripe_customer_id='cus_a')
+    copy_of('sub_a', 'cus_a', 'canceled')
+    providers.stripe('sub_a', 'cus_a', 'canceled', paid_until=9, items={'object': 'list', 'data': [{'id': 'si_1'}]})
+    on_paypal = member(tier=None, paypal_subscription_id='I-A')
+    providers.paypal_sub('I-A', 'CANCELLED')
+    providers.paypal['I-A']['billing_info'] = {'last_payment': {'time': 'unreadable'}}
+
+    result = report()
+
+    assert kinds(result, on_stripe) == ['paid_without_premium'] and kinds(result, on_paypal) == ['unknown']
+
+
 def test_a_live_subscription_with_no_member_is_reported(providers):
     providers.stripe('sub_a', 'cus_nobody')
     providers.stripe('sub_b', 'cus_nobody', 'canceled')
@@ -398,6 +411,14 @@ def test_a_gifted_member_whose_higher_paid_tier_ran_out_is_reported(providers):
     result = report()
 
     assert kinds(result, user) == ['no_longer_paid'] and result.counts['gifts'] == 0
+
+
+def test_a_gifted_member_who_also_pays_without_our_knowing_is_reported(providers):
+    user = member(gifted_tier='backer', stripe_customer_id='cus_a')
+    copy_of('sub_a', 'cus_a')
+    providers.stripe('sub_a', 'cus_a')
+
+    assert kinds(report(), user) == ['wrong_provider']
 
 
 def test_an_unmarked_gift_is_unclassified_even_with_an_old_ended_subscription(providers):
