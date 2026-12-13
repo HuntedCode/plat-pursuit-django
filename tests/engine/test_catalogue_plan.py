@@ -731,10 +731,10 @@ def test_a_review_without_a_family_cannot_be_approved(igdb):
 
 
 def test_a_different_trophy_list_is_refused_before_the_target_is_touched(igdb):
-    # The review proposes version 103, and the concept stands for 102: refreshing it first would have re-described it.
+    # The concept has no match yet: refreshing it first would have described it as the refused review's version.
     igdb.add(102, 'Echo Valley')
     igdb.add(103, 'Echo Valley Remastered', version_parent={'id': 102})
-    target = _anchored(102)
+    target = ConceptFactory(concept_id='102')
     _game(target)
     game = _game(ConceptFactory(), defined_trophies={'platinum': 1, 'bronze': 40})
     review = _review(game, 102, 103, target)
@@ -743,7 +743,7 @@ def test_a_different_trophy_list_is_refused_before_the_target_is_touched(igdb):
         join_review_service.approve(review, UserFactory())
 
     assert refused.value.flags == ['trophy_count_mismatch']
-    assert IGDBMatch.objects.get(concept=target).igdb_id == 102
+    assert not IGDBMatch.objects.filter(concept=target).exists()
     review.refresh_from_db()
     assert review.status == 'pending'
 
@@ -770,6 +770,22 @@ def test_a_review_merged_onto_another_version_is_refused_until_its_concept_is_cl
     join_review_service.approve(review, UserFactory())
     assert Concept.objects.get(pk=_concept_of(game)[0]).concept_id == '107'
     assert _concept_of(settled) == [original.pk] and IGDBMatch.objects.get(concept=original).igdb_id == 106
+
+
+@pytest.mark.parametrize('why', ['IGDB removed the entry', 'the trophy lists differ too'])
+def test_another_versions_concept_is_refused_for_that_reason_whatever_else_is_wrong(igdb, why):
+    """Staff must be told to clear the concept, not be offered a separate one, and never get the game joined."""
+    igdb.add(108, 'Echo Valley')
+    lists_differ = why == 'the trophy lists differ too'
+    if lists_differ:
+        igdb.add(109, 'Echo Valley Remastered', version_parent={'id': 108})
+    target = _anchored(108)
+    _game(target)
+    game = _game(ConceptFactory(), **({'defined_trophies': {'platinum': 1, 'bronze': 40}} if lists_differ else {}))
+
+    with pytest.raises(ValueError, match='stands for IGDB 108, and this review is about 109'):
+        join_review_service.approve(_review(game, 108, 109, target), UserFactory())
+    assert _concept_of(game) == [game.concept_id]
 
 
 def test_a_proposed_concept_that_changed_family_is_refused(igdb):

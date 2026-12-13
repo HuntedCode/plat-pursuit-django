@@ -117,6 +117,15 @@ def approve(review, user):
             _check_family(target, canonical_id)
             family_checked.add(target.pk)
 
+        match = getattr(target, 'igdb_match', None)
+        stands_for = match.igdb_id if match else None
+        raw_id = current.proposed_raw_igdb_id or stands_for or canonical_id
+        if stands_for and stands_for != raw_id:
+            # Before the trophy lists: that refusal suggests a separate concept, which is not the way out of this one.
+            raise ValueError(
+                f'Concept {target.concept_id!r} stands for IGDB {stands_for}, and this review is about {raw_id}. '
+                f'Clear its proposed concept and approve again to use the right one, or move the game by hand.')
+
         plan = Plan()
         plan.details = {'review': current, 'target': target}
         reference = next((game for game in plan.games_of(target) if game.pk != current.game_id), None)
@@ -125,13 +134,7 @@ def approve(review, user):
             if flags:
                 raise TrophyMismatch(flags)
         # Only now: a join refused above must not leave the target described as this review's version.
-        match = getattr(target, 'igdb_match', None)
-        raw_id = current.proposed_raw_igdb_id or (match.igdb_id if match else None) or canonical_id
         if raw(raw_id):     # an entry IGDB has since removed: join the concept as it is
-            if match and match.igdb_id and match.igdb_id != raw_id:
-                raise ValueError(
-                    f'Concept {target.concept_id!r} stands for IGDB {match.igdb_id}, and this review is about {raw_id}. '
-                    f'Clear its proposed concept and approve again to use the right one.')
             preparer.refresh(target, raw(raw_id))
             plan.expect_match(target, raw_id)
         plan.move(current.game, target)

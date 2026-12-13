@@ -489,7 +489,15 @@ Judged by the server's error code, in `trophies/util_modules/db_errors.py`. The 
 
 A failed move marks the game `concept_stale`, so the next sync looks its concept up again. A move refused because both concepts hold content does not: it would be refused every time until staff resolve it.
 
-A title sync that was given up changed nothing, so what queued it is still true: the game has no concept, its title ID is not on its concept, or it is still `concept_stale`. A game with no concept is placed by the same sync's `sync_complete`. The others are queued again the next time a hunter's sync reads that title's play stats, which for a hunter already synced means after they play it again. To find them, search the logs for `given up`, and for the `merge attempt failed` lines before it, which name the two concepts.
+A title sync saves as it goes, so one that was given up may have saved part of its work. The move itself is all or nothing. What is left depends on how far it got:
+
+| Last try stopped | Left | Picked up by |
+|---|---|---|
+| Before or during the move, game without a concept | No concept | The same sync's `sync_complete`, which places it |
+| Before or during the move, game on a concept | The game where it was, perhaps a new PSN concept with no games | `sync_title_id`, queued again: the game is still on a `PP_` stub, still `concept_stale`, or its title ID is still not on its concept |
+| After the move | The game in its new place, perhaps without its title ID on the concept or its regions rebuilt | `sync_title_id` as above if the title ID is missing; the nightly region jobs for the rest |
+
+It is queued again when a hunter's sync next reads that title's play stats. For a hunter already synced, that means after they play it again. To find one, search the logs for `given up`, which names the title ID and the game. If the session was lost in a merge, the `merge attempt failed` lines before it name the two concepts.
 
 ### DB Connection Management
 
