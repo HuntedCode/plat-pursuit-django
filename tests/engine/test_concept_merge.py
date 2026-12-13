@@ -22,6 +22,7 @@ from tests.factories import (
     IGDBMatchFactory, ProfileFactory, ReviewFactory, StageFactory, UserConceptRatingFactory,
 )
 from trophies.catalogue_guard import UnguardedDeleteError, deletion_allowed
+from trophies.management.commands import seed_career_demo
 from trophies.models import (
     Checklist, Concept, ConceptTrophyGroup, Contract, ContractBundle, FeaturedGuide, Game, GameFamily, IGDBMatch,
     Roadmap, RoadmapStep, UserConceptRating,
@@ -31,6 +32,7 @@ from trophies.services.concept_merge import (
     REGISTRY, DeletionRefused, Exemption, concept_deletion_blockers, exempt_delete, guarded_delete,
     trophy_group_deletion_blockers,
 )
+from trophies.util_modules.constants import DEMO_NP
 
 pytestmark = pytest.mark.django_db
 
@@ -669,3 +671,12 @@ def test_the_admin_form_saves_a_game_whose_concept_is_not_touched(game_form):
     game_form(game, title_name='Renamed')
     game.refresh_from_db()
     assert (game.title_name, game.concept_id) == ('Renamed', home)
+
+
+def test_the_demo_seed_can_clear_several_concepts_with_trophy_groups():
+    """All in one transaction, so the second concept may not be locked after the first one's trophy groups."""
+    demos = [ConceptFactory(concept_id=f'{DEMO_NP}{n}') for n in range(3)]
+    for demo in demos:
+        ConceptTrophyGroupFactory(concept=demo)
+    seed_career_demo.Command()._reset(ProfileFactory())
+    assert not Concept.objects.filter(pk__in=[demo.pk for demo in demos]).exists()

@@ -23,6 +23,10 @@ else opened within it. Postgres releases the row locks taken inside a savepoint 
 a lock taken in one could be lost without the ledger knowing. When an `operation()` itself rolls back, the ledger
 forgets what it took. Nested `operation()` blocks share one ledger, which lives until the transaction ends.
 
+A caller may still run a whole operation inside a savepoint of its own. Once that savepoint has ended the ledger
+cannot know whether it rolled back, so it forgets the rows taken in it: asked for again, they are really locked again.
+The price is that the order is then only checked against what is still remembered.
+
 `locks_held()` tells other code (the IGDB client) that this connection holds catalogue locks, so it can refuse to
 make a network call while other workers wait on them.
 """
@@ -54,7 +58,9 @@ class LockOrderError(RuntimeError):
 
 @dataclass
 class _Frame:
-    depth: int                  # len(connection.savepoint_ids) inside this operation's atomic block
+    outside: tuple              # the savepoints open around this operation's atomic block
+    depth: int                  # len(connection.savepoint_ids) inside it
+    nested_savepoint: bool      # whether someone's savepoint lies between it and an operation around it
     outermost: bool             # whether its atomic block began the transaction
     taken: list = field(default_factory=list)
 
@@ -64,9 +70,17 @@ class _Ledger:
     root: tuple                 # what began the transaction (`_root_block`)
     xid: str | None = None      # the transaction the held rows belong to, recorded at the first lock
     held: dict = field(default_factory=dict)    # (label, pk) -> (rank, mode)
+    within: dict = field(default_factory=dict)  # (label, pk) -> the savepoints the lock was taken in
+    timed_within: tuple | None = None           # the savepoints `transaction_timeout` was set in
     ranks: dict = field(default_factory=dict)   # label -> rank, so one table is always taken at one rank
     frames: list = field(default_factory=list)
     high: tuple | None = None   # (rank, pk) of the highest row held
+
+    def forget(self, keys):
+        for key in keys:
+            self.held.pop(key, None)
+            self.within.pop(key, None)
+        self.recompute_high()
 
     def recompute_high(self):
         self.high = max(((rank, pk) for (_, pk), (rank, _) in self.held.items()), default=None)
@@ -106,6 +120,11 @@ def _set_transaction_timeout():
         cursor.execute("SELECT set_config('transaction_timeout', %s, true)", [f'{int(seconds)}s'])
 
 
+def _still_open(savepoints):
+    """Whether none of these savepoints has ended. Django never reuses a savepoint's name within a connection."""
+    return tuple(connection.savepoint_ids[:len(savepoints)]) == savepoints
+
+
 def _continues(ledger):
     """Whether `ledger` still describes the current transaction. The same block can begin several transactions in turn
     (an `@atomic` function reuses one), so the transaction id decides whenever rows are held."""
@@ -127,12 +146,20 @@ def operation(*, joins_transaction=False):
     outermost = _root_block() is None
     if outermost and joins_transaction:
         raise LockOrderError('these locks must be taken inside the transaction they protect')
+    outside = tuple(connection.savepoint_ids)
     with transaction.atomic():
         ledger = _ledger()
         if not _continues(ledger):
             ledger = connection._catalogue_ledger = _Ledger(root=_root_block())
+        ledger.forget([key for key, savepoints in ledger.within.items() if not _still_open(savepoints)])
+        if ledger.timed_within is None or not _still_open(ledger.timed_within):
             _set_transaction_timeout()
-        frame = _Frame(depth=len(connection.savepoint_ids), outermost=outermost)
+            ledger.timed_within = outside
+        around = ledger.frames[-1] if ledger.frames else None
+        frame = _Frame(
+            outside=outside, depth=len(connection.savepoint_ids), outermost=outermost,
+            nested_savepoint=around is not None and (around.nested_savepoint or len(outside) != around.depth),
+        )
         ledger.frames.append(frame)
         try:
             yield
@@ -147,7 +174,10 @@ def operation(*, joins_transaction=False):
             if outermost:
                 connection._catalogue_ledger = None    # the transaction ends with this block
             elif ledger.frames:
+                # This block's savepoint is released, and its locks now belong to the one around it.
                 ledger.frames[-1].taken.extend(frame.taken)
+                for key in frame.taken:
+                    ledger.within[key] = ledger.frames[-1].outside
 
 
 def _forget(ledger, frame):
@@ -156,9 +186,7 @@ def _forget(ledger, frame):
     if frame.outermost:
         connection._catalogue_ledger = None
         return
-    for key in frame.taken:
-        ledger.held.pop(key, None)
-    ledger.recompute_high()
+    ledger.forget(frame.taken)
 
 
 def lock(model, pks, *, rank, mode=UPDATE):
@@ -190,6 +218,8 @@ def lock(model, pks, *, rank, mode=UPDATE):
             held.add(pk)
     if not new:
         return held
+    if frame.nested_savepoint:
+        raise LockOrderError(f'{label} locked by an operation inside a nested savepoint')
     if ledger.high is not None and (rank, new[0]) < ledger.high:
         raise LockOrderError(f'{label} pk={new[0]} at rank {rank} is below a lock already held ({ledger.high})')
 
@@ -205,6 +235,7 @@ def lock(model, pks, *, rank, mode=UPDATE):
         locked = [row[0] for row in cursor.fetchall()]
     for pk in locked:
         ledger.held[(label, pk)] = (rank, mode)
+        ledger.within[(label, pk)] = frame.outside
         frame.taken.append((label, pk))
     if locked:
         ledger.high = max(ledger.high, (rank, locked[-1])) if ledger.high else (rank, locked[-1])
@@ -224,11 +255,14 @@ def lock_advisory(key):
     entry = ('advisory', key)
     if entry in ledger.held:
         return
+    if frame.nested_savepoint:
+        raise LockOrderError('advisory lock taken by an operation inside a nested savepoint')
     if ledger.high is not None and ((SPLIT,), key) < ledger.high:
         raise LockOrderError(f'advisory lock {key} taken below a lock already held ({ledger.high})')
     with connection.cursor() as cursor:
         cursor.execute('SELECT pg_advisory_xact_lock(%s)', [key])
     ledger.held[entry] = ((SPLIT,), UPDATE)
+    ledger.within[entry] = frame.outside
     frame.taken.append(entry)
     ledger.high = max(ledger.high, ((SPLIT,), key)) if ledger.high else ((SPLIT,), key)
     if ledger.xid is None:

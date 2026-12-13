@@ -413,8 +413,8 @@ _DB_TIMEOUT_OPTIONS = (
     f'-c statement_timeout={DB_STATEMENT_TIMEOUT_MS} -c lock_timeout={DB_LOCK_TIMEOUT_MS}'
 )
 
-# The most a catalogue operation (a concept merge, a game's reassignment) may keep its transaction open once it takes
-# its first lock (trophies/services/catalogue_locks.py). The timeouts above bound one statement each; this bounds them
+# The longest a transaction may stay open once a catalogue operation (a concept merge, a game's reassignment) begins in
+# it (trophies/services/catalogue_locks.py). The timeouts above bound one statement each; this bounds them
 # all together. PostgreSQL ends the whole session when it fires, so the caller sees a lost connection.
 CATALOGUE_TRANSACTION_TIMEOUT_SECONDS = 120
 

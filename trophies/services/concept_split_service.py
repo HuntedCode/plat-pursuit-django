@@ -15,17 +15,21 @@ Algorithm is deliberately narrow:
     which the Phase 2 matcher resolves against its own IGDB entry.
 
 Reverse-merge undoes a split by moving child Games back onto the parent.
-`game.add_concept()` automatically triggers `parent.absorb(child)` + child
-deletion once a child becomes empty, so accumulated data on children
+Each child left empty is merged into it, so accumulated data on children
 (ratings, reviews, etc. from after the split) migrates back to the parent.
+
+Both move every Game in one transaction, all or nothing, with all the
+catalogue locks taken first (`checked_merge`, `catalogue_locks`). IGDB is
+only asked once that transaction is over.
 """
 
 import logging
 
-from django.db import transaction
 from django.utils import timezone
 
-from trophies.models import Concept, ConceptSplitEvent
+from trophies.models import Concept, ConceptSplitEvent, Game, IGDBMatch
+from trophies.services.catalogue_locks import CONCEPT, GAME, lock, operation
+from trophies.services.checked_merge import Plan, apply_plan
 from trophies.util_modules.constants import PLATFORM_PRIORITY_ORDER
 
 
@@ -110,35 +114,45 @@ def split_compilation(*, concept, user=None):
     Returns:
         ConceptSplitEvent
     """
-    games = list(concept.games.all().order_by('id'))
-    if len(games) < 2:
-        raise ConceptSplitError(
-            f'Concept {concept.concept_id} has {len(games)} Game(s) — need 2+ to split.'
-        )
-    locked = [g for g in games if g.concept_lock]
-    if locked:
-        names = ', '.join(f'{g.title_name} ({g.np_communication_id})' for g in locked)
-        raise ConceptSplitError(
-            f'Cannot split {concept.concept_id}: the following Games are locked '
-            f'(concept_lock=True) and would refuse reassignment: {names}'
-        )
-
-    match = getattr(concept, 'igdb_match', None)
-    original_title = concept.unified_title or ''
-    original_igdb_id = match.igdb_id if match else None
-    original_igdb_name = match.igdb_name if match else ''
-
-    kept_game = _pick_kept_game(games)
-    other_games = [g for g in games if g.id != kept_game.id]
-
-    logger.info(
-        f'Splitting compilation {concept.concept_id} "{original_title}": '
-        f'keeping game {kept_game.id} "{kept_game.title_name}", '
-        f'spinning off {len(other_games)} child concept(s)'
-    )
-
+    planned = set(concept.games.values_list('pk', flat=True))
     children = []
-    with transaction.atomic():
+    with operation():
+        lock(Game, planned, rank=(GAME,))
+        if not lock(Concept, [concept.pk], rank=(CONCEPT,)):
+            raise ConceptSplitError(f'Concept {concept.concept_id} no longer exists.')
+        # Judged under the locks: no game can join or leave the concept from here on.
+        concept.refresh_from_db()
+        games = list(concept.games.all().order_by('id'))
+        if {g.pk for g in games} != planned:
+            raise ConceptSplitError(
+                f'The Games of {concept.concept_id} changed while the split was starting. Run it again.'
+            )
+        if len(games) < 2:
+            raise ConceptSplitError(
+                f'Concept {concept.concept_id} has {len(games)} Game(s) — need 2+ to split.'
+            )
+        locked = [g for g in games if g.concept_lock]
+        if locked:
+            names = ', '.join(f'{g.title_name} ({g.np_communication_id})' for g in locked)
+            raise ConceptSplitError(
+                f'Cannot split {concept.concept_id}: the following Games are locked '
+                f'(concept_lock=True) and would refuse reassignment: {names}'
+            )
+
+        match = getattr(concept, 'igdb_match', None)
+        original_title = concept.unified_title or ''
+        original_igdb_id = match.igdb_id if match else None
+        original_igdb_name = match.igdb_name if match else ''
+
+        kept_game = _pick_kept_game(games)
+        other_games = [g for g in games if g.id != kept_game.id]
+
+        logger.info(
+            f'Splitting compilation {concept.concept_id} "{original_title}": '
+            f'keeping game {kept_game.id} "{kept_game.title_name}", '
+            f'spinning off {len(other_games)} child concept(s)'
+        )
+
         # Delete the compilation-era match so the parent can re-match against
         # the kept Game's IGDB entry cleanly.
         if match:
@@ -200,58 +214,45 @@ def reverse_split(*, event, user=None):
             'Parent concept is gone (likely deleted). Cannot reverse this split.'
         )
 
-    children = list(event.child_concepts.all())
-    if not children:
-        raise ConceptSplitError(
-            'No child concepts remain to merge back. '
-            'Marking reversed without any Game moves.'
-        )
+    if not event.child_concepts.exists():
+        raise ConceptSplitError('No child concepts remain to merge back.')
 
-    # Locked games anywhere in the children block a reverse-merge for the same
-    # reason they block a forward split: add_concept silently bails on locked
-    # games, which would leave a partial undo.
-    locked = [
-        g for child in children
-        for g in child.games.all()
-        if g.concept_lock
-    ]
-    if locked:
-        names = ', '.join(f'{g.title_name} ({g.np_communication_id})' for g in locked)
-        raise ConceptSplitError(
-            f'Cannot reverse: the following child Games are locked '
-            f'(concept_lock=True): {names}'
-        )
+    def make_plan():
+        plan = Plan()
+        children = [(child, plan.games_of(child)) for child in event.child_concepts.order_by('pk')]
+        # A locked Game blocks a reverse-merge for the same reason it blocks a forward split: undoing
+        # only the others would leave half a compilation.
+        locked = [g for _, games in children for g in games if g.concept_lock]
+        if locked:
+            names = ', '.join(f'{g.title_name} ({g.np_communication_id})' for g in locked)
+            raise ConceptSplitError(
+                f'Cannot reverse: the following child Games are locked '
+                f'(concept_lock=True): {names}'
+            )
+        for _, games in children:
+            for game in games:
+                plan.move(game, parent)
+        return plan
 
-    logger.info(
-        f'Reversing split {event.pk}: merging {len(children)} child concept(s) '
-        f'back into parent {parent.concept_id}'
-    )
+    def record(plan):
+        # The original title, so the enrichment below searches for the bundle and not for the kept
+        # Game whose name the split left behind.
+        if event.parent_original_title:
+            parent.unified_title = event.parent_original_title
+            parent.save(update_fields=['unified_title'])
+        # The parent may have inherited a child's IGDBMatch. It points at a single game, not the
+        # bundle: delete it, and enrich again from the restored title.
+        IGDBMatch.objects.filter(concept=parent).delete()
+        parent.refresh_from_db()
 
-    with transaction.atomic():
-        # Restore title BEFORE the merge so parent's subsequent enrichment
-        # search hits the original bundle name, not the kept-Game name that
-        # the split left behind.
-        parent.unified_title = event.parent_original_title or parent.unified_title
-        parent.save(update_fields=['unified_title'])
+        # Conditional, so of two staff reversing the same split only one succeeds.
+        if not ConceptSplitEvent.objects.filter(pk=event.pk, is_reversed=False).update(
+                is_reversed=True, reversed_at=timezone.now(), reversed_by=user):
+            raise ConceptSplitError('This split has already been reversed.')
 
-        for child in children:
-            for game in list(child.games.all()):
-                game.add_concept(parent, source='admin')
-            # add_concept auto-triggers parent.absorb(child) + child.delete()
-            # once the child becomes empty, so no explicit cleanup here.
-
-        # After all absorbs, parent may have inherited a child's IGDBMatch
-        # (absorb copies the match over when the target lacks one). That match
-        # points at a single game, not the bundle — delete it and re-enrich
-        # against the restored original title.
-        match = getattr(parent, 'igdb_match', None)
-        if match:
-            match.delete()
-
-        event.is_reversed = True
-        event.reversed_at = timezone.now()
-        event.reversed_by = user
-        event.save(update_fields=['is_reversed', 'reversed_at', 'reversed_by'])
+    logger.info(f'Reversing split {event.pk}: merging its child concepts back into parent {parent.concept_id}')
+    apply_plan(make_plan, source='admin', record=record)
+    event.refresh_from_db()
 
     from trophies.services.igdb_service import IGDBService
     try:

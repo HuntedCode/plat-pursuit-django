@@ -13,6 +13,7 @@ from django.utils import timezone
 from django.utils.html import format_html, format_html_join
 from datetime import timedelta
 from .models import SHOVELWARE_FLAGGED_STATUSES, Profile, Game, Trophy, EarnedTrophy, ProfileGame, APIAuditLog, FeaturedGame, FeaturedProfile, Concept, TitleID, TrophyGroup, ConceptTrophyGroup, UserTrophySelection, UserConceptRating, BlurbReport, FeaturedGuide, Stage, ConceptBundle, DeveloperReputation, Title, UserTitle, Comment, CommentVote, CommentReport, ModerationLog, BannedWord, ProfileGamification, StatType, StageStatValue, MonthlyRecap, GameList, GameListItem, GameListLike, GameFamily, Review, ReviewVote, ReviewReply, ReviewReport, ReviewModerationLog, Roadmap, RoadmapStep, RoadmapStepTrophy, TrophyGuide, RoadmapEditLock, RoadmapRevision, RoadmapNote, RoadmapNoteRead, Company, ConceptCompany, IGDBMatch, ConceptJoinReview, RematchSuggestion, ConceptSplitEvent, GameFlag, Genre, ConceptGenre, Theme, ConceptTheme, GameEngine, ConceptEngine, EngineCompany, ScoutAccount, Franchise, ConceptFranchise, Checklist, ChecklistSection, ChecklistItem, ChecklistVote, UserChecklistProgress, ChecklistReport, Job, Contract, ContractBundle, EarnedContract, ContractXPGrant, ProfileJobXP, PlatformGroup, BadgeSeries, GroupBadge, UserGroupBadge, PSNConceptData, PSNRawPayload, PSNTitleObservation, ContractCandidate, ModerationAction
+from .services import join_review_service
 from .services.checked_merge import MergeError
 from .util_modules.db_errors import RETRYABLE_CLASSES, is_transient
 
@@ -3937,17 +3938,6 @@ class ConceptJoinReviewFlagFilter(SimpleListFilter):
         return queryset.filter(flag_reasons__contains=[value])
 
 
-class _TrophyMismatchSkip(Exception):
-    """Raised inside _apply_approval to abort a join when the game's trophy
-    structure diverges from the target Concept's existing game(s). Carries the
-    divergence flags so approve_selected can re-flag the review for resolution
-    via "Approve as separate Concept" instead of silently mis-grouping."""
-
-    def __init__(self, flags):
-        self.flags = list(flags)
-        super().__init__('trophy structure mismatch: ' + ', '.join(self.flags))
-
-
 @admin.register(ConceptJoinReview)
 class ConceptJoinReviewAdmin(admin.ModelAdmin):
     """Staff review queue for Games whose IGDB-anchored placement couldn't be auto-resolved.
@@ -4040,11 +4030,10 @@ class ConceptJoinReviewAdmin(admin.ModelAdmin):
         mismatched = 0
         for review in queryset.filter(status='pending'):
             try:
-                self._apply_approval(review, request.user)
+                join_review_service.approve(review, request.user)
                 approved += 1
-            except _TrophyMismatchSkip as skip:
-                # Re-flag (this write is outside the rolled-back approval txn)
-                # and force the review back to pending so it resurfaces in the
+            except join_review_service.TrophyMismatch as skip:
+                # Nothing moved. Re-flag and force the review back to pending so it resurfaces in the
                 # queue for "Approve as separate Concept". Resetting status +
                 # clearing the resolved_* fields makes this a true re-open even
                 # if the row had somehow been marked resolved — otherwise a
@@ -4087,132 +4076,6 @@ class ConceptJoinReviewAdmin(admin.ModelAdmin):
                 f'Skipped {non_pending} already-resolved review(s).',
             )
 
-    def _apply_approval(self, review, user):
-        """Anchor the Game at its proposed Concept.
-
-        Refreshes target's IGDBMatch with RAW (version-specific) IGDB data so
-        the Concept's metadata reflects the actual version it represents
-        (PS3 original Concept gets PS3 metadata, Remastered Concept gets
-        Remastered metadata). Raw IGDB id source priority:
-          1. review.proposed_raw_igdb_id (set by migration / manual-anchor)
-          2. target.igdb_match.igdb_id (already-anchored Concept)
-          3. review.proposed_canonical_igdb_id (legacy fallback)
-
-        Raises _TrophyMismatchSkip (caught by approve_selected) when the game's
-        trophy structure diverges from a game already in the target Concept, so
-        a bulk-approve can't silently mis-group different games.
-        """
-        from trophies.services.igdb_service import IGDBService
-        from trophies.services.concept_anchor_service import compare_trophy_metrics
-
-        canonical_id = review.proposed_canonical_igdb_id
-        if not canonical_id:
-            raise ValueError('Review has no proposed canonical IGDB id')
-
-        with transaction.atomic():
-            target = review.proposed_concept
-
-            if target is not None:
-                # Verify the proposed Concept is still in the right family.
-                match = getattr(target, 'igdb_match', None)
-                if match and match.igdb_id:
-                    existing_canonical = IGDBService._resolve_canonical_igdb_id(
-                        match.raw_response or {}, match.igdb_id
-                    )
-                    if existing_canonical != canonical_id:
-                        raise ValueError(
-                            f'Proposed Concept {target.concept_id!r} no longer '
-                            f'resolves to canonical {canonical_id} '
-                            f'(resolves to {existing_canonical}). Resolve manually.'
-                        )
-            else:
-                # Legacy path: derive target from canonical. Primary slot.
-                concept_id = str(canonical_id)
-                target = Concept.objects.filter(concept_id=concept_id).first()
-                if target:
-                    match = getattr(target, 'igdb_match', None)
-                    if match and match.igdb_id:
-                        existing_canonical = IGDBService._resolve_canonical_igdb_id(
-                            match.raw_response or {}, match.igdb_id
-                        )
-                        if existing_canonical != canonical_id:
-                            raise ValueError(
-                                f'Concept with concept_id={concept_id!r} exists but its '
-                                f'IGDBMatch resolves to canonical {existing_canonical}, '
-                                f'not {canonical_id}. Manual cleanup needed before this '
-                                f'review can be approved.'
-                            )
-                else:
-                    # Use raw if available, else canonical, for the initial create.
-                    raw_for_create = review.proposed_raw_igdb_id or canonical_id
-                    initial_data = IGDBService.fetch_full_game_data(raw_for_create)
-                    if not initial_data:
-                        raise ValueError(
-                            f'IGDB returned no data for id {raw_for_create}; '
-                            f'cannot anchor this Game.'
-                        )
-                    target = Concept.objects.create(
-                        concept_id=concept_id,
-                        unified_title=initial_data.get('name', ''),
-                    )
-
-            # Determine raw IGDB id for the refresh — prefer the field, fall
-            # back to target's existing match, then to canonical.
-            target_match = getattr(target, 'igdb_match', None)
-            raw_id_for_refresh = (
-                review.proposed_raw_igdb_id
-                or (target_match.igdb_id if target_match and target_match.igdb_id else None)
-                or canonical_id
-            )
-            raw_data = IGDBService.fetch_full_game_data(raw_id_for_refresh)
-            if raw_data:
-                IGDBService.process_match(
-                    target, raw_data, confidence=1.0, method='manual',
-                )
-
-            # Trophy-consistency guard. A Concept groups one game's trophy list
-            # across regions/platforms, so games joining it should share the
-            # same trophy structure. When the target already holds a game
-            # (including one anchored earlier in this same bulk-approve, since
-            # each approval commits in its own transaction), compare against it;
-            # a divergence means these are likely NOT the same game. Abort the
-            # silent join so approve_selected re-flags it for "Approve as
-            # separate Concept". The first game into an empty target has nothing
-            # to compare against and passes — it becomes the reference for the
-            # rest of the batch.
-            reference_game = target.games.exclude(pk=review.game_id).first()
-            if reference_game is not None:
-                trophy_flags = compare_trophy_metrics(
-                    review.game, reference_game
-                )['flag_reasons']
-                if trophy_flags:
-                    raise _TrophyMismatchSkip(trophy_flags)
-
-            review.game.add_concept(target, force=True, source='admin')
-
-            target.anchor_migration_completed_at = timezone.now()
-            target.save(update_fields=['anchor_migration_completed_at'])
-
-            review.status = 'approved'
-            review.resolved_at = timezone.now()
-            review.resolved_by = user
-            review.proposed_concept = target
-            review.save(update_fields=[
-                'status', 'resolved_at', 'resolved_by', 'proposed_concept',
-            ])
-
-    # Flag reasons for which "approve as separate Concept" is the correct
-    # resolution. Other flag reasons (low_match_confidence, identity_title_-
-    # dissimilar, concept_id_collision, etc.) indicate the IGDB match itself
-    # is suspect, in which case creating a sibling would propagate the bad
-    # match. Staff should use the regular Approve / Reject paths there.
-    _SEPARATE_CONCEPT_TROPHY_FLAGS = frozenset({
-        'trophy_count_mismatch',
-        'platinum_status_diverged',
-        'trophy_group_count_diff',
-        'region_split_suspected_japan',
-    })
-
     @admin.action(
         description=(
             'Approve as separate Concept in same family '
@@ -4247,13 +4110,11 @@ class ConceptJoinReviewAdmin(admin.ModelAdmin):
                 # in this same action invocation (fingerprint-cluster merge).
                 continue
             flags = set(review.flag_reasons or [])
-            if not (flags & self._SEPARATE_CONCEPT_TROPHY_FLAGS):
+            if not (flags & join_review_service.TROPHY_FLAGS):
                 wrong_flags += 1
                 continue
             try:
-                cluster_resolved_pks = self._apply_approval_as_separate(
-                    review, request.user,
-                )
+                cluster_resolved_pks = join_review_service.approve_as_separate(review, request.user)
                 approved += 1
                 bulk_resolved += len(cluster_resolved_pks)
                 already_resolved_in_loop.update(cluster_resolved_pks)
@@ -4291,144 +4152,6 @@ class ConceptJoinReviewAdmin(admin.ModelAdmin):
                 request,
                 f'Skipped {non_pending} already-resolved review(s).',
             )
-
-    def _apply_approval_as_separate(self, review, user):
-        """Anchor the Game at a new sibling Concept in the same canonical Family.
-
-        Retries the sibling-Concept create() up to 3 times to absorb the
-        rare race where two admins approve siblings of the same canonical id
-        simultaneously. Each create() runs in its own savepoint so an
-        IntegrityError rolls back just that attempt rather than poisoning
-        the outer transaction.
-
-        After moving the selected review's Game, scans for OTHER pending
-        reviews with the same canonical_id AND the same trophy_fingerprint
-        and bulk-resolves them: their Games join the same sibling, their
-        reviews are marked approved. This handles the
-        "migration flagged Vita-A AND Vita-B against PS4, both should be
-        ONE sibling" case in a single click.
-
-        Returns:
-            set[int]: pks of OTHER reviews that were bulk-resolved by this
-            call (the caller can use these to skip those rows on subsequent
-            iterations of the same action).
-        """
-        from django.db import IntegrityError
-        from trophies.services.concept_anchor_service import (
-            allocate_sibling_concept_id,
-        )
-        from trophies.services.igdb_service import IGDBService
-
-        canonical_id = review.proposed_canonical_igdb_id
-        if not canonical_id:
-            raise ValueError('Review has no proposed canonical IGDB id')
-
-        bulk_resolved_pks = set()
-
-        with transaction.atomic():
-            # Use RAW (version-specific) IGDB data so this sibling represents
-            # the actual version of the game. Fall back to canonical for
-            # legacy reviews that pre-date the proposed_raw_igdb_id field.
-            raw_id = review.proposed_raw_igdb_id or canonical_id
-            raw_data = IGDBService.fetch_full_game_data(raw_id)
-            if not raw_data:
-                raise ValueError(
-                    f'IGDB returned no data for id {raw_id}'
-                )
-
-            # ALWAYS create a new Concept for this approval — the action's
-            # whole point is "make a separate sibling because the existing
-            # version has a different trophy fingerprint." Earlier behavior
-            # peeked at build_family_raw_igdb_map and reused any Concept
-            # already anchored at this raw_id, which silently dropped the
-            # game into the existing variant's Concept (the bug Jeffrey
-            # hit on the same-raw-id-different-trophies case). Within-batch
-            # duplicate prevention is still handled by the cluster
-            # auto-resolve below, which lands peer reviews (same canonical
-            # AND same fingerprint) into the SAME new sibling.
-            #
-            # Slot allocation: natural slot is str(raw_id). If it's free,
-            # use it; if taken, allocate a str(raw)-N suffix. IntegrityError
-            # under race rolls back the inner savepoint and forces the
-            # next attempt onto a suffix slot.
-            target = None
-            last_error = None
-            preferred_slot = str(raw_id)
-            slot_taken = Concept.objects.filter(concept_id=preferred_slot).exists()
-            for _ in range(3):
-                sibling_id = (
-                    allocate_sibling_concept_id(raw_id) if slot_taken
-                    else preferred_slot
-                )
-                try:
-                    with transaction.atomic():
-                        target = Concept.objects.create(
-                            concept_id=sibling_id,
-                            unified_title=raw_data.get('name', ''),
-                        )
-                    break
-                except IntegrityError as exc:
-                    last_error = exc
-                    slot_taken = True  # force suffix on retry
-                    continue
-            if target is None:
-                raise ValueError(
-                    f'Could not allocate concept_id slot for raw IGDB '
-                    f'{raw_id} after 3 attempts: {last_error}'
-                )
-
-            IGDBService.process_match(
-                target, raw_data, confidence=1.0, method='manual',
-            )
-
-            target.anchor_migration_completed_at = timezone.now()
-            target.save(update_fields=['anchor_migration_completed_at'])
-
-            review.game.add_concept(target, force=True, source='admin')
-
-            review.status = 'approved'
-            review.resolved_at = timezone.now()
-            review.resolved_by = user
-            review.proposed_concept = target
-            review.save(update_fields=[
-                'status', 'resolved_at', 'resolved_by', 'proposed_concept',
-            ])
-
-            # Fingerprint-cluster auto-resolve: find OTHER pending reviews
-            # with the same canonical_id and matching trophy_fingerprint,
-            # land their Games at the same new sibling, mark approved.
-            # Same fingerprint within the same canonical Family = same
-            # trophy-list variant (per the design we landed in d276712).
-            if review.trophy_fingerprint:
-                cluster_reviews = ConceptJoinReview.objects.filter(
-                    status='pending',
-                    proposed_canonical_igdb_id=canonical_id,
-                    trophy_fingerprint=review.trophy_fingerprint,
-                ).exclude(pk=review.pk).select_related('game')
-                for sibling_review in cluster_reviews:
-                    # Verify the clustered review's flag_reasons are also
-                    # trophy-fingerprint-class — don't auto-merge a review
-                    # that was flagged for identity/confidence reasons.
-                    sibling_flags = set(sibling_review.flag_reasons or [])
-                    if not (sibling_flags & self._SEPARATE_CONCEPT_TROPHY_FLAGS):
-                        continue
-                    sibling_review.game.add_concept(target, force=True, source='admin')
-                    sibling_review.status = 'approved'
-                    sibling_review.resolved_at = timezone.now()
-                    sibling_review.resolved_by = user
-                    sibling_review.proposed_concept = target
-                    sibling_review.notes = (
-                        (sibling_review.notes or '')
-                        + f'\n[auto-merged into sibling via fingerprint cluster '
-                          f'when review pk={review.pk} was approved]'
-                    ).strip()
-                    sibling_review.save(update_fields=[
-                        'status', 'resolved_at', 'resolved_by',
-                        'proposed_concept', 'notes',
-                    ])
-                    bulk_resolved_pks.add(sibling_review.pk)
-
-        return bulk_resolved_pks
 
     @admin.action(description='Reject selected (Game stays in current Concept)')
     def reject_selected(self, request, queryset):

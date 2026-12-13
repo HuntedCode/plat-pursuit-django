@@ -11,22 +11,28 @@ from pathlib import Path
 import pytest
 from django.apps import apps
 from django.core.cache import cache
+from django.db import IntegrityError
 from django.utils import timezone
 
 from gamelists.models import LIST_TYPE_RANKED, GameList, GameListItem, GameListSection
 from tests.factories import (
-    CommentFactory, ConceptBundleFactory, ConceptFactory, ConceptTrophyGroupFactory, GameFactory,
-    IGDBMatchFactory, ProfileFactory, ReviewFactory, StageFactory, UserConceptRatingFactory,
+    BadgeFactory, CommentFactory, CompanyFactory, ConceptBundleFactory, ConceptFactory, ConceptTrophyGroupFactory,
+    GameFactory, GenreFactory, IGDBMatchFactory, ProfileFactory, ReviewFactory, StageFactory, TrophyGroupFactory,
+    UserConceptRatingFactory,
 )
 from trophies.models import (
-    BlurbReport, Comment, Concept, ConceptTrophyGroup, Game, ModerationAction, Roadmap, RoadmapStep,
-    UserConceptRating,
+    BlurbReport, Checklist, Comment, Concept, ConceptCompany, ConceptEngine, ConceptFranchise, ConceptGenre,
+    ConceptJoinReview, ConceptSplitEvent, ConceptTheme, ConceptTrophyGroup, Contract, ContractBundle, FeaturedGuide,
+    Franchise, Game, GameEngine, GameFamily, ModerationAction, PSNConceptData, Review, Roadmap,
+    RoadmapStep, StageCompletionEvent, Theme, UserConceptRating,
 )
 from trophies.services import checked_merge
 from trophies.services.checked_merge import (
     RATING, MergeConflictError, MergeInvariantError, look_up_again_next_sync,
 )
-from trophies.services.concept_merge import COLLISION_RULE, CONCEPT, REGISTRY
+from trophies.services.concept_merge import (
+    COLLISION_RULE, CONCEPT, DEFERRED_D2, INHERITED, REASSIGNED_FIRST, REGISTRY, TRAVELS_WITH_MATCH,
+)
 from trophies.services.rating_service import RatingService
 
 pytestmark = pytest.mark.django_db
@@ -59,6 +65,87 @@ def _merge(survivor, doomed):
 def test_every_collision_relationship_has_a_key_here():
     labels = {r.key.rsplit('.', 1)[0] for r in REGISTRY if r.disposition == COLLISION_RULE and r.target == CONCEPT}
     assert set(checked_merge._COLLISION_KEYS) == labels
+
+
+# --- every relationship, one row at a time ------------------------------------------------------------------------
+
+
+def _member(parent, field, target):
+    getattr(parent, field).add(target)
+    return parent
+
+
+#: One ordinary row for every relationship a merge carries over: `(doomed concept, its trophy group) -> the row`.
+_ROWS = {
+    'trophies.ConceptTrophyGroup.concept':
+        lambda c, g: ConceptTrophyGroupFactory(concept=c, trophy_group_id='001'),
+    'trophies.UserConceptRating.concept': lambda c, g: UserConceptRatingFactory(concept=c, blurb='Great.'),
+    'trophies.Review.concept': lambda c, g: ReviewFactory(concept=c, concept_trophy_group=g),
+    'trophies.Roadmap.concept':
+        lambda c, g: Roadmap.objects.create(concept=c, concept_trophy_group=g, introduction='Start here.'),
+    'gamelists.GameListItem.concept': lambda c, g: GameListItem.objects.create(
+        game_list=GameList.objects.create(owner=ProfileFactory(), name='Backlog'), concept=c, position=0),
+    'trophies.Comment.concept': lambda c, g: CommentFactory(concept=c),
+    'trophies.Checklist.concept':
+        lambda c, g: Checklist.objects.create(concept=c, profile=ProfileFactory(), title='Missables'),
+    'trophies.FeaturedGuide.concept': lambda c, g: FeaturedGuide.objects.create(concept=c),
+    'trophies.Stage.concepts': lambda c, g: _member(StageFactory(), 'concepts', c),
+    'trophies.ConceptBundle.concepts': lambda c, g: _member(ConceptBundleFactory(), 'concepts', c),
+    'trophies.ContractBundle.concepts': lambda c, g: _member(ContractBundle.objects.create(
+        contract=Contract.objects.create(name='A contract', slug='a-contract'), label='Covered'), 'concepts', c),
+    'trophies.Badge.most_recent_concept': lambda c, g: BadgeFactory(most_recent_concept=c),
+    'trophies.StageCompletionEvent.concept': lambda c, g: StageCompletionEvent.objects.create(
+        profile=ProfileFactory(), badge=BadgeFactory(), stage=StageFactory(), concept=c, completed_at=timezone.now()),
+    'trophies.ConceptJoinReview.proposed_concept': lambda c, g: ConceptJoinReview.objects.create(
+        game=GameFactory(), proposed_canonical_igdb_id=1, proposed_raw_igdb_id=1, proposed_concept=c),
+    'trophies.ConceptSplitEvent.parent_concept': lambda c, g: ConceptSplitEvent.objects.create(parent_concept=c),
+    'trophies.ConceptSplitEvent.child_concepts':
+        lambda c, g: _member(ConceptSplitEvent.objects.create(), 'child_concepts', c),
+    'trophies.IGDBMatch.concept': lambda c, g: IGDBMatchFactory(concept=c),
+    'trophies.ConceptCompany.concept': lambda c, g: ConceptCompany.objects.create(concept=c, company=CompanyFactory()),
+    'trophies.ConceptGenre.concept': lambda c, g: ConceptGenre.objects.create(concept=c, genre=GenreFactory()),
+    'trophies.ConceptTheme.concept': lambda c, g: ConceptTheme.objects.create(
+        concept=c, theme=Theme.objects.create(igdb_id=1, name='Horror', slug='horror')),
+    'trophies.ConceptEngine.concept': lambda c, g: ConceptEngine.objects.create(
+        concept=c, engine=GameEngine.objects.create(igdb_id=1, name='Engine', slug='engine')),
+    'trophies.ConceptFranchise.concept': lambda c, g: ConceptFranchise.objects.create(
+        concept=c, franchise=Franchise.objects.create(igdb_id=1, name='Series', slug='series')),
+    'trophies.PSNConceptData.concept': lambda c, g: PSNConceptData.objects.create(
+        concept=c, psn_concept_id='10001', country='US'),
+    'trophies.UserConceptRating.concept_trophy_group':
+        lambda c, g: UserConceptRatingFactory(concept=c, concept_trophy_group=g, blurb='Great.'),
+    'trophies.Review.concept_trophy_group': lambda c, g: ReviewFactory(concept=c, concept_trophy_group=g),
+    'trophies.Roadmap.concept_trophy_group':
+        lambda c, g: Roadmap.objects.create(concept=c, concept_trophy_group=g, introduction='Start here.'),
+    'trophies.Stage.trophy_groups': lambda c, g: _member(StageFactory(), 'trophy_groups', g),
+}
+
+
+def test_every_relationship_a_merge_carries_has_a_row_here():
+    assert set(_ROWS) == {r.key for r in REGISTRY if r.disposition not in (REASSIGNED_FIRST, DEFERRED_D2, INHERITED)}
+
+
+@pytest.mark.parametrize('relation', [r for r in REGISTRY if r.key in _ROWS], ids=lambda r: r.key)
+def test_its_row_ends_up_on_the_survivor(relation):
+    survivor, kept_group, doomed, doomed_group = _pair()
+    if relation.disposition == TRAVELS_WITH_MATCH and relation.key != 'trophies.IGDBMatch.concept':
+        IGDBMatchFactory(concept=doomed)
+    row = _ROWS[relation.key](doomed, doomed_group)
+
+    assert _merge(survivor, doomed)
+
+    target = survivor if relation.target == CONCEPT else kept_group
+    field = relation.key.rsplit('.', 1)[1]
+    assert type(row)._base_manager.filter(pk=row.pk, **{field: target}).exists()
+
+
+def test_a_family_is_inherited_only_by_a_survivor_without_one():
+    family, other = GameFamily.objects.create(canonical_name='A'), GameFamily.objects.create(canonical_name='B')
+    without, with_one = ConceptFactory(), ConceptFactory(family=other)
+    assert _merge(without, ConceptFactory(family=family)) and _merge(with_one, ConceptFactory(family=family))
+    without.refresh_from_db()
+    with_one.refresh_from_db()
+    assert (without.family_id, with_one.family_id) == (family.pk, other.pk)
 
 
 # --- D-g1: ratings ----------------------------------------------------------------------------------------------
@@ -108,6 +195,17 @@ def test_a_duplicate_rating_with_anything_attached_refuses_the_merge(fields, aft
     assert _snapshot() == before
 
 
+@pytest.mark.parametrize('kept_answer, dropped_answer, result', [
+    ('', 'recommend', 'recommend'), ('skip', 'recommend', 'skip'), ('skip', '', 'skip'),
+])
+def test_the_only_recommendation_is_not_lost_with_a_dropped_rating(kept_answer, dropped_answer, result):
+    survivor, doomed, kept, _ = _two_ratings(recommendation=dropped_answer)
+    UserConceptRating.objects.filter(pk=kept.pk).update(recommendation=kept_answer)
+    assert _merge(survivor, doomed)
+    kept.refresh_from_db()
+    assert (kept.recommendation, kept.difficulty) == (result, 3)
+
+
 def test_moderation_of_something_else_with_the_same_id_does_not_count():
     """`target_id` is a plain number shared by ratings, games and lists; only the action says which."""
     survivor, doomed, _, duplicate = _two_ratings()
@@ -131,6 +229,35 @@ def test_the_same_hunters_ratings_of_different_groups_do_not_collide():
     assert _merge(survivor, doomed)
     moved.refresh_from_db()
     assert (moved.concept_id, moved.blurb) == (survivor.pk, 'DLC.')
+
+
+# --- rows no merge can place --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('label', ['trophies.UserConceptRating', 'trophies.Review', 'trophies.Roadmap'])
+@pytest.mark.parametrize('on_the_survivor', [True, False])
+def test_another_concepts_content_on_a_group_that_would_be_dropped_refuses(label, on_the_survivor):
+    """The group goes with the doomed concept, and would take that row along without a word."""
+    survivor, _, doomed, doomed_group = _pair()
+    row = _ROWS[f'{label}.concept_trophy_group'](survivor if on_the_survivor else ConceptFactory(), doomed_group)
+    before = _snapshot()
+    with pytest.raises(MergeConflictError) as refused:
+        _merge(survivor, doomed)
+    assert list(refused.value.conflicts.values()) == [[row.pk]]
+    assert _snapshot() == before
+
+
+@pytest.mark.parametrize('model', [UserConceptRating, Review])
+def test_one_hunters_two_rows_for_the_same_group_refuse_rather_than_crash(model):
+    """One on the doomed concept's own group, one on the survivor's: both would land on the survivor's."""
+    survivor, kept_group, doomed, doomed_group = _pair()
+    factory = UserConceptRatingFactory if model is UserConceptRating else ReviewFactory
+    profile = ProfileFactory()
+    rows = [factory(profile=profile, concept=doomed, concept_trophy_group=group).pk
+            for group in (doomed_group, kept_group)]
+    with pytest.raises(MergeConflictError) as refused:
+        _merge(survivor, doomed)
+    assert sorted(rows) in refused.value.conflicts.values()
 
 
 # --- D-g2: reviews are frozen -------------------------------------------------------------------------------------
@@ -391,6 +518,61 @@ def test_a_lost_badge_stage_stops_the_merge(monkeypatch):
         _merge(survivor, doomed)
 
 
+def test_a_lost_trophy_group_of_a_badge_stage_stops_the_merge(monkeypatch):
+    survivor, kept_group, doomed, doomed_group = _pair()
+    stage = StageFactory()
+    stage.trophy_groups.add(doomed_group)
+    _sabotage(monkeypatch, lambda kept, gone: stage.trophy_groups.remove(kept_group))
+    with pytest.raises(MergeInvariantError, match='Stage.trophy_groups.*lost its membership'):
+        _merge(survivor, doomed)
+
+
+def test_a_stage_given_the_survivors_wrong_group_does_not_count(monkeypatch):
+    survivor, kept_group, doomed, doomed_group = _pair()
+    dlc = ConceptTrophyGroupFactory(concept=survivor, trophy_group_id='001')
+    stage = StageFactory()
+    stage.trophy_groups.add(doomed_group)
+    _sabotage(monkeypatch, lambda kept, gone: stage.trophy_groups.set([dlc]))
+    with pytest.raises(MergeInvariantError, match='Stage.trophy_groups.*lost its membership'):
+        _merge(survivor, doomed)
+
+
+def test_a_rating_left_on_a_doomed_trophy_group_stops_the_merge(monkeypatch):
+    """On the right concept, and still about to be deleted with the group it points at."""
+    survivor, _, doomed, doomed_group = _pair()
+    rating = UserConceptRatingFactory(concept=doomed, concept_trophy_group=doomed_group)
+    _sabotage(monkeypatch, lambda kept, gone: UserConceptRating.objects.filter(pk=rating.pk).update(
+        concept_trophy_group=doomed_group))
+    with pytest.raises(MergeInvariantError, match='UserConceptRating.concept_trophy_group'):
+        _merge(survivor, doomed)
+    assert UserConceptRating.objects.filter(pk=rating.pk).exists()
+
+
+def test_a_rating_left_on_another_doomed_group_is_caught_by_the_second_check_too(monkeypatch):
+    survivor, _, doomed, doomed_group = _pair()
+    rating = UserConceptRatingFactory(concept=doomed, concept_trophy_group=doomed_group)
+    _sabotage(monkeypatch, lambda kept, gone: UserConceptRating.objects.filter(pk=rating.pk).update(
+        concept_trophy_group=doomed_group))
+    monkeypatch.setattr(checked_merge, '_check_nothing_left', lambda doomed: None)
+    with pytest.raises(MergeInvariantError, match='still points at a trophy group'):
+        _merge(survivor, doomed)
+
+
+def test_a_duplicate_that_was_to_be_dropped_and_was_not_stops_the_merge(monkeypatch):
+    survivor, doomed, _, duplicate = _two_ratings()
+    monkeypatch.setattr(checked_merge, '_drop', lambda drops, keeps: None)
+    # It cannot arrive either (one rating per hunter and group), so it is parked where no check but this one looks.
+    real_absorb, elsewhere = Concept.absorb, ConceptFactory()
+
+    def absorb(self, other):
+        UserConceptRating.objects.filter(pk=duplicate.pk).update(concept=elsewhere, concept_trophy_group=None)
+        real_absorb(self, other)
+
+    monkeypatch.setattr(Concept, 'absorb', absorb)
+    with pytest.raises(MergeInvariantError, match='should have been dropped'):
+        _merge(survivor, doomed)
+
+
 def test_an_igdb_match_the_survivor_needs_must_arrive(monkeypatch):
     survivor, doomed = ConceptFactory(), ConceptFactory()
     match = IGDBMatchFactory(concept=doomed)
@@ -443,6 +625,70 @@ def test_a_concept_locked_since_the_instance_was_loaded_is_respected():
     assert game.concept_id == target.pk
 
 
+def test_a_game_its_lock_keeps_in_place_is_reported_where_it_is():
+    home, target = ConceptFactory(), ConceptFactory()
+    game = GameFactory(concept=home, concept_stale=True)
+    stale = Game.objects.get(pk=game.pk)
+    stale.concept = target
+    Game.objects.filter(pk=game.pk).update(concept_lock=True)
+    stale.add_concept(target)
+    assert (stale.concept, stale.concept_stale) == (home, True)
+
+
+def test_a_game_already_there_is_only_marked_as_looked_up():
+    concept = ConceptFactory(title_reviewed_at=timezone.now())
+    game = GameFactory(concept=concept, concept_stale=True)
+    game.add_concept(concept)
+    assert game.concept_stale is False
+    game.refresh_from_db()
+    concept.refresh_from_db()
+    assert game.concept_stale is False
+    assert concept.title_reviewed_at is not None
+
+
+def test_a_game_joining_a_concept_reopens_its_title_review():
+    concept = ConceptFactory(title_reviewed_at=timezone.now())
+    GameFactory(concept=ConceptFactory()).add_concept(concept)
+    assert concept.title_reviewed_at is None
+    concept.refresh_from_db()
+    assert concept.title_reviewed_at is None
+
+
+def test_a_game_brings_its_trophy_groups_to_a_concept_with_none():
+    game, concept = GameFactory(concept=None), ConceptFactory()
+    TrophyGroupFactory(game=game, trophy_group_id='001')
+    game.add_concept(concept)
+    assert '001' in concept.concept_trophy_groups.values_list('trophy_group_id', flat=True)
+
+
+def test_the_callers_concept_shows_what_it_received():
+    family = GameFamily.objects.create(canonical_name='A')
+    anchored = timezone.now()
+    doomed = ConceptFactory(title_ids=['C'], family=family, franchises_locked=True,
+                            anchor_migration_completed_at=anchored)
+    match = IGDBMatchFactory(concept=doomed)
+    survivor = ConceptFactory(title_ids=['A'])
+    assert not hasattr(survivor, 'igdb_match')      # and Django remembers that answer on the instance
+
+    GameFactory(concept=doomed).add_concept(survivor)
+
+    assert survivor.title_ids == ['A', 'C']
+    assert (survivor.family_id, survivor.franchises_locked, survivor.anchor_migration_completed_at) == (
+        family.pk, True, anchored)
+    assert survivor.igdb_match == match
+
+
+def test_a_move_that_failed_leaves_no_trace_on_the_callers_instances(monkeypatch):
+    """Nothing in the database changed, so a later `save()` of either instance must not write that it did."""
+    reviewed = timezone.now()
+    survivor = ConceptFactory(title_ids=['A'], title_reviewed_at=reviewed)
+    game = GameFactory(concept=ConceptFactory(title_ids=['C']), concept_stale=True)
+    monkeypatch.setattr(checked_merge, '_check_everything_arrived', _raise)
+    with pytest.raises(Boom):
+        game.add_concept(survivor)
+    assert (survivor.title_ids, survivor.title_reviewed_at, game.concept_stale) == (['A'], reviewed, True)
+
+
 def test_caches_are_cleared_only_once_the_move_is_saved(django_capture_on_commit_callbacks):
     survivor, doomed = ConceptFactory(), ConceptFactory()
     game = GameFactory(concept=doomed)
@@ -493,6 +739,22 @@ def test_a_refused_merge_logs_ids_and_no_words(caplog):
     line = next(r.getMessage() for r in caplog.records if 'merge attempt refused' in r.getMessage())
     assert str(duplicate.pk) in line
     assert 'terrible' not in line and duplicate.profile.psn_username not in line
+
+
+def test_a_merge_the_database_refused_logs_its_code_and_not_the_row(monkeypatch, caplog):
+    """Postgres quotes the values of a unique violation, and those can be a hunter's own words."""
+    survivor, doomed = ConceptFactory(), ConceptFactory()
+    UserConceptRatingFactory(concept=doomed)
+
+    def collide(self, other):
+        Concept.objects.create(concept_id=self.concept_id, unified_title='x')
+
+    monkeypatch.setattr(Concept, 'absorb', collide)
+    with caplog.at_level(logging.WARNING), pytest.raises(IntegrityError):
+        _merge(survivor, doomed)
+    line = next(r.getMessage() for r in caplog.records if 'merge attempt failed' in r.getMessage())
+    assert 'IntegrityError' in line and '23505' in line
+    assert 'already exists' not in line
 
 
 # --- what sync does about a failed move ------------------------------------------------------------------------------

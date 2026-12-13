@@ -238,15 +238,25 @@ def hold_concept(concept_id):
                                          mode=catalogue_locks.KEY_SHARE))
 
 
-def _lock_concept(pk):
-    """Lock the concept, then its trophy groups. Returns the concept as it now is, or raises `DoesNotExist`."""
+def lock_concepts(pks):
+    """Lock these concepts, then all their trophy groups. Inside an `operation()`.
+
+    To delete several concepts in one transaction, call this with all of them first: one at a time, the second
+    concept would come after the first one's trophy groups, which is against the order.
+    """
     from trophies.models import Concept, ConceptTrophyGroup
 
-    catalogue_locks.lock(Concept, [pk], rank=(catalogue_locks.CONCEPT,))
-    concept = Concept.objects.get(pk=pk)
-    groups = ConceptTrophyGroup._base_manager.filter(concept=concept).values_list('pk', flat=True)
+    catalogue_locks.lock(Concept, pks, rank=(catalogue_locks.CONCEPT,))
+    groups = ConceptTrophyGroup._base_manager.filter(concept__in=pks).values_list('pk', flat=True)
     catalogue_locks.lock(ConceptTrophyGroup, groups, rank=(catalogue_locks.TROPHY_GROUP,))
-    return concept
+
+
+def _lock_concept(pk):
+    """`lock_concepts` for one. Returns the concept as it now is, or raises `DoesNotExist`."""
+    from trophies.models import Concept
+
+    lock_concepts([pk])
+    return Concept.objects.get(pk=pk)
 
 
 def guarded_delete(obj):

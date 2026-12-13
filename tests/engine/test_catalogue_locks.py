@@ -7,6 +7,7 @@ themselves. The committed tests at the end cover what only a real transaction bo
 
 import pytest
 from django.db import connection, transaction
+from django.test.utils import CaptureQueriesContext
 
 from tests.factories import ConceptFactory, GameFactory
 from trophies.models import Concept, Game
@@ -87,6 +88,22 @@ def test_a_lock_inside_a_savepoint_opened_within_the_operation_is_refused():
         with transaction.atomic():
             with pytest.raises(LockOrderError, match='nested savepoint'):
                 lock(Concept, _concepts(1), rank=(CONCEPT,))
+
+
+def test_an_operation_inside_such_a_savepoint_may_reuse_locks_but_take_none():
+    """A merge called from code that wrapped it in `atomic()`: the savepoint could roll back on its own and release
+    what was taken in it, while the operation around it goes on as if it were held."""
+    low, high = _concepts(2)
+    with operation():
+        lock(Concept, [low], rank=(CONCEPT,))
+        with transaction.atomic():
+            with operation():
+                assert lock(Concept, [low], rank=(CONCEPT,)) == {low}
+                with pytest.raises(LockOrderError, match='nested savepoint'):
+                    lock(Concept, [high], rank=(CONCEPT,))
+                with operation():
+                    with pytest.raises(LockOrderError, match='nested savepoint'):
+                        lock(Concept, [high], rank=(CONCEPT,))
 
 
 def test_nested_operations_share_one_ledger():
@@ -256,6 +273,54 @@ class TestAcrossTransactions:
 
         assert take(high) == {high}
         assert take(low) == {low}
+
+    def test_an_advisory_lock_in_one_atomic_function_called_twice_is_taken_twice(self):
+        """Each call must reach Postgres: the first one's lock went with its transaction."""
+        def held():
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 7 "
+                               'AND pid = pg_backend_pid()')
+                return cursor.fetchone()[0]
+
+        @transaction.atomic
+        def take():
+            with operation():
+                lock_advisory(7)
+                return held()
+
+        assert (take(), held(), take()) == (1, 0, 1)
+
+    def test_a_row_locked_in_a_savepoint_that_rolled_back_is_really_locked_again(self):
+        """The database released it, so the ledger must not answer "already held"."""
+        pk, = _concepts(1)
+        with transaction.atomic():
+            with pytest.raises(ZeroDivisionError):
+                with transaction.atomic():
+                    with operation():
+                        lock(Concept, [pk], rank=(CONCEPT,))
+                    1 / 0
+            with operation():
+                assert not locks_held()
+                with CaptureQueriesContext(connection) as queries:
+                    assert lock(Concept, [pk], rank=(CONCEPT,)) == {pk}
+                assert any('FOR UPDATE' in query['sql'] for query in queries)
+
+    def test_the_bound_is_set_again_when_the_savepoint_it_was_set_in_rolled_back(self, settings):
+        settings.CATALOGUE_TRANSACTION_TIMEOUT_SECONDS = 120
+
+        def bound():
+            with connection.cursor() as cursor:
+                cursor.execute('SHOW transaction_timeout')
+                return cursor.fetchone()[0]
+
+        with transaction.atomic():
+            with pytest.raises(ZeroDivisionError):
+                with transaction.atomic():
+                    with operation():
+                        1 / 0
+            assert bound() == '0'
+            with operation():
+                assert bound() == '2min'
 
     def test_an_outermost_operation_drops_its_ledger_when_it_ends(self):
         with operation():

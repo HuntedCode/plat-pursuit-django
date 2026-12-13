@@ -195,9 +195,6 @@ def test_absorb_keeps_the_raw_payloads_with_their_rows():
     capture_psn_concept_data(doomed, _details(psn_id='4000'))
 
     survivor.merge_in(doomed, source='command')
-    # absorb() only MIGRATES; every caller deletes afterwards. Without this line the row sits
-    # untouched on `doomed` and the assertion below is true whether or not absorb re-pointed
-    # anything -- which is what the first version of this test did, pinning nothing.
 
     assert PSNRawPayload.objects.filter(psn_data__concept=survivor,
                                         psn_data__psn_concept_id='4000').exists(), (

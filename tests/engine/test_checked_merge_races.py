@@ -441,6 +441,106 @@ def test_a_stage_deleted_while_the_merge_is_moving_its_membership(paused_merge, 
     assert Stage.objects.filter(pk=stage.pk).exists() is (deleted is not None)
 
 
+@pytest.mark.parametrize('taken_out', ['survivor', 'doomed'])
+def test_a_concept_taken_out_of_a_stage_that_names_both_waits_for_the_merge(paused_merge, taken_out):
+    """The stage keeps its place through the survivor's row, so that row is held too. Were it not, staff removing it
+    mid-merge would leave the stage asking for nothing, with neither of them told."""
+    survivor, _, doomed, _ = _pair()
+    stage = StageFactory()
+    stage.concepts.add(survivor, doomed)
+    out = survivor if taken_out == 'survivor' else doomed
+    _while_merging(paused_merge, survivor, doomed, lambda: stage.concepts.remove(out)).finish()
+    assert _gone(doomed)
+    assert list(stage.concepts.all()) == ([] if taken_out == 'survivor' else [survivor])
+
+
+def test_a_trophy_group_taken_out_of_a_stage_waits_for_the_merge(paused_merge):
+    survivor, kept_group, doomed, doomed_group = _pair()
+    stage = StageFactory()
+    stage.trophy_groups.add(kept_group, doomed_group)
+    _while_merging(paused_merge, survivor, doomed, lambda: stage.trophy_groups.remove(kept_group)).finish()
+    assert _gone(doomed)
+    assert not stage.trophy_groups.exists()
+
+
+def test_a_plan_of_several_moves_races_the_sync_of_one_of_its_games(monkeypatch):
+    """Staff fold two concepts into one while sync moves one of those games elsewhere. Whichever is first, no game is
+    lost, no concept keeps content without a game, and neither side deadlocks."""
+    target, elsewhere, left, right = (ConceptFactory() for _ in range(4))
+    first, second = GameFactory(concept=left), GameFactory(concept=right)
+    ratings = [UserConceptRatingFactory(concept=left), UserConceptRatingFactory(concept=right)]
+    pause = Pause()
+    monkeypatch.setattr(checked_merge, '_after_locks', pause.here)
+    plans = []
+
+    def fold():
+        def make_plan():
+            plan = checked_merge.Plan()
+            for game in Game.objects.filter(pk__in=[first.pk, second.pk]).exclude(concept=elsewhere).order_by('pk'):
+                plan.move(game, target)
+            plans.append(plan)
+            return plan
+        checked_merge.apply_plan(make_plan, source='admin')
+
+    def sync():
+        Game.objects.get(pk=second.pk).add_concept(Concept.objects.get(pk=elsewhere.pk))
+
+    staff = concurrency.start(fold, 'staff')
+    pause.wait()
+    syncing = concurrency.start(sync, 'sync')
+    syncing.wait_until_blocked()
+    pause.release()
+    staff.finish()
+    syncing.finish()
+
+    first.refresh_from_db()
+    second.refresh_from_db()
+    for rating in ratings:
+        rating.refresh_from_db()
+    assert (first.concept_id, second.concept_id) == (target.pk, elsewhere.pk)
+    assert [rating.concept_id for rating in ratings] == [target.pk, target.pk]
+    assert _gone(left) and _gone(right)
+    assert len(plans) == 1
+
+
+def test_a_plan_overtaken_by_the_sync_of_one_of_its_games_is_made_again():
+    target, elsewhere, left, right = (ConceptFactory() for _ in range(4))
+    first, second = GameFactory(concept=left), GameFactory(concept=right)
+    ratings = [UserConceptRatingFactory(concept=left), UserConceptRatingFactory(concept=right)]
+    plans, pause = [], Pause()
+
+    def sync():
+        with transaction.atomic():
+            Game.objects.get(pk=second.pk).add_concept(Concept.objects.get(pk=elsewhere.pk))
+            pause.here()
+
+    def fold():
+        def make_plan():
+            plan = checked_merge.Plan()
+            for game in Game.objects.filter(pk__in=[first.pk, second.pk]).exclude(concept=elsewhere).order_by('pk'):
+                plan.move(game, target)
+            plans.append(plan)
+            return plan
+        checked_merge.apply_plan(make_plan, source='admin')
+
+    syncing = concurrency.start(sync, 'sync')
+    pause.wait()
+    staff = concurrency.start(fold, 'staff')
+    staff.wait_until_blocked()
+    pause.release()
+    syncing.finish()
+    staff.finish()
+
+    first.refresh_from_db()
+    second.refresh_from_db()
+    for rating in ratings:
+        rating.refresh_from_db()
+    assert (first.concept_id, second.concept_id) == (target.pk, elsewhere.pk)
+    assert [rating.concept_id for rating in ratings] == [target.pk, elsewhere.pk]
+    assert [len(plan.moves) for plan in plans] == [2, 1]
+    assert _gone(left) and _gone(right)
+
+
 # --- 9. game lists --------------------------------------------------------------------------------------------------
 
 

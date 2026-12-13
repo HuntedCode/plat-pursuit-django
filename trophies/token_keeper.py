@@ -26,7 +26,9 @@ from trophies.services.npsso_age import (
     is_npsso_rejected_error, npsso_age_days, npsso_age_level, npsso_first_seen, record_npsso_rejected,
     record_npsso_login,
 )
-from trophies.util_modules.db_errors import RETRYABLE_CLASSES, is_connection_error, is_transient, lock_error
+from trophies.util_modules.db_errors import (
+    RETRYABLE_CLASSES, drop_broken_connection, is_connection_error, is_transient, lock_error,
+)
 from trophies.util_modules.constants import TITLE_ID_BLACKLIST, TITLE_STATS_SUPPORTED_PLATFORMS
 from trophies.util_modules.language import detect_asian_language
 from trophies.services import region_service
@@ -2184,6 +2186,10 @@ class TokenKeeper:
 
         When no game in the concept matches, record a no_match marker on the
         PSN concept so the weekly retry cron picks it up later.
+
+        Any failure is logged, except a lost lock or connection, which is
+        raised: run again, it can succeed (`_enrich_or_keep_queued`). Games
+        already anchored by then are simply not on the concept any more.
         """
         from trophies.services.igdb_service import IGDBService
         from trophies.services.concept_anchor_service import anchor_game_to_canonical
@@ -2205,7 +2211,9 @@ class TokenKeeper:
         for game in list(concept.games.all()):
             try:
                 game_match = IGDBService.match_game(game)
-            except Exception:
+            except Exception as e:
+                if is_transient(e):
+                    raise
                 logger.exception(
                     f"sync_complete auto-anchor: match_game failed for game pk={game.pk}"
                 )
@@ -2219,8 +2227,11 @@ class TokenKeeper:
                     game_match['raw_igdb_id'],
                     user=None,
                     raw_data=game_match['igdb_data'],
+                    source='sync',
                 )
-            except Exception:
+            except Exception as e:
+                if is_transient(e):
+                    raise
                 logger.exception(
                     f"sync_complete auto-anchor: anchor_game_to_canonical failed "
                     f"for game pk={game.pk}"
@@ -2236,7 +2247,9 @@ class TokenKeeper:
             # IGDBMatch without waiting for the weekly retry cron.
             try:
                 fallback = IGDBService.enrich_concept(concept)
-            except Exception:
+            except Exception as e:
+                if is_transient(e):
+                    raise
                 logger.exception(
                     f"sync_complete auto-anchor: enrich_concept fallback "
                     f"failed for concept {concept.concept_id}"
@@ -2249,6 +2262,22 @@ class TokenKeeper:
                     logger.exception(
                         f"Failed to record no_match marker for concept {concept.concept_id}"
                     )
+
+    def _enrich_or_keep_queued(self, profile_id, concept) -> bool:
+        """`_try_igdb_enrich`, leaving the concept queued for this profile's next sync when a lock or the
+        connection was lost. Returns whether it is done with."""
+        try:
+            self._try_igdb_enrich(concept)
+            return True
+        except Exception as e:
+            if not is_transient(e):
+                raise
+            logger.warning(f"[profile {profile_id}] IGDB enrichment of concept {concept.concept_id} kept for later: {e}")
+            drop_broken_connection()
+            key = self._pending_igdb_enrich_key(profile_id)
+            redis_client.sadd(key, concept.id)
+            redis_client.expire(key, 21600)
+            return False
 
     @staticmethod
     def _pending_igdb_enrich_key(profile_id) -> str:
@@ -2307,10 +2336,10 @@ class TokenKeeper:
         logger.info(
             f"[profile {profile_id}] IGDB drain concepts={len(concepts)}"
         )
-        for concept in concepts:
-            self._try_igdb_enrich(concept)
-
-        redis_client.delete(key)
+        kept = {concept.id for concept in concepts if not self._enrich_or_keep_queued(profile_id, concept)}
+        done = [pk for pk in concept_ids if pk not in kept]
+        if done:
+            redis_client.srem(key, *done)
 
     def _extract_media(self, details: dict) -> list[dict]:
         """Extract and combine unique media (images/videos) from JSON, deduped by URL per type."""
@@ -2639,7 +2668,7 @@ class TokenKeeper:
                         # skip the PP_* stub.
                         outcome, placed_concept = place_concept_less_game(game)
                         if outcome == PLACED_STUBBED:
-                            self._try_igdb_enrich(placed_concept)
+                            self._enrich_or_keep_queued(profile_id, placed_concept)
                         logger.debug(
                             f"placed legacy game={game.np_communication_id}"
                         )
