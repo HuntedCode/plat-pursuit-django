@@ -54,6 +54,9 @@ logger = logging.getLogger("psn_api")
 JOB_QUEUES = ['orchestrator_jobs', 'high_priority_jobs', 'medium_priority_jobs', 'low_priority_jobs',
               'bulk_priority_jobs']
 
+#: How often one job may lose its database session within an hour before it is given up.
+MAX_SESSION_LOSSES = 5
+
 
 class PSNOutageError(Exception):
     """Raised when PSN API returns a 5xx gateway error or the circuit breaker is open."""
@@ -630,6 +633,12 @@ class TokenKeeper:
                     try:
                         if owned is False:
                             requeued = True     # the drain's copy owes the count
+                        elif lost_connection and self._keeps_losing_its_session(job_type, args, profile_id):
+                            # Counted below like any failed job, so the hunter's sync can finish.
+                            logger.error(
+                                f"{job_type} for profile {profile_id} lost its database session "
+                                f"{MAX_SESSION_LOSSES} times within the hour; given up. args={args}"
+                            )
                         elif job_type and args is not None and profile_id and queue_name:
                             PSNManager.assign_job(
                                 job_type, args=args, profile_id=profile_id,
@@ -692,6 +701,23 @@ class TokenKeeper:
                 # TCP+TLS handshake on the next query, which is expensive at
                 # scale (24 workers = dozens of TLS handshakes/sec on the DB).
                 pass
+
+    @staticmethod
+    def _keeps_losing_its_session(job_type, args, profile_id):
+        """Count one more lost session for this exact job, and say whether it has had its last try.
+
+        The server ends the session of a transaction that runs too long (`transaction_timeout`), and nothing in the
+        error always says so. A job that overruns every time would otherwise be queued again forever, holding its
+        locks each time. A real outage costs a job one or two: the worker waits for the database before it goes on.
+        """
+        key = f"sync_job_session_losses:{profile_id}:{job_type}:{json.dumps(args)}"
+        try:
+            losses = redis_client.incr(key)
+            redis_client.expire(key, 3600)
+        except Exception:
+            logger.exception(f"Could not count the lost session of {job_type} for profile {profile_id}")
+            return False
+        return losses >= MAX_SESSION_LOSSES
 
     @retry(stop=stop_after_attempt(5), wait=wait_fixed(0.2))
     def _complete_job(self, profile_id, queue_name):
@@ -1751,10 +1777,8 @@ class TokenKeeper:
             trophy_group, created = PsnApiService.create_or_update_trophy_groups_from_summary(game, group)
 
         # Sync concept-level trophy groups for the Review Hub
-        if game.concept:
-            from trophies.services.concept_trophy_group_service import ConceptTrophyGroupService
-            ConceptTrophyGroupService.sync_for_concept(game.concept)
-        else:
+        from trophies.services.concept_trophy_group_service import ConceptTrophyGroupService
+        if not ConceptTrophyGroupService.sync_for_game(game):
             logger.warning(f"Game {game.title_name} ({game.np_communication_id}) has no concept during trophy group sync.")
 
         profile.increment_sync_progress()
@@ -2056,6 +2080,17 @@ class TokenKeeper:
                 else:
                     concept, concept_created = PsnApiService.create_concept_from_details(details)
 
+                    # IGDB enrichment for newly created PSN concepts (best-effort).
+                    # Deferred to sync_complete so every Game for the concept is
+                    # attached before matching runs: _pick_search_title needs the
+                    # full game set to distinguish single-game concepts from
+                    # multi-game compilations.
+                    #
+                    # Queued at once, before anything below can lose its lock or connection: the
+                    # retried job finds the concept already there and would not queue it.
+                    if concept_created:
+                        self._defer_igdb_enrich(profile_id, concept)
+
                     # Third and last capture site: a PSN-native concept, the one case where our
                     # derived copy DOES keep most of the payload. Captured anyway, because "most" is
                     # not "all" (the raw response holds what we never parsed) and because a row here
@@ -2074,7 +2109,9 @@ class TokenKeeper:
                     # to initialize a NEW concept. It must never overwrite fields on an
                     # existing concept; a later US/en-US sync is allowed to refresh as
                     # usual via the concept_created=False, used_fallback_region=False path.
-                    if concept_created or not used_fallback_region:
+                    # One that has neither yet was never initialized: the run that created it was cut short.
+                    uninitialized = concept_created or (concept.release_date is None and not concept.media)
+                    if uninitialized or not used_fallback_region:
                         # English-path refresh: if we're seeing an existing concept via a
                         # US/en-US response, upgrade its English-facing fields so concepts
                         # originally seeded from an Asian fallback get their canonical
@@ -2093,14 +2130,6 @@ class TokenKeeper:
                             f"fallback; skipping release_date/media overwrite"
                         )
                     game.add_concept(concept)
-
-                    # IGDB enrichment for newly created PSN concepts (best-effort).
-                    # Deferred to sync_complete so every Game for the concept is
-                    # attached before matching runs — _pick_search_title needs the
-                    # full game set to distinguish single-game concepts from
-                    # multi-game compilations.
-                    if concept_created:
-                        self._defer_igdb_enrich(profile_id, concept)
 
                 concept.add_title_id(title_id.title_id)
                 # Regions come from WHICH stores sell this title ID, never from `details`: that answer

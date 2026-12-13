@@ -534,16 +534,20 @@ class GameAdmin(admin.ModelAdmin):
         if concept is None:
             # A game always has a concept, and whatever the old one holds needs somewhere to go.
             concept = Concept.create_default_concept(obj)
+        obj.add_concept(concept, force=True, source='admin')
+        if form.cleaned_data['concept'] is None:
             messages.info(
                 request,
                 f"Concept was cleared; created stub concept '{concept.concept_id}' ({concept.unified_title}) "
                 "as the new destination."
             )
-        obj.add_concept(concept, force=True, source='admin')
 
     def changeform_view(self, request, object_id=None, form_url='', extra_context=None):
         """A move that is refused or loses a race saves nothing (Django runs the whole form in one transaction); say
-        why, instead of an error page."""
+        why, instead of an error page. Only for a save: sending a failed page load back to itself could go on forever.
+        """
+        if request.method != 'POST':
+            return super().changeform_view(request, object_id, form_url, extra_context)
         try:
             return super().changeform_view(request, object_id, form_url, extra_context)
         except MergeError as refused:

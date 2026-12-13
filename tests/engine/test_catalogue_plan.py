@@ -4,11 +4,9 @@ The fake IGDB below answers at the HTTP layer, so `IGDBService._request` runs fo
 raises when a catalogue lock is held, which makes every test here also a test that its path makes no request then.
 """
 
-import ast
 import logging
 import re
 from io import StringIO
-from pathlib import Path
 
 import fakeredis
 import pytest
@@ -29,10 +27,8 @@ from trophies.services.concept_anchor_service import (
     TargetCollision, TargetPreparer, anchor_concept_to_canonical, anchor_game_to_canonical, find_target,
     place_concept_less_game, try_anchor_new_game,
 )
-from trophies.services.concept_merge import guarded_delete
 from trophies.services.concept_split_service import ConceptSplitError, reverse_split, split_compilation
 from trophies.services.igdb_service import IGDBService
-from trophies.util_modules.db_errors import is_transient
 
 pytestmark = pytest.mark.django_db
 
@@ -86,8 +82,6 @@ class _Response:
 
 @pytest.fixture
 def igdb(monkeypatch):
-    import fakeredis
-
     fake = FakeIGDB()
     monkeypatch.setattr('trophies.services.igdb_service.requests.post', fake.post)
     monkeypatch.setattr(IGDBService, '_rate_limit', classmethod(lambda cls: None))
@@ -903,71 +897,26 @@ def test_a_failed_concept_makes_the_command_fail_and_stays_as_it_was(igdb):
     assert failed and _concept_of(*games) == [concept.pk]
 
 
-# --- the worker's queue of concepts to enrich ------------------------------------------------------------------------
+# --- every batch command replaces a broken connection before its next unit --------------------------------------------
 
 
-@pytest.fixture
-def worker():
-    """The worker's three queue methods, run for real on their own. Importing its module would start a worker, so they
-    are compiled from its source, with a fake Redis and an enrichment each test supplies."""
-    source = ast.parse(Path('trophies/token_keeper.py').read_text(encoding='utf-8'))
-    keeper = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == 'TokenKeeper')
-    names = {'_enrich_or_keep_queued', '_pending_igdb_enrich_key', '_drain_deferred_igdb_enrich'}
-    keeper.body = [node for node in keeper.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    assert {node.name for node in keeper.body} == names
-    redis = fakeredis.FakeRedis()
-    scope = {'Concept': Concept, 'redis_client': redis, 'logger': logging.getLogger('worker'),
-             'is_transient': is_transient, 'drop_broken_connection': lambda: None}
-    exec(compile(ast.Module([keeper], []), 'token_keeper', 'exec'), scope)
-    instance = scope['TokenKeeper']()
-    instance.queued = lambda: {int(pk) for pk in redis.smembers(instance._pending_igdb_enrich_key(1))}
-    instance.queue = lambda *concepts: redis.sadd(instance._pending_igdb_enrich_key(1), *[c.pk for c in concepts])
-    return instance
+@pytest.mark.parametrize('command, broken, setup', [
+    ('anchor_concepts', 'apply_plan', lambda: _game(ConceptFactory())),
+    ('refresh_anchored_concept_versions', 'Command._process_concept', lambda: _anchored_with_games(None, '100', 100, 'Echo Valley')),
+    ('backfill_default_concepts', 'Command._stub', lambda: GameFactory(concept=None)),
+    ('cleanup_empty_concepts', 'guarded_delete', lambda: ConceptFactory()),
+])
+def test_a_batch_whose_unit_lost_the_connection_goes_on_with_a_new_one(igdb, monkeypatch, command, broken, setup):
+    """Otherwise every later unit fails on the same dead connection."""
+    module = f'trophies.management.commands.{command}'
+    replaced = []
 
+    def lose_the_connection(*args, **kwargs):
+        raise OperationalError('the connection is closed')
 
-def test_a_concept_that_lost_its_lock_stays_queued_and_the_others_do_not(worker):
-    unlucky, fine, gone = ConceptFactory(), ConceptFactory(), ConceptFactory()
-    worker.queue(unlucky, fine, gone)
-    guarded_delete(gone)
-    enriched = []
-
-    def enrich(concept):
-        enriched.append(concept.pk)
-        if concept.pk == unlucky.pk:
-            raise OperationalError('the connection is closed')
-
-    worker._try_igdb_enrich = enrich
-    worker._drain_deferred_igdb_enrich(1)
-    assert sorted(enriched) == sorted([unlucky.pk, fine.pk])
-    assert worker.queued() == {unlucky.pk}
-
-
-def test_a_concept_queued_while_the_queue_is_worked_through_is_kept(worker):
-    first, late = ConceptFactory(), ConceptFactory()
-    worker.queue(first)
-    worker._try_igdb_enrich = lambda concept: worker.queue(late)
-    worker._drain_deferred_igdb_enrich(1)
-    assert worker.queued() == {late.pk}
-
-
-def test_any_other_failure_is_the_callers(worker):
-    def enrich(concept):
-        raise ValueError('a bug')
-
-    worker._try_igdb_enrich = enrich
-    with pytest.raises(ValueError):
-        worker._enrich_or_keep_queued(1, ConceptFactory())
-    assert worker.queued() == set()
-
-
-def test_the_workers_enrichment_raises_a_lost_lock_at_every_step():
-    """Each of its handlers logs and goes on, so each must let these through first."""
-    source = ast.parse(Path('trophies/token_keeper.py').read_text(encoding='utf-8'))
-    enrich = next(node for node in ast.walk(source)
-                  if isinstance(node, ast.FunctionDef) and node.name == '_try_igdb_enrich')
-    for call in ('match_game', 'anchor_game_to_canonical', 'enrich_concept'):
-        (attempt,) = [node for node in ast.walk(enrich) if isinstance(node, ast.Try)
-                      and any(isinstance(n, ast.Call) and getattr(n.func, 'attr', getattr(n.func, 'id', '')) == call
-                              for statement in node.body for n in ast.walk(statement))]
-        first = attempt.handlers[0].body[0]
-        assert ast.unparse(first.test) == 'is_transient(e)' and isinstance(first.body[0], ast.Raise), call
+    setup()
+    monkeypatch.setattr(f'{module}.{broken}', lose_the_connection)
+    monkeypatch.setattr(f'{module}.drop_broken_connection', lambda: replaced.append(command))
+    with pytest.raises(CommandError):
+        call_command(command, stdout=StringIO(), stderr=StringIO())
+    assert replaced == [command]

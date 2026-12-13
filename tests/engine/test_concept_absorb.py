@@ -11,7 +11,7 @@ their concept_trophy_group onto the SURVIVOR's equivalent CTG (matched by
 trophy_group_id), not merely change `concept`. If it doesn't, the row keeps
 pointing at the doomed concept's duplicate CTG and rides its cascade-delete into
 oblivion when the doomed concept is removed. That was the historical review/rating
-loss bug (see CLAUDE.md "absorb() CTG-Cascade Trap").
+loss bug.
 
 Each test merges for real, and a merge ends by deleting the doomed concept, so the
 cascade really fires: a test that only checked the re-point would pass even if the
@@ -184,8 +184,7 @@ def test_rating_dedups_by_profile_and_group_keeping_survivors():
 # -- game list entries (gamelists.GameListItem, 2026-09) ------------------------------------------
 #
 # The rebuilt lists moved from Game keying to Concept keying, which put them inside absorb()'s
-# contract. CLAUDE.md is blunt about what happens to a new Concept FK that does not get a branch
-# here, and lists are a case where the loss would be invisible AND personal: a hunter curated a
+# contract. Lists are a case where a loss would be invisible AND personal: a hunter curated a
 # backlog by hand, an admin merged two catalogue rows months later, and the entry is gone with
 # nothing anywhere saying why.
 

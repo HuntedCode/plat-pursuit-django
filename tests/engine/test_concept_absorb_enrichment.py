@@ -11,8 +11,8 @@ it must travel WITH the match:
   (it cascade-deletes with the doomed concept), never merged in.
 
 That second rule is the "re-anchor bug" guard: merging enrichment unconditionally
-once left survivors showing both matches' developers/genres stacked together (see
-CLAUDE.md). `inherit_match` gates the whole enrichment migration on it.
+once left survivors showing both matches' developers/genres stacked together.
+`inherit_match` gates the whole enrichment migration on it.
 """
 
 import pytest

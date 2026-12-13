@@ -12,6 +12,7 @@ import pytest
 from django.contrib.admin.sites import AdminSite
 from django.contrib.messages import get_messages
 from django.core.management import CommandError, call_command
+from django.db import OperationalError
 from django.db.models.fields.reverse_related import ForeignObjectRel
 from django.urls import reverse
 
@@ -21,13 +22,15 @@ from tests.factories import (
     CommentFactory, ConceptBundleFactory, ConceptFactory, ConceptTrophyGroupFactory, GameFactory,
     IGDBMatchFactory, ProfileFactory, ReviewFactory, StageFactory, UserConceptRatingFactory,
 )
+from trophies.admin import GameAdmin
 from trophies.catalogue_guard import UnguardedDeleteError, deletion_allowed
 from trophies.management.commands import seed_career_demo
 from trophies.models import (
     Checklist, Concept, ConceptTrophyGroup, Contract, ContractBundle, FeaturedGuide, Game, GameFamily, IGDBMatch,
     Roadmap, RoadmapStep, UserConceptRating,
 )
-from trophies.services import concept_merge
+from trophies.services import checked_merge, concept_merge
+from trophies.services.checked_merge import MergeConflictError
 from trophies.services.concept_merge import (
     REGISTRY, DeletionRefused, Exemption, concept_deletion_blockers, exempt_delete, guarded_delete,
     trophy_group_deletion_blockers,
@@ -663,6 +666,34 @@ def test_clearing_a_games_concept_in_the_admin_gives_it_a_stub(game_form):
     rating.refresh_from_db()
     assert game.concept.concept_id.startswith('PP_')
     assert rating.concept_id == game.concept_id
+
+
+def test_a_stub_is_only_announced_once_the_game_is_on_it(game_form, monkeypatch):
+    old = ConceptFactory()
+    game = GameFactory(concept=old)
+    monkeypatch.setattr(checked_merge, '_judge', lambda survivor, doomed, _: (_ for _ in ()).throw(
+        MergeConflictError(survivor, doomed, {'trophies.Review': [1]})))
+    (message,) = game_form(game, concept='')
+    assert 'Nothing was saved' in message
+    assert not Concept.objects.filter(concept_id__startswith='PP_').exists()
+
+
+def test_a_save_that_lost_a_race_says_to_try_again(game_form, monkeypatch):
+    game = GameFactory(concept=ConceptFactory(), title_name='As it was')
+    monkeypatch.setattr(Game, 'add_concept', lambda *args, **kwargs: (_ for _ in ()).throw(
+        OperationalError('deadlock detected')))
+    (message,) = game_form(game, concept=ConceptFactory().pk, title_name='Renamed too')
+    assert 'Nothing was saved' in message and 'Try again' in message
+    game.refresh_from_db()
+    assert game.title_name == 'As it was'
+
+
+def test_a_page_that_fails_to_load_is_not_sent_back_to_itself(admin_client, monkeypatch):
+    game = GameFactory(concept=ConceptFactory())
+    monkeypatch.setattr(GameAdmin, 'get_object', lambda *args, **kwargs: (_ for _ in ()).throw(
+        OperationalError('deadlock detected')))
+    with pytest.raises(OperationalError):
+        admin_client.get(reverse('admin:trophies_game_change', args=[game.pk]))
 
 
 def test_the_admin_form_saves_a_game_whose_concept_is_not_touched(game_form):

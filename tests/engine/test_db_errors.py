@@ -29,7 +29,8 @@ committed = pytest.mark.django_db(transaction=True, serialized_rollback=True)
     'connection failed: connection refused', 'the connection is closed', 'the connection is lost',
     'consuming input failed: server closed the connection unexpectedly', 'FATAL: the database system is not yet '
     'accepting connections', 'consuming input failed: could not receive data from server: Connection reset by peer',
-    'connection timed out',
+    'connection timed out', 'SSL connection has been closed unexpectedly', 'SSL SYSCALL error: EOF detected',
+    'SSL SYSCALL error: Connection reset by peer',
 ])
 def test_a_connection_that_died_is_retried(message):
     error = OperationalError(message)

@@ -1567,12 +1567,10 @@ def merge_branch(lock: RoadmapEditLock, profile) -> RoadmapRevision:
         if not current_lock.is_held_by(profile):
             raise MergeError("Lock is no longer held by you.")
 
-        roadmap = (
-            Roadmap.objects
-            .select_for_update()
-            .select_related('concept_trophy_group')
-            .get(pk=current_lock.roadmap_id)
-        )
+        # Never joined to its trophy group: that would lock the group too, after the roadmap, where a concept merge
+        # takes them the other way round. And a merge that just moved the roadmap to another group would make the
+        # joined row stop matching, so the save would find no roadmap at all.
+        roadmap = Roadmap.objects.select_for_update().get(pk=current_lock.roadmap_id)
 
         # Published guides are publisher-only. A lock on a published guide
         # could only be held by a non-publisher if the guide was published

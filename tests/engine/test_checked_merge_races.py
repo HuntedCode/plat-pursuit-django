@@ -28,11 +28,13 @@ from tests.factories import (
     TrophyFactory, TrophyGroupFactory, UserConceptRatingFactory, UserFactory,
 )
 from trophies.models import (
-    BlurbReport, Concept, ConceptTrophyGroup, Game, ModerationAction, Review, Roadmap, Stage, UserConceptRating,
+    BlurbReport, Concept, ConceptTrophyGroup, Game, ModerationAction, Review, Roadmap, RoadmapEditLock, Stage,
+    UserConceptRating,
 )
-from trophies.services import checked_merge, concept_merge, moderation_service, review_service
+from trophies.services import catalogue_locks, checked_merge, concept_merge, moderation_service, review_service
 from trophies.services.concept_trophy_group_service import ConceptTrophyGroupService
 from trophies.services.curated_group_service import Pack, apply_split
+from trophies.services.roadmap_merge_service import merge_branch
 from trophies.services.roadmap_service import RoadmapService
 from trophies.util_modules.db_errors import lock_error
 
@@ -267,6 +269,16 @@ def test_rating_a_concept_that_was_just_merged_away_says_not_found(paused_merge,
     assert not UserConceptRating.objects.filter(profile=profile).exists()
 
 
+def test_the_base_group_made_for_a_first_rating_waits_for_a_merge(paused_merge):
+    """The concept has no groups yet, and the merge is bringing one."""
+    survivor, doomed = ConceptFactory(), ConceptFactory()
+    arriving = ConceptTrophyGroupFactory(concept=doomed, trophy_group_id='default')
+    other = _while_merging(paused_merge, survivor, doomed,
+                           lambda: ConceptTrophyGroupService.ensure_base_group(survivor))
+    assert other.finish() == arriving
+    assert _gone(doomed)
+
+
 def test_reviewing_the_survivor_during_a_merge_finds_the_review_that_moved(paused_merge, anyone_may_rate):
     survivor, kept_group, doomed, doomed_group = _pair()
     profile = ProfileFactory()
@@ -286,6 +298,31 @@ def test_opening_the_survivors_roadmap_during_a_merge_opens_the_one_that_moved(p
                             lambda: RoadmapService.get_roadmap_for_editor(survivor)).finish()
     assert opened.pk == moved.pk
     assert Roadmap.objects.count() == 1
+
+
+def _editing(roadmap):
+    author = ProfileFactory(roadmap_role='editor')
+    return author, RoadmapEditLock.objects.create(roadmap=roadmap, holder=author)
+
+
+def test_saving_a_roadmap_during_a_merge_saves_the_one_that_moved(paused_merge):
+    """Its trophy group is a duplicate, so the roadmap is on another group by the time the save gets its lock."""
+    survivor, kept_group, doomed, doomed_group = _pair()
+    roadmap = Roadmap.objects.create(concept=doomed, concept_trophy_group=doomed_group, introduction='Start here.')
+    author, edit = _editing(roadmap)
+    _while_merging(paused_merge, survivor, doomed, lambda: merge_branch(edit, author)).finish()
+    roadmap.refresh_from_db()
+    assert (roadmap.concept_id, roadmap.concept_trophy_group_id) == (survivor.pk, kept_group.pk)
+
+
+def test_saving_a_roadmap_takes_no_lock_on_its_trophy_group():
+    """The merge takes the group first and the roadmap after it. A save holding the roadmap and wanting the group is
+    the other half of a deadlock."""
+    _, _, concept, group = _pair()
+    author, edit = _editing(Roadmap.objects.create(concept=concept, concept_trophy_group=group))
+    with transaction.atomic():
+        ConceptTrophyGroup.objects.select_for_update().get(pk=group.pk)
+        concurrency.start(lambda: merge_branch(edit, author), 'save').finish()
 
 
 def test_a_writer_that_skips_the_hold_can_deadlock_and_still_loses_nothing_saved(paused_merge):
@@ -566,12 +603,24 @@ def test_adding_to_a_list_during_a_merge_in_it_keeps_its_order_and_count(paused_
     assert game_list.game_count == 2
 
 
-def test_adding_the_survivor_to_a_list_holding_the_doomed_concept_never_deadlocks(paused_merge):
-    """The pair that used to: the add held the list and wanted the concept, the merge the reverse."""
+def test_adding_the_survivor_to_a_list_holding_the_doomed_concept_never_deadlocks(monkeypatch):
+    """The pair that used to: the add held the list and wanted the concept, the merge the reverse. So the merge is
+    held where it has the concepts and not yet the lists."""
     survivor, doomed, owner = ConceptFactory(), ConceptFactory(), ProfileFactory()
     game_list = _list(owner, doomed)
-    other = _while_merging(paused_merge, survivor, doomed,
-                           lambda: game_list_service.add_concept(game_list, owner, survivor))
+    pause, lock_rows = Pause(), checked_merge._lock_rows
+
+    def pause_then_lock(*args, **kwargs):
+        pause.here()
+        lock_rows(*args, **kwargs)
+
+    monkeypatch.setattr(checked_merge, '_lock_rows', pause_then_lock)
+    merger = concurrency.start(lambda: _merge(survivor, doomed), 'merge')
+    pause.wait()
+    other = concurrency.start(lambda: game_list_service.add_concept(game_list, owner, survivor), 'add')
+    other.wait_until_blocked()
+    pause.release()
+    assert merger.finish() is True
     with pytest.raises(game_list_service.ListError, match='already on this list'):
         other.finish()
     assert _positions(game_list) == [(survivor.pk, 0)]
@@ -722,6 +771,18 @@ def test_a_curated_split_waits_for_a_merge_into_its_concept(paused_merge):
         game, [Pack(name='Extra pack', trophy_ids=(2,))], actor=None, reason='A pack of its own.')).finish()
 
     assert survivor.concept_trophy_groups.filter(trophy_group_id=result.group_ids['Extra pack']).exists()
+
+
+def test_a_split_holds_its_concept_until_it_commits():
+    concept = ConceptFactory()
+    game = GameFactory(concept=concept)
+    TrophyGroupFactory(game=game, trophy_group_id='default')
+    for trophy_id in range(3):
+        TrophyFactory(game=game, trophy_id=trophy_id, trophy_type='bronze', trophy_group_id='default')
+    with transaction.atomic():
+        apply_split(game, [Pack(name='Extra pack', trophy_ids=(2,))], actor=None, reason='A pack of its own.')
+        held = {key for key, (_, mode) in catalogue_locks._ledger().held.items() if mode == catalogue_locks.UPDATE}
+        assert ('trophies.Concept', concept.pk) in held
 
 
 # --- a game changing concept ----------------------------------------------------------------------------------------

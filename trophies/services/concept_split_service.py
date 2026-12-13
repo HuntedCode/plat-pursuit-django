@@ -129,7 +129,7 @@ def split_compilation(*, concept, user=None):
             )
         if len(games) < 2:
             raise ConceptSplitError(
-                f'Concept {concept.concept_id} has {len(games)} Game(s) — need 2+ to split.'
+                f'Concept {concept.concept_id} has {len(games)} Game(s); need 2+ to split.'
             )
         locked = [g for g in games if g.concept_lock]
         if locked:

@@ -540,7 +540,7 @@ def try_anchor_new_game(game):
          resolve, then returns None for the caller to fall back to its
          existing PSN/stub placement.
 
-      3. No IGDB match at all, or another worker placed the Game first —
+      3. No IGDB match at all, or another worker placed the Game first:
          returns None silently.
 
     An IGDB failure is logged and returns None, so the caller's fallback
@@ -795,7 +795,7 @@ def _record_flagged(plan, *, canonical_id, raw_igdb_id, label):
 def anchor_concept_to_canonical(source_concept, canonical_igdb_id, *, user=None) -> dict:
     """Manually anchor a deferred source Concept's Games to a staff-provided IGDB id.
 
-    Bypasses `match_game` (the matcher couldn't find a hit on its own — that's why this Concept is deferred).
+    Bypasses `match_game` (the matcher found no hit on its own, which is why this Concept is deferred).
     Everything downstream of matching runs as normal: the target Concept is found or created and refreshed from IGDB
     first, then every Game is vetted (`vet_join`). Clean Games move together in one transaction, whatever their
     `concept_lock`; flagged Games get a `ConceptJoinReview` entry. A source left without games is merged into the

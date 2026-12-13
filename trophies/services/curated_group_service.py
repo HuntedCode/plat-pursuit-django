@@ -145,8 +145,9 @@ def _cleaned(packs):
 
 def _lock_for_split(game):
     """Everything a split locks, in the catalogue order: other splits, the list, its concept. Returns the list as it
-    now is. The concept is held so that no merge moves it, and no rating, roadmap or badge stage reaches one of its
-    groups, between this split's checks and its commit."""
+    now is. The concept is held so that no merge moves it, and no rating or roadmap reaches one of its groups, between
+    this split's checks and its commit. A badge stage still can: it names the group, not the concept. Removing a group
+    therefore goes through the guarded delete, which looks again under the group's own lock."""
     lock_advisory(SPLIT_LOCK_KEY)
     if not lock(Game, [game.pk], rank=(GAME,)):
         raise CuratedGroupError('This list no longer exists.')

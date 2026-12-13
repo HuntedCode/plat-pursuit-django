@@ -269,7 +269,7 @@ class Command(BaseCommand):
         except Exception as exc:
             self.failed += 1
             names = ', '.join(repr(concept.concept_id) for concept in concepts)
-            self.stderr.write(self.style.ERROR(f'  {names}: failed, nothing moved — {exc}'))
+            self.stderr.write(self.style.ERROR(f'  {names}: failed, nothing moved: {exc}'))
             drop_broken_connection()
             return
         # Only now: a plan that went stale and was made again must not be counted or shown twice.
@@ -366,7 +366,7 @@ class Command(BaseCommand):
         counts['concepts_processed'] += 1
         here = {game.pk: game for game in plan.games_of(source_concept)}
         if not here:
-            lines.append(f'  {source_concept.concept_id!r}: empty — marking done')
+            lines.append(f'  {source_concept.concept_id!r}: empty, marking done')
             plan.details['stamps'].append(source_concept)
             return
         proposals = [
@@ -396,7 +396,7 @@ class Command(BaseCommand):
 
         # Case 2: no Game matched IGDB at all → leave source as-is.
         if not matched_groups:
-            lines.append(f'  {ctx}: NO_MATCH for all games — deferred')
+            lines.append(f'  {ctx}: NO_MATCH for all games, deferred')
             counts['concepts_deferred_no_match'] += 1
             return
 

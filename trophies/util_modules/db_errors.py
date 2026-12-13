@@ -20,6 +20,7 @@ _CONNECTION_PHRASES = (
     'connection failed', 'the connection is closed', 'the connection is lost', 'not yet accepting connections',
     'could not connect', 'could not receive data from server', 'could not send data to server',
     'server closed the connection', 'terminating connection', 'connection refused', 'connection timed out',
+    'ssl connection has been closed', 'ssl syscall error', 'connection reset by peer',
     'database is locked',
 )
 

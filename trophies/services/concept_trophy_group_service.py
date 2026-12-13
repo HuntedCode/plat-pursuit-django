@@ -23,17 +23,18 @@ class ConceptTrophyGroupService:
         """Discover all unique trophy_group_ids across all games in this concept
         and create/update ConceptTrophyGroup entries.
 
-        Called after trophy groups are synced in token_keeper._job_sync_trophy_groups().
-
         Args:
             concept: Concept instance to sync trophy groups for
+
+        Returns:
+            bool: False when the concept no longer exists (it was merged away), and nothing was done
         """
         from trophies.models import TrophyGroup, ConceptTrophyGroup
 
         # Before reading: a merge may be moving this concept's groups right now.
         if not hold_concept(concept.pk):
             logger.info(f"Concept pk={concept.pk} no longer exists; its trophy groups were not synced")
-            return
+            return False
 
         # Get all TrophyGroups for games belonging to this concept
         trophy_groups = (
@@ -73,6 +74,23 @@ class ConceptTrophyGroupService:
             sort_order += 1
 
         logger.debug(f"Synced {len(seen)} ConceptTrophyGroups for concept {concept.id}")
+        return True
+
+    @staticmethod
+    def sync_for_game(game):
+        """`sync_for_concept` for whichever concept `game` is on now, not the one it was on when it was loaded: the
+        sync job asks PSN in between, and a merge may have moved the game meanwhile.
+
+        Returns whether the game has a concept.
+        """
+        for _ in range(2):      # a merge that lands between the read and the hold is found by the second read
+            game.refresh_from_db(fields=['concept'])
+            if game.concept_id is None:
+                return False
+            if ConceptTrophyGroupService.sync_for_concept(game.concept):
+                return True
+        logger.warning(f"Trophy groups of {game.np_communication_id} did not reach a concept: it kept moving")
+        return True
 
     @staticmethod
     def detect_mismatches(concept):
