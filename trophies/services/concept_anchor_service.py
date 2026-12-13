@@ -434,7 +434,8 @@ class TargetPreparer:
     def empty_sibling(self, raw_igdb_id, raw_data):
         """A concept of its own for a second trophy list of an IGDB version that already has a concept.
 
-        Always a concept nothing is on: a new one, or one an earlier attempt created and never used.
+        Always a concept nothing is on: a new one, or one an earlier attempt created, matched and never used. (One
+        whose matching failed is not recognised; `cleanup_empty_concepts` removes it.)
         """
         from trophies.models import Concept
         from trophies.services.concept_merge import concept_deletion_blockers
@@ -766,7 +767,9 @@ def _write_sync_review(game, match, cross, extra_flags=()):
                 'identity_check_data': identity_data,
             },
         )
-    except Exception:
+    except Exception as exc:
+        if is_transient(exc):
+            raise       # the job runs again; once the game has its fallback concept, nothing would write this review
         logger.exception(
             f'_write_sync_review: failed to write review for game pk={game.pk}'
         )

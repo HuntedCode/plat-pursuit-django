@@ -10,7 +10,7 @@ import pytest
 
 from tests import worker_import_guard
 
-# Before Django loads, so nothing can import the worker first.
+# Before any test module is imported. Django is already set up by then, but starting it does not import the worker.
 worker_import_guard.install()
 
 

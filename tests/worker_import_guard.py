@@ -2,7 +2,7 @@
 
 The module ends by building a `TokenKeeper`, which logs in to PSN with whatever credentials the environment holds and
 starts its health and job threads. Two management commands import it at the top, so a test can reach it without naming
-it. `install()` (from the root conftest, before Django loads) makes the import itself fail, so nothing is started.
+it. `install()` (from the root conftest, before any test module is imported) makes the import itself fail, so nothing is started.
 
 Code that catches every exception would hide that, so each attempt is also recorded, and `fail_on_attempt()` fails the
 test that made it. To test the worker's methods, compile them from source: `tests/worker_source.py`.

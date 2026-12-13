@@ -590,10 +590,10 @@ def test_backfill_carries_on_past_a_failure_and_ends_in_an_error(monkeypatch):
     Game.objects.filter(pk__in=[first.pk, second.pk]).update(concept=None)
     real = Concept.create_default_concept
 
-    def fail_on_first(game):
+    def fail_on_first(game, **kwargs):
         if game.pk == first.pk:
             raise RuntimeError('no')
-        return real(game)
+        return real(game, **kwargs)
 
     monkeypatch.setattr(Concept, 'create_default_concept', staticmethod(fail_on_first))
     with pytest.raises(CommandError, match='1 game'):
@@ -666,6 +666,21 @@ def test_clearing_a_games_concept_in_the_admin_gives_it_a_stub(game_form):
     rating.refresh_from_db()
     assert game.concept.concept_id.startswith('PP_')
     assert rating.concept_id == game.concept_id
+
+
+def test_the_admin_asks_for_a_stub_id_before_it_writes_the_game(game_form, monkeypatch):
+    """Asking waits on Redis, and a written row keeps sync out of the game until the form is done."""
+    game = GameFactory(concept=ConceptFactory(), title_name='As it was')
+    real, titles = Concept.next_stub_id, []
+
+    def asked():
+        titles.append(Game.objects.get(pk=game.pk).title_name)
+        return real()
+
+    monkeypatch.setattr(Concept, 'next_stub_id', staticmethod(asked))
+    game_form(game, concept='', title_name='Renamed')
+    game.refresh_from_db()
+    assert titles == ['As it was'] and game.title_name == 'Renamed' and game.concept.concept_id.startswith('PP_')
 
 
 def test_a_stub_is_only_announced_once_the_game_is_on_it(game_form, monkeypatch):

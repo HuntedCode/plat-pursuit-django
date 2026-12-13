@@ -264,6 +264,14 @@ def test_another_job_has_its_own_tries():
     assert keeper._keeps_losing_its_session('sync_title_id', ['A'], 8) is False
 
 
+def test_a_job_with_long_arguments_is_counted_under_a_short_key():
+    redis = fakeredis.FakeRedis()
+    keeper = worker('_keeps_losing_its_session', redis_client=redis)
+    keeper._keeps_losing_its_session('sync_title_stats', [['CUSA00001_00'] * 500], 7)
+    (key,) = redis.keys()
+    assert len(key) < 100
+
+
 def test_a_job_is_run_again_when_its_losses_cannot_be_counted():
     keeper = worker('_keeps_losing_its_session', redis_client=SimpleNamespace(incr=_raises(ConnectionError())))
     assert keeper._keeps_losing_its_session('sync_title_id', ['A'], 7) is False

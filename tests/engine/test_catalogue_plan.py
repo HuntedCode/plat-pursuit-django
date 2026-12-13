@@ -515,7 +515,33 @@ def test_a_collision_goes_to_staff_and_the_game_gets_a_stub(igdb):
     assert ConceptJoinReview.objects.get(game=game).flag_reasons == ['concept_id_collision']
 
 
-def test_a_batch_of_orphans_goes_on_with_a_new_connection(monkeypatch):
+def test_a_review_that_lost_a_lock_is_written_by_the_next_try(igdb, monkeypatch):
+    """Swallowed, the game would get its stub, and nothing looks at a placed game again: staff would never hear."""
+    game = _new_game(igdb, 71)
+    _anchored(99, concept_id='71')
+    real = concept_anchor_service._upsert_or_reopen_join_review
+
+    def lose_the_lock(*args, **kwargs):
+        raise OperationalError('canceling statement due to lock timeout')
+
+    monkeypatch.setattr(concept_anchor_service, '_upsert_or_reopen_join_review', lose_the_lock)
+    with pytest.raises(OperationalError):
+        place_concept_less_game(game)
+    assert _concept_of(game) == [None]
+
+    monkeypatch.setattr(concept_anchor_service, '_upsert_or_reopen_join_review', real)
+    assert place_concept_less_game(game)[0] == 'stubbed'
+    assert ConceptJoinReview.objects.filter(game=game, status='pending').exists()
+
+
+@pytest.mark.parametrize('module, run', [
+    ('trophies.services.concept_anchor_service', place_profile_orphan_games),
+    ('trophies.management.commands.trigger_concept_health_checks',
+     lambda profile: call_command('trigger_concept_health_checks', stdout=StringIO(), stderr=StringIO())),
+])
+def test_a_batch_of_orphans_goes_on_with_a_new_connection(monkeypatch, module, run):
+    """One module per case. The command copies the service's function when it is first imported: with both replaced in
+    one test, it could copy the replacement and keep it for every later test."""
     profile, replaced = ProfileFactory(), []
     for _ in range(2):
         ProfileGameFactory(profile=profile, game=GameFactory(concept=None))
@@ -523,14 +549,10 @@ def test_a_batch_of_orphans_goes_on_with_a_new_connection(monkeypatch):
     def lose_the_connection(game):
         raise OperationalError('the connection is closed')
 
-    monkeypatch.setattr(concept_anchor_service, 'place_concept_less_game', lose_the_connection)
-    monkeypatch.setattr(concept_anchor_service, 'drop_broken_connection', lambda: replaced.append(1))
-    assert place_profile_orphan_games(profile) == 0
-    command = 'trophies.management.commands.trigger_concept_health_checks'
-    monkeypatch.setattr(f'{command}.place_concept_less_game', lose_the_connection)
-    monkeypatch.setattr(f'{command}.drop_broken_connection', lambda: replaced.append(1))
-    call_command('trigger_concept_health_checks', stdout=StringIO(), stderr=StringIO())
-    assert len(replaced) == 4
+    monkeypatch.setattr(f'{module}.place_concept_less_game', lose_the_connection)
+    monkeypatch.setattr(f'{module}.drop_broken_connection', lambda: replaced.append(1))
+    run(profile)
+    assert len(replaced) == 2
 
 
 # --- staff anchoring -----------------------------------------------------------------------------------------------
@@ -854,17 +876,28 @@ def test_reviews_without_a_fingerprint_are_not_taken_for_the_same_list(igdb):
 # --- compilations --------------------------------------------------------------------------------------------------
 
 
-def test_a_split_asks_redis_before_it_takes_any_lock(igdb, monkeypatch):
+@pytest.fixture
+def redis_never_under_locks(igdb, monkeypatch):
     class Redis(fakeredis.FakeStrictRedis):
         def execute_command(self, *args, **options):
             assert not locks_held(), f'{args[0]} while other workers wait for the locks'
             return super().execute_command(*args, **options)
 
     monkeypatch.setattr('trophies.util_modules.cache.redis_client', Redis())
+
+
+def test_a_split_asks_redis_before_it_takes_any_lock(redis_never_under_locks):
     parent = ConceptFactory()
     for _ in range(3):
         _game(parent)
     assert split_compilation(concept=parent).child_concepts.count() == 2
+
+
+def test_the_stub_backfill_asks_redis_before_it_takes_any_lock(redis_never_under_locks):
+    game = GameFactory(concept=None)
+    out, failed = _run('backfill_default_concepts')
+    game.refresh_from_db()
+    assert failed is None and game.concept.concept_id.startswith('PP_'), out
 
 
 def test_a_compilation_that_gains_a_game_as_the_split_starts_is_left_alone(igdb, monkeypatch):
@@ -1077,6 +1110,55 @@ def test_one_version_never_ends_up_on_two_concepts(igdb):
     assert _concept_of(other_list) == [busier.pk]
     assert ConceptJoinReview.objects.get(game=other_list).proposed_concept == remaster
     assert 'Games moved:                   3' in out
+
+
+def test_a_version_moved_on_to_its_own_concept_takes_later_games_with_it(igdb):
+    """As above, with a third concept judged after the move: '250' still carries the version's match, but is empty."""
+    family = _family(igdb)
+    misnamed = _anchored(251, concept_id='250', raw_response={'id': 251, 'version_parent': {'id': 250}})
+    Concept.objects.filter(pk=misnamed.pk).update(family=family)
+    busiest, last = ConceptFactory(family=family), ConceptFactory(family=family)
+    games = [_game(concept) for concept in (busiest, busiest, busiest, misnamed, misnamed, last)]
+    igdb.matches.update({game.pk: 251 for game in games})
+
+    out, failed = _run('anchor_concepts', '--family', str(family.pk))
+
+    assert failed is None, out
+    assert _concept_of(*games) == [Concept.objects.get(concept_id='251').pk] * 6
+    assert _gone(misnamed) and _gone(busiest) and _gone(last)
+
+
+@pytest.mark.parametrize('sibling_is_busier', [True, False])
+def test_two_concepts_already_standing_for_a_version_become_the_one_with_its_id(igdb, sibling_is_busier):
+    """Each is the other's target when it is judged, so the games may travel there and back. A third concept's follow."""
+    family = _family(igdb)
+    primary, sibling = _anchored(250), _anchored(250, concept_id='250-2')
+    Concept.objects.filter(pk__in=[primary.pk, sibling.pk]).update(family=family)
+    few, many = (primary, sibling) if sibling_is_busier else (sibling, primary)
+    games = [_game(concept) for concept in (many, many, many, few, few, ConceptFactory(family=family))]
+    igdb.matches.update({game.pk: 250 for game in games})
+
+    out, failed = _run('anchor_concepts', '--family', str(family.pk))
+
+    assert failed is None, out
+    assert _concept_of(*games) == [primary.pk] * 6 and _gone(sibling)
+
+
+def test_a_version_given_a_new_concept_is_not_then_found_on_the_old_one(igdb):
+    """The first concept carries the version's match under a PSN id. Its games get '250', and the next one's follow."""
+    family = _family(igdb)
+    old, other = _anchored(250, concept_id='PSN900'), ConceptFactory(family=family)
+    Concept.objects.filter(pk=old.pk).update(family=family)
+    games = [_game(old), _game(old), _game(other)]
+    igdb.matches.update({game.pk: 250 for game in games})
+
+    preview, _ = _run('anchor_concepts', '--family', str(family.pk), '--dry-run')
+    out, failed = _run('anchor_concepts', '--family', str(family.pk))
+
+    assert failed is None, out
+    assert _concept_of(*games) == [Concept.objects.get(concept_id='250').pk] * 3
+    for report in (preview, out):
+        assert 'Targets created:               1' in report and 'Targets reused:                0' in report
 
 
 def test_a_target_shared_by_several_concepts_is_counted_once(igdb):

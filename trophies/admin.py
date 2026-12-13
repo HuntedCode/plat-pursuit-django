@@ -529,11 +529,12 @@ class GameAdmin(admin.ModelAdmin):
         # Every other field first, with the concept as it was: moving a game is `add_concept`'s job alone. It takes
         # the catalogue locks, merges the concept this one leaves empty, and checks nothing was lost.
         concept = obj.concept
+        stub_id = Concept.next_stub_id() if concept is None else None   # waits on Redis, so before any row is written
         obj.concept_id = form.initial.get('concept')
         super().save_model(request, obj, form, change)
         if concept is None:
             # A game always has a concept, and whatever the old one holds needs somewhere to go.
-            concept = Concept.create_default_concept(obj)
+            concept = Concept.create_default_concept(obj, concept_id=stub_id)
         obj.add_concept(concept, force=True, source='admin')
         if form.cleaned_data['concept'] is None:
             messages.info(

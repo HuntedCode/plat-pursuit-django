@@ -43,9 +43,10 @@ class Command(BaseCommand):
 
     def _stub(self, pk):
         """The game on its new stub, or None if it found a concept (or was deleted) since the list was read."""
+        stub_id = Concept.next_stub_id()    # waits on Redis, so before the lock
         with operation():
             lock(Game, [pk], rank=(GAME,))
             game = Game.objects.filter(pk=pk, concept__isnull=True).first()
             if game is not None:
-                game.add_concept(Concept.create_default_concept(game), source='command')
+                game.add_concept(Concept.create_default_concept(game, concept_id=stub_id), source='command')
             return game

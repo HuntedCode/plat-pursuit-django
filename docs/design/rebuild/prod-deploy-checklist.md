@@ -1851,3 +1851,17 @@ No migration. The founder holds every step; the full procedure is kept in the pr
       `TOKEN_KEEPER_DRAIN_SECONDS` to match (shutdown delay = drain seconds + at least 10 s). Starting point
       until job durations are measured from the logs: 120 s and 105 s. Untouched, the defaults (30 s and 20 s) still
       fit. Check step 3's overlap first: a longer drain lengthens it. See [token-keeper.md](../../architecture/token-keeper.md), Graceful Shutdown.
+
+## 2026-12-13 - Checked concept merges (branch `feature/catalogue/checked-merge`)
+
+No migration and no new environment variable. The founder holds every step.
+
+- [ ] **1. Before deploying:** a quiet hour; `refresh_profiles` suspended about 30 minutes ahead; no staff concept
+      actions or manual commands in the window, because the web service and the workers change over at different
+      moments and the old code does not take the new locks; queues empty on the token monitor. Keep the output of
+      `python manage.py check_catalogue_integrity` as the baseline.
+- [ ] **2. After deploying:** both workers run the merge commit; `check_catalogue_integrity` shows nothing new against
+      the baseline; re-enable `refresh_profiles`.
+- [ ] **3. For the first days, in the worker and web logs:** `merge committed` is the normal line. Look into
+      `merge attempt refused` (staff must resolve the two concepts it names), `merge attempt failed`,
+      `while holding catalogue locks`, and a job given up after losing its database session too many times.

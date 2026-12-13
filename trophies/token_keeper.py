@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import time
@@ -710,7 +711,8 @@ class TokenKeeper:
         error always says so. A job that overruns every time would otherwise be queued again forever, holding its
         locks each time. A real outage costs a job one or two: the worker waits for the database before it goes on.
         """
-        key = f"sync_job_session_losses:{profile_id}:{job_type}:{json.dumps(args)}"
+        digest = hashlib.sha256(json.dumps(args).encode()).hexdigest()[:16]     # some jobs carry long lists
+        key = f"sync_job_session_losses:{profile_id}:{job_type}:{digest}"
         try:
             losses = redis_client.incr(key)
             redis_client.expire(key, 3600)

@@ -283,7 +283,8 @@ class Command(BaseCommand):
 
     def _make_plan(self, matched, preparer):
         plan = Plan()
-        plan.details = {'counts': Counter(), 'lines': [], 'empty': [], 'reviews': [], 'moved': set(), 'targets': {}}
+        plan.details = {'counts': Counter(), 'lines': [], 'empty': [], 'reviews': [], 'moved': set(), 'targets': {},
+                        'settled': {}}
         by_game = {p['game'].pk: p for _, proposals in matched for p in proposals}
         for source_concept, _ in matched:
             self._plan_concept(plan, preparer, source_concept, by_game)
@@ -482,7 +483,17 @@ class Command(BaseCommand):
 
     def _target_for(self, plan, preparer, raw_igdb_id, canonical_id, raw_data, source_concept):
         """The Concept for this IGDB version, created and refreshed unless this is a dry run (None when a dry run
-        would have created it). Raises `TargetCollision`: a Concept of another family has the slot."""
+        would have created it). Raises `TargetCollision`: a Concept of another family has the slot.
+
+        The whole batch uses the Concept the version was last given. Looking it up again would read the catalogue as
+        it was before this plan, and could find a Concept the plan has already emptied. Only that Concept's own turn
+        may look again, when it doesn't have the version's natural id: its Games, arrivals included, then move on.
+        """
+        settled = plan.details['settled']
+        if raw_igdb_id in settled:
+            target = settled[raw_igdb_id]
+            if target is None or target.pk != source_concept.pk or target.concept_id == str(raw_igdb_id):
+                return target
         if self.dry_run:
             target, _ = find_target(raw_igdb_id, canonical_id, exclude_pk=source_concept.pk)
             created = target is None
@@ -492,6 +503,7 @@ class Command(BaseCommand):
             created = target.pk in preparer.created
         # By version where there is nothing yet. Several Concepts of a batch may share a target, which counts once.
         plan.details['targets'][target.pk if target else f'version {raw_igdb_id}'] = created
+        settled[raw_igdb_id] = target
         return target
 
     # ------------------------------------------------------------------
