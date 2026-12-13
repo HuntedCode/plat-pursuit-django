@@ -26,6 +26,7 @@ from trophies.services.npsso_age import (
     is_npsso_rejected_error, npsso_age_days, npsso_age_level, npsso_first_seen, record_npsso_rejected,
     record_npsso_login,
 )
+from trophies.util_modules.db_errors import RETRYABLE_CLASSES, is_connection_error, is_transient, lock_error
 from trophies.util_modules.constants import TITLE_ID_BLACKLIST, TITLE_STATS_SUPPORTED_PLATFORMS
 from trophies.util_modules.language import detect_asian_language
 from trophies.services import region_service
@@ -36,6 +37,7 @@ from trophies.services.profile_stats_service import update_profile_games, update
 from trophies.services.badge_apply import evaluate_for_sync
 from trophies.discord_utils.discord_notifications import flush_platinum_announcements
 from trophies.services import sync_backoff
+from trophies.services.checked_merge import look_up_again_next_sync
 from trophies.services.concept_anchor_service import (
     PLACED_STUBBED, place_concept_less_game, place_profile_orphan_games, try_anchor_new_game,
 )
@@ -605,23 +607,13 @@ class TokenKeeper:
                     logger.warning(f"[profile {profile_id}] {job_type} SLOW dur={job_duration:.1f}s")
 
                 logger.info(f"[profile {profile_id}] {job_type} DONE dur={job_duration:.1f}s")
-            except OperationalError as db_err:
-                err_msg = str(db_err).lower()
-                is_lock_error = "deadlock detected" in err_msg or "lock timeout" in err_msg
-                is_connection_error = any(phrase in err_msg for phrase in [
-                    "connection failed", "the connection is closed",
-                    "not yet accepting connections", "could not connect",
-                    "server closed the connection", "connection refused",
-                    "connection timed out", "database is locked",
-                ])
+            except RETRYABLE_CLASSES as db_err:
+                lock_kind = lock_error(db_err)
+                lost_connection = is_connection_error(db_err)
 
-                if is_lock_error or is_connection_error:
-                    if is_lock_error:
-                        error_type = "Deadlock" if "deadlock" in err_msg else "Lock timeout"
-                        delay = 2
-                    else:
-                        error_type = "DB connection error"
-                        delay = 5
+                if lock_kind or lost_connection:
+                    error_type = lock_kind or "DB connection error"
+                    delay = 2 if lock_kind else 5
 
                     logger.warning(
                         f"{error_type} in {job_type} for profile {profile_id}, "
@@ -647,10 +639,13 @@ class TokenKeeper:
                             self._drain.release()
 
                     # Block until DB is back before popping more jobs
-                    if is_connection_error:
+                    if lost_connection:
                         self._wait_for_db()
                 else:
-                    logger.error(f"Database error in job worker: {db_err}")
+                    logger.exception(
+                        "Database error in job worker: job_type=%s queue=%s profile_id=%s",
+                        job_type, queue_name, profile_id,
+                    )
                 self._check_stuck_instances()
             except PSNOutageError:
                 logger.warning(
@@ -1651,21 +1646,19 @@ class TokenKeeper:
             # Deadlock/lock-timeout errors are transient (our fault, not the user's).
             # Instead of marking 'error', reset to 'synced' with a stale last_synced
             # so the cron picks the profile up for a normal profile_refresh.
-            if isinstance(e, OperationalError):
-                err_msg = str(e).lower()
-                if "deadlock detected" in err_msg or "lock timeout" in err_msg:
-                    logger.warning(
-                        f"Deadlock/lock-timeout in sync_complete for profile {profile_id}, "
-                        f"resetting for cron retry: {e}"
-                    )
-                    try:
-                        profile.refresh_from_db()
-                        profile.last_synced = profile.last_synced - timedelta(days=10)
-                        profile.sync_status = 'synced'
-                        profile.save(update_fields=['last_synced', 'sync_status'])
-                    except Profile.DoesNotExist:
-                        logger.warning(f"Profile {profile_id} no longer exists during deadlock recovery.")
-                    return
+            if lock_error(e):
+                logger.warning(
+                    f"Deadlock/lock-timeout in sync_complete for profile {profile_id}, "
+                    f"resetting for cron retry: {e}"
+                )
+                try:
+                    profile.refresh_from_db()
+                    profile.last_synced = profile.last_synced - timedelta(days=10)
+                    profile.sync_status = 'synced'
+                    profile.save(update_fields=['last_synced', 'sync_status'])
+                except Profile.DoesNotExist:
+                    logger.warning(f"Profile {profile_id} no longer exists during deadlock recovery.")
+                return
 
             logger.exception(f"Error during sync_complete for profile {profile_id}: {e}")
             try:
@@ -2119,7 +2112,6 @@ class TokenKeeper:
             else:
                 # PSN returned no usable metadata (empty, sparse, or errorCode). Fall
                 # back to a default concept so the Game still has something to group.
-                profile.increment_sync_progress()
                 error_code = details.get('errorCode') if details else None
                 if error_code is not None:
                     logger.warning(f"Concept for {title_id.title_id} returned errorCode: {error_code}")
@@ -2140,11 +2132,18 @@ class TokenKeeper:
                             logger.info(f"Created default concept for {game.title_name}")
                         else:
                             logger.info(f"Placed {game.title_name} ({outcome})")
-                    except Exception:
+                    except Exception as e:
+                        if is_transient(e):
+                            raise
                         logger.exception(f"Failed to place concept-less Game {game.title_name} (Title ID {title_id.title_id})")
+                profile.increment_sync_progress()
         except PSNOutageError:
             raise  # Let the worker loop handle outage recovery
         except Exception as e:
+            if is_transient(e):
+                # Lost a lock or the connection. The worker loop queues this job again, and that run counts it, so
+                # it is not counted here.
+                raise
             profile.increment_sync_progress()
             logger.exception(f"Error while syncing Title ID {title_id.title_id}: {e}")
             # Last-resort: ensure the game has a concept even if sync failed
@@ -2155,6 +2154,8 @@ class TokenKeeper:
                     game.add_concept(default_concept)
                     self._defer_igdb_enrich(profile_id, default_concept)
                     logger.info(f"Exception recovery: created default concept for {game.title_name} (Title ID {title_id.title_id})")
+                else:
+                    look_up_again_next_sync(game, e)
             except Exception as recovery_err:
                 logger.exception(f"Exception recovery also failed for {game.title_name} (Title ID {title_id.title_id}): {recovery_err}")
 

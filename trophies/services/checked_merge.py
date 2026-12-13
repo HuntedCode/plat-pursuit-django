@@ -469,3 +469,17 @@ def reassign(game, concept, *, force, source):
                       lambda: cache.delete(f'game:imageurls:{game.np_communication_id}'))
     # Only now: had anything above raised, the instance would claim a move the database rolled back.
     game.concept, game.concept_stale = concept, False
+
+
+def look_up_again_next_sync(game, failure):
+    """After `failure` left `game` where it was: have the next sync that meets it look its concept up again.
+
+    Not for a refusal, which would only be refused again until staff resolve the conflict. Nor for a game on an
+    anchored concept, which sync never moves and so would never unmark.
+    """
+    from trophies.models import Game
+
+    if not isinstance(failure, MergeConflictError):
+        Game._base_manager.filter(
+            pk=game.pk, concept__isnull=False, concept__anchor_migration_completed_at__isnull=True,
+        ).update(concept_stale=True)

@@ -221,6 +221,23 @@ def _after_locks(obj):
     """Test seam: runs once the locks are held, before anything is counted."""
 
 
+def hold_concept(concept_id):
+    """Keep this concept from being merged away or deleted until the caller's transaction ends.
+
+    For code about to insert a rating, review, roadmap, list entry or trophy group on a concept. Call it first in the
+    transaction, before reading anything the insert depends on (does this hunter already have a rating here?) and
+    before locking a game list. It waits for a merge in progress, so what is read next is what that merge left.
+
+    Returns False when the concept is gone; insert nothing then. Any number of writers can hold the same concept at
+    once. A writer that skips this is still safe, but loses the race with a database error instead of waiting.
+    """
+    from trophies.models import Concept
+
+    with catalogue_locks.operation(joins_transaction=True):
+        return bool(catalogue_locks.lock(Concept, [concept_id], rank=(catalogue_locks.CONCEPT,),
+                                         mode=catalogue_locks.KEY_SHARE))
+
+
 def _lock_concept(pk):
     """Lock the concept, then its trophy groups. Returns the concept as it now is, or raises `DoesNotExist`."""
     from trophies.models import Concept, ConceptTrophyGroup

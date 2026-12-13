@@ -73,9 +73,18 @@ def _lock_report(report):
 
     Both halves matter. The lock serialises two moderators hitting one report; the status check is
     what turns the loser into a clean "already handled" instead of a second, false log entry.
+
+    THE RATING IS LOCKED TOO, for two reasons: hiding writes it, and the log entry names it by plain id. A catalogue
+    merge that is dropping a duplicate rating locks it before checking its history, so it either sees this entry or
+    makes this wait and find the rating gone.
+
+    THE CONCEPT IS NOT, and is not joined either. A merge takes the concept first and the rating after, so locking it
+    here would be how the two deadlock. And a joined row is checked again once the wait is over: a rating that has
+    just moved to another concept would no longer match, and read as deleted. It is loaded afterwards instead.
     """
     try:
-        fresh = BlurbReport.objects.select_for_update().select_related('rating__concept').get(pk=report.pk)
+        fresh = (BlurbReport.objects.select_for_update(of=('self', 'rating'))
+                 .select_related('rating').get(pk=report.pk))
     except ObjectDoesNotExist:
         raise ModerationError('That report no longer exists.')
     if fresh.status != 'pending':
@@ -183,10 +192,11 @@ def _lock_rating(rating):
     different because the thing being guarded is different: a report can be handled twice, a take can
     only be hidden once, and hiding an already-hidden take would write an entry claiming a change
     that did not happen.
+
+    Nothing is joined, for the reason `_lock_report` gives.
     """
     try:
-        fresh = (UserConceptRating.objects.select_for_update()
-                 .select_related('concept', 'profile').get(pk=rating.pk))
+        fresh = UserConceptRating.objects.select_for_update().get(pk=rating.pk)
     except ObjectDoesNotExist:
         raise ModerationError('That quick take no longer exists.')
     if fresh.blurb_hidden:
@@ -318,12 +328,16 @@ def dismiss_game_flag(flag, moderator, reason):
 # ── reversal ─────────────────────────────────────────────────────────────────────────────────────
 
 def _report_behind(action):
-    """The BlurbReport an entry was about, or a message saying why it cannot be undone."""
-    report = action.blurb_report
-    if report is None:
+    """The BlurbReport an entry was about, LOCKED with its rating, or a message saying why it cannot be undone.
+
+    The rating for the reason `_lock_report` gives: the reversal is one more log entry naming it by plain id.
+    """
+    try:
+        return (BlurbReport.objects.select_for_update(of=('self', 'rating'))
+                .select_related('rating').get(pk=action.blurb_report_id))
+    except ObjectDoesNotExist:
         raise ModerationError(
             'The report behind this decision has been deleted, so it cannot be undone here.')
-    return report
 
 
 def _flag_behind(action):

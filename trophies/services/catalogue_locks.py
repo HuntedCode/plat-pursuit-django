@@ -61,7 +61,7 @@ class _Frame:
 
 @dataclass
 class _Ledger:
-    root: object                # the atomic block that began the transaction (`_root_block`)
+    root: tuple                 # what began the transaction (`_root_block`)
     xid: str | None = None      # the transaction the held rows belong to, recorded at the first lock
     held: dict = field(default_factory=dict)    # (label, pk) -> (rank, mode)
     ranks: dict = field(default_factory=dict)   # label -> rank, so one table is always taken at one rank
@@ -77,9 +77,15 @@ def _ledger():
 
 
 def _root_block():
-    """The atomic block that began this transaction, or None in autocommit. The block Django's TestCase wraps every
-    ordinary test in does not count (Django marks it, for `durable=True`): to the code under test it is not there."""
-    return next((block for block in connection.atomic_blocks if not block._from_testcase), None)
+    """What began this transaction: `(atomic block, its savepoint)`, or None in autocommit.
+
+    The blocks Django's TestCase wraps every ordinary test in do not count (Django marks them, for `durable=True`): to
+    the code under test they are not there. Under one, the block after them opens a savepoint, which tells two calls of
+    the same `@atomic` function apart. In production there is none (None), and the transaction id does that."""
+    for index, block in enumerate(connection.atomic_blocks):
+        if not block._from_testcase:
+            return block, connection.savepoint_ids[index - 1] if index else None
+    return None
 
 
 def _current_xid(assign=False):
@@ -103,19 +109,24 @@ def _set_transaction_timeout():
 def _continues(ledger):
     """Whether `ledger` still describes the current transaction. The same block can begin several transactions in turn
     (an `@atomic` function reuses one), so the transaction id decides whenever rows are held."""
-    if ledger is None or ledger.root is not _root_block():
+    if ledger is None or ledger.root != _root_block():
         return False
     return bool(ledger.frames) or bool(ledger.held) and ledger.xid == _current_xid()
 
 
 @contextmanager
-def operation():
+def operation(*, joins_transaction=False):
     """One catalogue operation: an atomic block whose catalogue locks are taken through `lock()`, in order.
 
     The first operation of a transaction bounds the rest of it with `transaction_timeout`
     (`settings.CATALOGUE_TRANSACTION_TIMEOUT_SECONDS`), so a merge can never hold its locks for long.
+
+    `joins_transaction=True` is for locks meant to outlive this block: it refuses to run as a transaction of its own,
+    where they would be released the moment the block ended.
     """
     outermost = _root_block() is None
+    if outermost and joins_transaction:
+        raise LockOrderError('these locks must be taken inside the transaction they protect')
     with transaction.atomic():
         ledger = _ledger()
         if not _continues(ledger):
@@ -129,6 +140,9 @@ def operation():
             _forget(ledger, frame)
             raise
         else:
+            if connection.needs_rollback:       # `set_rollback(True)`: this block ends quietly, and keeps nothing
+                _forget(ledger, frame)
+                return
             ledger.frames.pop()
             if outermost:
                 connection._catalogue_ledger = None    # the transaction ends with this block

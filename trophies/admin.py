@@ -7,11 +7,14 @@ from django.db import transaction
 from django.db.models import Count, Exists, F, IntegerField, OuterRef, Prefetch, Q, Value
 from django.db.models.functions import Cast, Coalesce
 from django.forms.models import BaseInlineFormSet
+from django.http import HttpResponseRedirect
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html, format_html_join
 from datetime import timedelta
 from .models import SHOVELWARE_FLAGGED_STATUSES, Profile, Game, Trophy, EarnedTrophy, ProfileGame, APIAuditLog, FeaturedGame, FeaturedProfile, Concept, TitleID, TrophyGroup, ConceptTrophyGroup, UserTrophySelection, UserConceptRating, BlurbReport, FeaturedGuide, Stage, ConceptBundle, DeveloperReputation, Title, UserTitle, Comment, CommentVote, CommentReport, ModerationLog, BannedWord, ProfileGamification, StatType, StageStatValue, MonthlyRecap, GameList, GameListItem, GameListLike, GameFamily, Review, ReviewVote, ReviewReply, ReviewReport, ReviewModerationLog, Roadmap, RoadmapStep, RoadmapStepTrophy, TrophyGuide, RoadmapEditLock, RoadmapRevision, RoadmapNote, RoadmapNoteRead, Company, ConceptCompany, IGDBMatch, ConceptJoinReview, RematchSuggestion, ConceptSplitEvent, GameFlag, Genre, ConceptGenre, Theme, ConceptTheme, GameEngine, ConceptEngine, EngineCompany, ScoutAccount, Franchise, ConceptFranchise, Checklist, ChecklistSection, ChecklistItem, ChecklistVote, UserChecklistProgress, ChecklistReport, Job, Contract, ContractBundle, EarnedContract, ContractXPGrant, ProfileJobXP, PlatformGroup, BadgeSeries, GroupBadge, UserGroupBadge, PSNConceptData, PSNRawPayload, PSNTitleObservation, ContractCandidate, ModerationAction
+from .services.checked_merge import MergeError
+from .util_modules.db_errors import RETRYABLE_CLASSES, is_transient
 
 
 # Register your models here.
@@ -519,34 +522,37 @@ class GameAdmin(admin.ModelAdmin):
         messages.success(request, f"Marked {updated} game(s) as not having buggy trophies.")
 
     def save_model(self, request, obj, form, change):
-        if change and 'concept' in form.changed_data:
-            old_concept_id = form.initial.get('concept')
-            old_concept = Concept.objects.filter(pk=old_concept_id).first() if old_concept_id else None
-            # If staff cleared the concept entirely, mint a fresh PP_* stub so
-            # the game always has a concept and orphaned old-concept data has
-            # somewhere to be absorbed.
-            if obj.concept is None:
-                obj.concept = Concept.create_default_concept(obj)
-                messages.info(
-                    request,
-                    f"Concept was cleared; created stub concept "
-                    f"'{obj.concept.concept_id}' ({obj.concept.unified_title}) "
-                    "as the new destination."
-                )
-            new_concept = obj.concept
+        if not (change and 'concept' in form.changed_data):
             super().save_model(request, obj, form, change)
-            # Invalidate game page caches
-            from django.core.cache import cache
-            cache.delete(f"game:imageurls:{obj.np_communication_id}")
-            # Absorb orphaned old concept into the new one
-            if old_concept and old_concept.games.count() == 0:
-                new_concept.merge_in(old_concept, source='admin')
-                from trophies.services.comment_service import CommentService
-                from trophies.services.rating_service import RatingService
-                CommentService.invalidate_cache(new_concept)
-                RatingService.invalidate_cache(new_concept)
-        else:
-            super().save_model(request, obj, form, change)
+            return
+        # Every other field first, with the concept as it was: moving a game is `add_concept`'s job alone. It takes
+        # the catalogue locks, merges the concept this one leaves empty, and checks nothing was lost.
+        concept = obj.concept
+        obj.concept_id = form.initial.get('concept')
+        super().save_model(request, obj, form, change)
+        if concept is None:
+            # A game always has a concept, and whatever the old one holds needs somewhere to go.
+            concept = Concept.create_default_concept(obj)
+            messages.info(
+                request,
+                f"Concept was cleared; created stub concept '{concept.concept_id}' ({concept.unified_title}) "
+                "as the new destination."
+            )
+        obj.add_concept(concept, force=True, source='admin')
+
+    def changeform_view(self, request, object_id=None, form_url='', extra_context=None):
+        """A move that is refused or loses a race saves nothing (Django runs the whole form in one transaction); say
+        why, instead of an error page."""
+        try:
+            return super().changeform_view(request, object_id, form_url, extra_context)
+        except MergeError as refused:
+            why = str(refused)
+        except RETRYABLE_CLASSES as exc:
+            if not is_transient(exc):
+                raise
+            why = 'another change to the catalogue was in the way. Try again in a moment.'
+        messages.error(request, f'Nothing was saved: {why}')
+        return HttpResponseRedirect(request.get_full_path())
 
     def get_queryset(self, request):
         qs = super().get_queryset(request)

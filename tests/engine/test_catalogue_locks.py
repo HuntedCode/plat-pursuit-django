@@ -15,6 +15,8 @@ from trophies.services.catalogue_locks import (
     CONCEPT, GAME, KEY_SHARE, MERGE_ROWS, LockOrderError, lock, lock_advisory, locks_held, operation,
 )
 
+from trophies.services.concept_merge import hold_concept
+
 pytestmark = pytest.mark.django_db
 
 
@@ -148,6 +150,50 @@ def test_operations_with_nothing_around_them_are_unrelated():
         lock(Concept, [high], rank=(CONCEPT,))
     with operation():
         assert lock(Concept, [low], rank=(CONCEPT,)) == {low}
+
+
+def test_one_atomic_function_called_twice_in_a_test_is_two_transactions_there_too():
+    """The committed version is below. Here the savepoint under Django's test transaction tells the calls apart;
+    without that, every ordinary test calling a service twice would look out of order."""
+    low, high = _concepts(2)
+
+    @transaction.atomic
+    def take(pk):
+        with operation():
+            return lock(Concept, [pk], rank=(CONCEPT,))
+
+    assert take(high) == {high}
+    assert take(low) == {low}
+
+
+def test_an_operation_rolled_back_without_an_exception_forgets_its_locks():
+    """How a dry run ends (`set_rollback(True)`): Postgres has released the row, so the ledger must not claim it."""
+    pk, = _concepts(1)
+    with operation():
+        with operation():
+            lock(Concept, [pk], rank=(CONCEPT,))
+            transaction.set_rollback(True)
+        assert not locks_held()
+
+
+def test_locks_meant_to_outlive_their_block_need_a_transaction_around_them():
+    with pytest.raises(LockOrderError, match='inside the transaction they protect'):
+        hold_concept(ConceptFactory().pk)
+
+
+def test_holding_a_concept_lasts_until_the_callers_transaction_ends():
+    pk, = _concepts(1)
+    with transaction.atomic():
+        assert hold_concept(pk) is True
+        assert locks_held()
+    assert not locks_held()
+
+
+def test_holding_a_concept_already_locked_by_a_merge_takes_nothing_new():
+    pk, = _concepts(1)
+    with operation():
+        lock(Concept, [pk], rank=(CONCEPT,))
+        assert hold_concept(pk) is True
 
 
 def test_the_advisory_lock_sits_above_everything():

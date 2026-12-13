@@ -22,13 +22,14 @@ Filters:
     --pp-only           only delete PP_* stubs (skips legacy PSN-style ids)
     --limit N           process at most N
 """
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.db.models import Count
 
 from trophies.models import Concept
 from trophies.services.checked_merge import MergeConflictError
 from trophies.services.concept_merge import DeletionRefused, concept_deletion_blockers, guarded_delete
 from trophies.services.igdb_service import IGDBService
+from trophies.util_modules.db_errors import drop_broken_connection
 
 
 class Command(BaseCommand):
@@ -151,6 +152,7 @@ class Command(BaseCommand):
                 self.stderr.write(self.style.ERROR(
                     f'    failed for {c.concept_id!r}: {exc}'
                 ))
+                drop_broken_connection()
 
         self.stdout.write('')
         if dry_run:
@@ -163,3 +165,5 @@ class Command(BaseCommand):
                 f'Done. Deleted {deleted}, absorbed-into-target {absorbed_into}, '
                 f'kept {skipped}, errors {errors}.'
             ))
+            if errors:
+                raise CommandError(f'{errors} concept(s) failed and were left as they were. Run it again to retry them.')

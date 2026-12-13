@@ -4,11 +4,14 @@ What each relationship does in an ordinary merge is in `test_concept_absorb.py` 
 other connections are in `test_checked_merge_races.py`.
 """
 
+import ast
 import logging
+from pathlib import Path
 
 import pytest
 from django.apps import apps
 from django.core.cache import cache
+from django.utils import timezone
 
 from gamelists.models import LIST_TYPE_RANKED, GameList, GameListItem, GameListSection
 from tests.factories import (
@@ -20,7 +23,9 @@ from trophies.models import (
     UserConceptRating,
 )
 from trophies.services import checked_merge
-from trophies.services.checked_merge import MergeConflictError, MergeInvariantError
+from trophies.services.checked_merge import (
+    RATING, MergeConflictError, MergeInvariantError, look_up_again_next_sync,
+)
 from trophies.services.concept_merge import COLLISION_RULE, CONCEPT, REGISTRY
 from trophies.services.rating_service import RatingService
 
@@ -488,3 +493,63 @@ def test_a_refused_merge_logs_ids_and_no_words(caplog):
     line = next(r.getMessage() for r in caplog.records if 'merge attempt refused' in r.getMessage())
     assert str(duplicate.pk) in line
     assert 'terrible' not in line and duplicate.profile.psn_username not in line
+
+
+# --- what sync does about a failed move ------------------------------------------------------------------------------
+
+
+def test_a_failed_move_is_looked_up_again_by_the_next_sync():
+    game = GameFactory(concept=ConceptFactory())
+    look_up_again_next_sync(game, MergeInvariantError('a bug'))
+    game.refresh_from_db()
+    assert game.concept_stale is True
+
+
+def test_a_refused_move_is_not_until_staff_resolve_it():
+    """It would only be refused again, every sync."""
+    game = GameFactory(concept=ConceptFactory())
+    survivor, doomed = ConceptFactory(), ConceptFactory()
+    look_up_again_next_sync(game, MergeConflictError(survivor, doomed, {RATING: [1]}))
+    game.refresh_from_db()
+    assert game.concept_stale is False
+
+
+def test_a_game_on_an_anchored_concept_is_not_marked():
+    """Sync never moves it, so nothing would ever take the mark off again."""
+    game = GameFactory(concept=ConceptFactory(anchor_migration_completed_at=timezone.now()))
+    look_up_again_next_sync(game, RuntimeError('anything'))
+    game.refresh_from_db()
+    assert game.concept_stale is False
+
+
+def _handlers(function, caught):
+    """Source of the handlers for `caught` in the sync job. Read, not run: importing the worker module starts it."""
+    tree = ast.parse(Path('trophies/token_keeper.py').read_text(encoding='utf-8'))
+    job = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == function)
+    return [handler for node in ast.walk(job) if isinstance(node, ast.Try) for handler in node.handlers
+            if handler.type is not None and ast.unparse(handler.type) == caught]
+
+
+def test_the_title_sync_job_leaves_lost_locks_and_connections_to_the_worker_loop():
+    """First thing in the job's own handler, before it counts progress: the loop queues the job again and the second
+    run counts it, so counting here too would finish the hunter's sync early."""
+    outer = max(_handlers('_job_sync_title_id', 'Exception'), key=lambda handler: handler.lineno
+                if 'look_up_again_next_sync' in ast.unparse(handler) else 0)
+    first = outer.body[0]
+    assert ast.unparse(first.test) == 'is_transient(e)' and isinstance(first.body[-1], ast.Raise)
+    assert 'increment_sync_progress' in ast.unparse(outer.body[1])
+    assert 'look_up_again_next_sync(game, e)' in ast.unparse(outer)
+
+
+def test_the_placement_inside_that_job_does_not_swallow_them_either():
+    placement = next(handler for handler in _handlers('_job_sync_title_id', 'Exception')
+                     if 'Failed to place concept-less Game' in ast.unparse(handler))
+    first = placement.body[0]
+    assert ast.unparse(first.test) == 'is_transient(e)' and isinstance(first.body[-1], ast.Raise)
+
+
+def test_the_worker_loop_catches_every_class_a_lost_connection_can_arrive_as():
+    (handler,) = _handlers('_run_jobs', 'RETRYABLE_CLASSES')
+    source = ast.unparse(handler)
+    assert 'lock_error(db_err)' in source and 'is_connection_error(db_err)' in source
+    assert 'skip_counter=True' in source

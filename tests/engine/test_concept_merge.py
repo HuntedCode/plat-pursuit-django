@@ -5,12 +5,15 @@ Concurrency (a guarded delete racing a writer on another connection) is in `test
 
 import ast
 import re
+from io import StringIO
 from pathlib import Path
 
 import pytest
 from django.contrib.admin.sites import AdminSite
-from django.core.management import call_command
+from django.contrib.messages import get_messages
+from django.core.management import CommandError, call_command
 from django.db.models.fields.reverse_related import ForeignObjectRel
+from django.urls import reverse
 
 from gamelists.models import GameList
 from gamelists.services import game_list_service
@@ -20,7 +23,7 @@ from tests.factories import (
 )
 from trophies.catalogue_guard import UnguardedDeleteError, deletion_allowed
 from trophies.models import (
-    Checklist, Concept, ConceptTrophyGroup, Contract, ContractBundle, FeaturedGuide, GameFamily, IGDBMatch,
+    Checklist, Concept, ConceptTrophyGroup, Contract, ContractBundle, FeaturedGuide, Game, GameFamily, IGDBMatch,
     Roadmap, RoadmapStep, UserConceptRating,
 )
 from trophies.services import concept_merge
@@ -402,7 +405,6 @@ def test_the_admin_offers_no_plain_delete_for_either_model():
 
 
 def test_the_admin_deletes_only_the_empty_concepts():
-    from django.contrib.messages import get_messages
 
     from trophies.admin import ConceptAdmin
 
@@ -524,3 +526,146 @@ def test_nothing_deletes_around_the_guarded_queryset():
             if re.search(r'\b(Concept|ConceptTrophyGroup)\._base_manager\b', receiver):
                 offenders.append(f'{rel}:{node.lineno}')
     assert offenders == []
+
+
+def test_cleanup_reports_a_failure_to_whoever_started_it(monkeypatch, capsys):
+    """One concept failing leaves the others done, and the command ends in an error, not a success."""
+    from trophies.management.commands import cleanup_empty_concepts
+
+    broken, fine = ConceptFactory(concept_id='PP_20'), ConceptFactory(concept_id='PP_21')
+    real = cleanup_empty_concepts.guarded_delete
+
+    def fail_on_one(concept):
+        if concept.pk == broken.pk:
+            raise RuntimeError('the database said no')
+        real(concept)
+
+    monkeypatch.setattr(cleanup_empty_concepts, 'guarded_delete', fail_on_one)
+    with pytest.raises(CommandError, match='1 concept'):
+        call_command('cleanup_empty_concepts', '--pp-only')
+    assert Concept.objects.filter(pk=broken.pk).exists()
+    assert not Concept.objects.filter(pk=fine.pk).exists()
+
+
+# --- backfill_default_concepts -----------------------------------------------------------------------------------
+
+
+def test_backfill_gives_each_game_without_a_concept_its_own_stub():
+    placed, home = GameFactory(), ConceptFactory()
+    without = [GameFactory(), GameFactory()]
+    Game.objects.filter(pk=placed.pk).update(concept=home)
+    Game.objects.filter(pk__in=[g.pk for g in without]).update(concept=None)
+
+    call_command('backfill_default_concepts', stdout=StringIO())
+
+    stubs = {Game.objects.get(pk=g.pk).concept for g in without}
+    assert len(stubs) == 2 and all(stub.concept_id.startswith('PP_') for stub in stubs)
+    assert Game.objects.get(pk=placed.pk).concept == home
+
+
+def test_backfill_leaves_a_game_that_sync_placed_meanwhile_where_it_is(monkeypatch):
+    """The list of games is read once. Placing one on a stub after sync gave it a real concept would orphan that."""
+    from trophies.management.commands import backfill_default_concepts
+
+    game, home = GameFactory(), ConceptFactory()
+    Game.objects.filter(pk=game.pk).update(concept=None)
+    real = backfill_default_concepts.lock
+
+    def placed_first(model, pks, **kwargs):
+        Game.objects.filter(pk=game.pk).update(concept=home)
+        return real(model, pks, **kwargs)
+
+    monkeypatch.setattr(backfill_default_concepts, 'lock', placed_first)
+    call_command('backfill_default_concepts', stdout=StringIO())
+    assert Game.objects.get(pk=game.pk).concept == home
+
+
+def test_backfill_carries_on_past_a_failure_and_ends_in_an_error(monkeypatch):
+    first, second = GameFactory(), GameFactory()
+    Game.objects.filter(pk__in=[first.pk, second.pk]).update(concept=None)
+    real = Concept.create_default_concept
+
+    def fail_on_first(game):
+        if game.pk == first.pk:
+            raise RuntimeError('no')
+        return real(game)
+
+    monkeypatch.setattr(Concept, 'create_default_concept', staticmethod(fail_on_first))
+    with pytest.raises(CommandError, match='1 game'):
+        call_command('backfill_default_concepts', stdout=StringIO(), stderr=StringIO())
+    assert Game.objects.get(pk=first.pk).concept is None
+    assert Game.objects.get(pk=second.pk).concept is not None
+
+
+# --- the admin's game form ---------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def game_form(admin_client):
+    """Post a game's admin form with some fields changed, every other field as it stands. Returns the messages."""
+    def post(game, **changes):
+        url = reverse('admin:trophies_game_change', args=[game.pk])
+        fields = admin_client.get(url).context['adminform'].form
+        data = {}
+        for bound in fields:
+            value = bound.field.prepare_value(bound.value())
+            if value is False or value is None:
+                continue
+            data[bound.html_name] = 'on' if value is True else value
+        data.update(changes)
+        response = admin_client.post(url, data)
+        if response.status_code == 200:
+            raise AssertionError(response.context['adminform'].form.errors)
+        return [str(message) for message in get_messages(response.wsgi_request)]
+    return post
+
+
+def test_moving_a_game_in_the_admin_merges_the_concept_it_leaves(game_form):
+    old, new = ConceptFactory(), ConceptFactory()
+    game, rating = GameFactory(concept=old), UserConceptRatingFactory(concept=old)
+
+    game_form(game, concept=new.pk, title_name='Renamed too')
+
+    game.refresh_from_db()
+    rating.refresh_from_db()
+    assert (game.concept_id, game.title_name, rating.concept_id) == (new.pk, 'Renamed too', new.pk)
+    assert not Concept.objects.filter(pk=old.pk).exists()
+
+
+def test_moving_a_locked_game_in_the_admin_still_works(game_form):
+    """The lock stops sync. A staff member naming a concept is the thing it protects."""
+    game, new = GameFactory(concept=ConceptFactory(), concept_lock=True), ConceptFactory()
+    game_form(game, concept=new.pk)
+    game.refresh_from_db()
+    assert (game.concept_id, game.concept_lock) == (new.pk, True)
+
+
+def test_a_move_the_merge_refuses_saves_nothing_and_says_why(game_form):
+    old, new, profile = ConceptFactory(), ConceptFactory(), ProfileFactory()
+    game = GameFactory(concept=old, title_name='As it was')
+    for concept in (old, new):
+        UserConceptRatingFactory(concept=concept, profile=profile, blurb=f'Take on {concept.concept_id}')
+
+    messages = game_form(game, concept=new.pk, title_name='Renamed too')
+
+    game.refresh_from_db()
+    assert (game.concept_id, game.title_name) == (old.pk, 'As it was')
+    assert any('Nothing was saved' in message and 'trophies.UserConceptRating' in message for message in messages)
+
+
+def test_clearing_a_games_concept_in_the_admin_gives_it_a_stub(game_form):
+    old = ConceptFactory()
+    game, rating = GameFactory(concept=old), UserConceptRatingFactory(concept=old)
+    game_form(game, concept='')
+    game.refresh_from_db()
+    rating.refresh_from_db()
+    assert game.concept.concept_id.startswith('PP_')
+    assert rating.concept_id == game.concept_id
+
+
+def test_the_admin_form_saves_a_game_whose_concept_is_not_touched(game_form):
+    game = GameFactory(concept=ConceptFactory())
+    home = game.concept_id
+    game_form(game, title_name='Renamed')
+    game.refresh_from_db()
+    assert (game.title_name, game.concept_id) == ('Renamed', home)

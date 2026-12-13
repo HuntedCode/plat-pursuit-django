@@ -756,12 +756,13 @@ class Game(models.Model):
 
         checked_merge.reassign(self, concept, force=force, source=source)
 
-    @retry(stop=stop_after_attempt(3), wait=wait_fixed(0.5), retry=retry_if_exception_type(OperationalError))
+    @retry(stop=stop_after_attempt(2), wait=wait_fixed(0.5), retry=retry_if_exception_type(OperationalError),
+           reraise=True)
     def add_title_id(self, title_id: str):
         if not title_id:
             return
         with transaction.atomic():
-            game = Game.objects.select_for_update(nowait=True).get(pk=self.pk)
+            game = Game.objects.select_for_update().get(pk=self.pk)
             if title_id not in game.title_ids:
                 game.title_ids.append(title_id)
                 game.save(update_fields=['title_ids'])
@@ -1617,12 +1618,13 @@ class Concept(models.Model):
         # count repaired) in `checked_merge._drop`, so every entry left moves without touching anything else.
         other.list_entries.update(concept=self)
 
-    @retry(stop=stop_after_attempt(3), wait=wait_fixed(0.5), retry=retry_if_exception_type(OperationalError))
+    @retry(stop=stop_after_attempt(2), wait=wait_fixed(0.5), retry=retry_if_exception_type(OperationalError),
+           reraise=True)
     def add_title_id(self, title_id: str):
         if not title_id:
             return
         with transaction.atomic():
-            concept = Concept.objects.select_for_update(nowait=True).get(pk=self.pk)
+            concept = Concept.objects.select_for_update().get(pk=self.pk)
             if title_id not in concept.title_ids:
                 concept.title_ids.append(title_id)
                 concept.save(update_fields=['title_ids'])

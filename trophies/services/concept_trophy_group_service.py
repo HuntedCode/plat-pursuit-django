@@ -6,7 +6,10 @@ and checking DLC completion for review/rating access.
 """
 import logging
 
+from django.db import transaction
 from django.db.models import Count
+
+from trophies.services.concept_merge import hold_concept
 
 logger = logging.getLogger('psn_api')
 
@@ -15,6 +18,7 @@ class ConceptTrophyGroupService:
     """Manages ConceptTrophyGroup records and DLC access checks."""
 
     @staticmethod
+    @transaction.atomic
     def sync_for_concept(concept):
         """Discover all unique trophy_group_ids across all games in this concept
         and create/update ConceptTrophyGroup entries.
@@ -25,6 +29,11 @@ class ConceptTrophyGroupService:
             concept: Concept instance to sync trophy groups for
         """
         from trophies.models import TrophyGroup, ConceptTrophyGroup
+
+        # Before reading: a merge may be moving this concept's groups right now.
+        if not hold_concept(concept.pk):
+            logger.info(f"Concept pk={concept.pk} no longer exists; its trophy groups were not synced")
+            return
 
         # Get all TrophyGroups for games belonging to this concept
         trophy_groups = (
@@ -216,23 +225,30 @@ class ConceptTrophyGroupService:
     def ensure_base_group(concept):
         """Ensure at least a 'default' (Base Game) group exists.
 
-        Used when the hub page loads for a concept that may not have
-        synced trophy groups yet.
+        For a concept whose trophy groups have not synced yet.
 
         Args:
             concept: Concept instance
 
         Returns:
             ConceptTrophyGroup: The base game group
-        """
-        from trophies.models import ConceptTrophyGroup
 
-        ctg, _ = ConceptTrophyGroup.objects.get_or_create(
-            concept=concept,
-            trophy_group_id='default',
-            defaults={'display_name': 'Base Game', 'sort_order': 0},
-        )
-        return ctg
+        Raises:
+            Concept.DoesNotExist: the concept was merged away or deleted meanwhile
+        """
+        from trophies.models import Concept, ConceptTrophyGroup
+
+        groups = ConceptTrophyGroup.objects.filter(concept=concept, trophy_group_id='default')
+        group = groups.first()
+        if group is not None:
+            return group
+        with transaction.atomic():
+            if not hold_concept(concept.pk):
+                raise Concept.DoesNotExist(f'concept pk={concept.pk} no longer exists')
+            return groups.get_or_create(
+                concept=concept, trophy_group_id='default',
+                defaults={'display_name': 'Base Game', 'sort_order': 0},
+            )[0]
 
     @staticmethod
     def can_rate_group(profile, concept, concept_trophy_group):
