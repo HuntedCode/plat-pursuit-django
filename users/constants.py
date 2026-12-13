@@ -385,6 +385,20 @@ LEGACY_PLAN_ADOPTION = {
 # above, so those two ids no longer round-trip PAYPAL_PLANS. That override IS the drift guard.
 PAYPAL_PLAN_TO_TIER.update({_pid: _slug for _pid, (_slug, _iv) in LEGACY_PLAN_ADOPTION.items()})
 
+# PayPal plan ID -> how long one payment lasts ('month' | 'year'). The tier cannot answer this, because the
+# two intervals share a slug. The legacy `supporter` plan was only ever sold monthly.
+PAYPAL_PLAN_CYCLE = {
+    _pid: 'year' if _interval == 'yearly' else 'month'
+    for _mode_plans in PAYPAL_LADDER_PLANS.values()
+    for _intervals in _mode_plans.values()
+    for _interval, _pid in _intervals.items() if _pid
+}
+PAYPAL_PLAN_CYCLE.update({
+    _pid: 'year' if _tier == 'premium_yearly' else 'month'
+    for _mode_plans in PAYPAL_PLANS.values()
+    for _tier, _pid in _mode_plans.items() if _pid
+})
+
 # Our interval key -> the word Stripe and the display layer use.
 # `bootstrap_support_skus.INTERVALS` is the fuller table that adds PayPal's spelling.
 INTERVAL_TO_STRIPE = {'monthly': 'month', 'yearly': 'year'}

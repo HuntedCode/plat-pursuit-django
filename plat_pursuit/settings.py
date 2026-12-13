@@ -536,7 +536,7 @@ WEEKLY_DIGEST_SEND_ENABLED = os.getenv('WEEKLY_DIGEST_SEND_ENABLED', 'False') ==
 # Flip it via the environment a few days after launch, run the command (dry-run first), unset.
 LAUNCH_ANNOUNCEMENT_SEND_ENABLED = os.getenv('LAUNCH_ANNOUNCEMENT_SEND_ENABLED', 'False') == 'True'
 
-# Where the weekly subscription-audit cron mails its run report (an OPERATOR email, outside the
+# Where `audit_subscription_status` mails its membership report (an OPERATOR email, outside the
 # email parking -- that covered user-facing sends). Empty = no email, which keeps dev runs quiet.
 # NOTE: IS_BETA forces the dummy email backend, so a beta run with this set still sends nothing.
 AUDIT_REPORT_EMAIL = os.getenv('AUDIT_REPORT_EMAIL', '')

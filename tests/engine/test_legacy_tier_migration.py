@@ -493,7 +493,7 @@ def test_a_stripe_error_on_modify_is_reported_not_swallowed():
 
 def test_a_user_with_no_mirror_row_is_pointed_at_the_duplicate_customer_fix():
     """The likely real cause of a missing subscription is the duplicate-customer case the audit
-    command exists to repoint, not a stale mirror."""
+    command reports, not a stale mirror."""
     profile = ProfileFactory()
     user = profile.user
     SubscriptionService.activate_subscription(user, 'premium_yearly', 'stripe')
@@ -502,7 +502,7 @@ def test_a_user_with_no_mirror_row_is_pointed_at_the_duplicate_customer_fix():
 
     output = _run('--fix', '--provider', 'stripe')
 
-    assert 'NO SUB' in output and 'audit_subscription_status --fix' in output
+    assert 'NO SUB' in output and '`audit_subscription_status` will say so' in output
 
 
 def test_live_mode_requires_the_live_ok_flag():

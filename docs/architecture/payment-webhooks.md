@@ -21,6 +21,8 @@ The payment architecture has four key design decisions:
 | `users/constants.py` | All Stripe product/price IDs, PayPal plan IDs, tier definitions, and reverse-lookup maps |
 | `users/services/subscription_service.py` | Provider-agnostic subscription lifecycle, Stripe checkout creation, Stripe webhook event routing, payment failure/success email and notification logic |
 | `users/services/paypal_service.py` | PayPal OAuth2 token management (Redis-cached), subscription creation, cancellation, webhook signature verification, PayPal-specific webhook event routing |
+| `users/services/access_rule.py` | The access rule: does what a member paid for still cover them? Pure decisions, no database or network |
+| `users/services/membership_reconciliation.py` | Compares premium with payments by asking both providers. Read only. Behind `audit_subscription_status` |
 | `users/views.py` | `stripe_webhook()` and `paypal_webhook()` HTTP handlers, `subscribe()` checkout view, `subscribe_success()` return handler, `SubscriptionManagementView`, `paypal_cancel_subscription()` |
 | `fundraiser/services/donation_service.py` | One-time payment checkout creation (Stripe `mode='payment'`, PayPal Orders API v2), donation completion, badge claiming, receipt/notification emails |
 | `fundraiser/models.py` | `Fundraiser`, `Donation`, and `DonationBadgeClaim` models |
@@ -41,6 +43,7 @@ Payment-related fields on the user model:
 | `paypal_subscription_id` | CharField | Active PayPal subscription ID, set by ACTIVATED webhook |
 | `subscription_provider` | CharField | `'stripe'` or `'paypal'`, tracks which provider is active |
 | `premium_tier` | CharField | Current tier: `premium_monthly`, `premium_yearly`, or `supporter` |
+| `gifted_tier` | CharField | The tier this account was GIVEN, if any. See [Gifted Premium](#gifted-premium) |
 | `paypal_cancel_at` | DateTimeField | When a cancelled PayPal subscription will expire (NULL = not cancelling) |
 
 ### SubscriptionPeriod (users/models.py)
@@ -121,6 +124,7 @@ This is the most critical architectural detail. Both webhook endpoints use a "do
 ```
 1. Parse JSON body, verify signature via PayPal verification endpoint
 2. Idempotency check: skip if transmission_id was seen in last 7 days (Redis)
+     -> If Redis cannot answer: RETURN 503, and PayPal sends the event again
 3. IF CHECKOUT.ORDER.APPROVED:
      -> Log and RETURN 200 (capture happens on redirect, not webhook)
 4. IF PAYMENT.CAPTURE.COMPLETED:
@@ -262,7 +266,11 @@ PayPal OAuth2 tokens are cached in Redis for 8 hours (tokens are valid for ~9 ho
 
 ### PayPal Webhook Idempotency
 
-PayPal guarantees at-least-once delivery. The `paypal_webhook()` handler deduplicates by caching `transmission_id` in Redis with a 7-day TTL. Stripe webhooks rely on djstripe's built-in event deduplication (`DJStripeEvent.process()`).
+PayPal guarantees at-least-once delivery. The `paypal_webhook()` handler deduplicates by caching `transmission_id` in Redis with a 7-day TTL.
+
+**A failed `cache.add` has two meanings.** Our cache ignores connection errors, so with Redis away it looks the same as a duplicate. The handler therefore stores a value of its own and reads the key back: somebody else's value is a duplicate (200), nothing there means the check could not be made (503, and PayPal retries for up to three days).
+
+Stripe webhooks rely on djstripe's built-in event deduplication (`DJStripeEvent.process()`).
 
 ### Discord Side Effects Are Deferred
 
@@ -271,6 +279,41 @@ All Discord API calls (role assignment/removal) are wrapped in `transaction.on_c
 ### PayPal CANCELLED 30-Day Fallback
 
 If the `BILLING.SUBSCRIPTION.CANCELLED` event arrives without a `next_billing_time` (which can happen for certain PayPal edge cases), the handler sets a 30-day fallback expiry. Without this safety net, the user would remain premium indefinitely if the `EXPIRED` webhook never arrives.
+
+### Gifted Premium
+
+Premium with no `subscription_provider` was given by us. **No provider event can end it**, because
+`deactivate_subscription()` refuses, whoever calls it.
+
+- **To give premium:** in the admin, set *Premium tier* and *Gifted tier* to the same tier, and leave the provider
+  empty.
+- **If that member also pays**, the paid tier is used while they pay. When it ends they return to the gifted tier
+  and are not told that their membership ended.
+- **An unmarked gift is just as safe.** If its owner starts paying, the gift is recorded at that moment.
+- **To end a gift:** clear *Gifted tier* first. The staff "force deactivate" action refuses until then.
+- **A gift earns no tenure.** It opens no `SubscriptionPeriod`.
+
+### The Access Rule
+
+`users/services/access_rule.py` answers **keep**, **end** or **unknown**. Today only the membership report uses it.
+
+- Access follows the **paid-through date**: the end of the time that was really paid for. On Stripe that is the
+  latest period end on the *paid* invoices. On PayPal it is the last payment plus one billing cycle.
+- **Never use the billing period end for this.** Stripe moves it forward when a renewal is attempted, paid or not.
+- **Unknown is never "end".** It means the evidence is missing, incomplete or contradicts itself, and the member
+  must be left alone.
+
+### The Membership Report
+
+`audit_subscription_status` compares premium with payments in both directions, and it only reads.
+
+- It asks Stripe and PayPal directly. The local dj-stripe copy is compared with Stripe, never believed.
+- It names members by internal user id only. No emails, names or provider ids, because it is mailed and logged.
+- **INCOMPLETE** means something could not be read. Those members are counted as not checked, and the command exits
+  with an error. Do not act on an incomplete report.
+- PayPal does not document how its subscription list is filtered. The report checks the list against the
+  subscriptions we know, and calls itself incomplete if any are missing.
+- A member who joins or cancels during the run can appear as a mismatch. Run it again before acting.
 
 ## Subscription Tier Reference
 

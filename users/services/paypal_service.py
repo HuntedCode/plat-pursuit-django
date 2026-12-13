@@ -147,6 +147,31 @@ class PayPalService:
         response.raise_for_status()
         return response.json()
 
+    @staticmethod
+    def list_subscriptions(*statuses: str) -> list:
+        """Every subscription on our PayPal account with one of these statuses, read to the end.
+
+        Raises rather than return part of the answer. PayPal gives no total, so a short page proves nothing:
+        only an empty one ends the list. A page that repeats the one before would loop forever, so it raises.
+        """
+        found = {}
+        page = 1
+        while True:
+            response = requests.get(
+                f"{settings.PAYPAL_API_BASE}/v1/billing/subscriptions",
+                params={'statuses': ','.join(statuses), 'page': page, 'page_size': 20},
+                headers=PayPalService._api_headers(),
+                timeout=30,
+            )
+            response.raise_for_status()
+            batch = {sub['id']: sub for sub in response.json().get('subscriptions') or []}
+            if not batch:
+                return list(found.values())
+            if batch.keys() <= found.keys():
+                raise RuntimeError('PayPal repeated a page of its subscription list')
+            found.update(batch)
+            page += 1
+
     #: The membership page reads status/next-billing through this snapshot instead of a live
     #: PayPal call per GET. 8h TTL; busted by every subscription webhook and by the user's own
     #: cancel action, so state changes show immediately while a quiet subscription costs one

@@ -99,6 +99,12 @@ class CustomUser(AbstractUser):
     subscription_provider = models.CharField(max_length=10, blank=True, null=True, choices=[('stripe', 'Stripe'), ('paypal', 'PayPal')], help_text="Which payment provider manages the current subscription.")
     paypal_cancel_at = models.DateTimeField(blank=True, null=True, help_text="When the PayPal subscription will expire after cancellation.")
     premium_tier = models.CharField(max_length=50, blank=True, null=True, choices=PREMIUM_TIER_CHOICES, help_text="User's subscription tier.")
+    gifted_tier = models.CharField(
+        max_length=50, blank=True, null=True, choices=PREMIUM_TIER_CHOICES,
+        help_text="Complimentary premium: the tier this account was GIVEN. Protects it from anything a payment "
+                  "provider does, and is what the account returns to when a paid membership ends. Setting it "
+                  "does not grant premium by itself, so set Premium tier too.",
+    )
     email_preferences = models.JSONField(default=dict, blank=True, help_text="User's email notification preferences")
     browse_defaults = models.JSONField(default=dict, blank=True, help_text="Per-page saved filter defaults. Keys: 'games', 'trophies', 'profiles'.")
     ui_flags = models.JSONField(default=dict, blank=True, help_text="One-shot UI education flags. Presence of a key means dismissed. Keys: 'career_explainer'.")

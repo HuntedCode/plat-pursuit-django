@@ -20,7 +20,6 @@ PlatPursuit uses **Render Cron Jobs** to run scheduled management commands. Each
 | 04:00 UTC daily | `nightly` | Daily | TokenKeeper sync caught up. Runs, in dependency order: `update_shovelware` -> `recompute_clean_standings` -> `recompute_rarity_standings` -> `evaluate_badges --all` -> `detect_dlc_and_refresh` -> `process_contracts --all --incremental` -> `process_challenges` -> `recompute_milestones` -> `rebuild_regions` -> `resolve_title_regions` -> `clearsessions` -> `audit_badge_coverage`. `process_contracts`, `process_challenges` and `recompute_milestones` are DRIFT NETS: sync only evaluates what a sync touched, so anything authored after a hunter last touched the game needs a sweep to reach them. `process_challenges` MUST follow `process_contracts`: a Challenge square completes when an `EarnedContract` row exists, and that step is what creates one -- run first, it would complete nothing that this night's sweep earned. **`process_challenges` now runs TWO phases**: the square sweep, and a Plat Calendar refresh. The calendar phase does NOT depend on `process_contracts` (it reads platinums only, since the Calendar collapsed to one shovelware-free lens on 2026-10-04 and its contracts view went with it); it sits after it simply because it shares the command. **It does NOT inherit a working dependency on `update_shovelware` either, and an earlier version of this row wrongly claimed it did.** Step order does put `update_shovelware` first, but the calendar phase then refuses to look at any run whose platinum count has not moved -- and a shovelware reclassification does not move it. So a flag change written by step 1 cannot reach step 7. No day fills incorrectly (fills are monotone, so the cost is a day that fills late), though a day's live `plat_count` can sit stale on a dormant hunter's run; after a bulk reclassification run `process_challenges --all-calendars` by hand, which skips the reconciliation. **Its one SOFT dependency is not**: the calendar phase decides which runs to refresh by comparing `Profile.total_plats` against a stored watermark, and `recalc_profile_counters` (03:30, a separate entry) is that column's drift corrector. The 30-minute gap currently satisfies it by WALL CLOCK rather than by step order -- the pattern this table exists to discourage. Getting it wrong costs one day of latency on a drifted counter and nothing else, so it is recorded rather than fixed; folding `recalc_profile_counters` into `nightly` ahead of step 7 is the real answer and belongs with the open nightly-coordinator work. |
 | Every 15 min (only while an event runs) | `process_art_reveals` | Every 15 minutes | None |
 | 06:00 UTC daily | `announce_contracts` | Daily | After `nightly` (04:00) finishes, so a wave published by a curator during the day and one made claimable overnight land in ONE post. Silent when nothing is new, which is most days. **Run `announce_contracts --baseline` by hand once before registering this** -- REQUIRED, not optional: the ~1,000 launch contracts carry real `went_live_at` stamps, so the first run refuses the wave over `MAX_WAVE` and posts nothing. It also gates the Career new-contracts modal, which cannot fire until something is posted. |
-| Tue 14:00 UTC | `djstripe_sync_models Subscription && audit_subscription_status --fix` (ONE entry, `&&`) | Weekly | MUST run as a pair in that order: the audit only reads djstripe's local mirror, and a stale mirror is how a paying subscriber reads as [NO SUB]. Repoints duplicate-customer mismatches (premium kept), revokes only rows with no live subscription anywhere; sends no USER emails. Also sweeps for ORPHANED subscriptions (live sub, no user -- the account-deletion race; report-only, cancel by hand) and mails the full run report to `AUDIT_REPORT_EMAIL` (operator email, topline counts in the subject; empty setting = no email, `--no-email` skips) |
 | 02:00 UTC daily | `populate_title_ids` | Daily | None |
 | ~~04:00 UTC daily~~ | ~~`update_shovelware`~~ | **Folded into `nightly` (step 1)** | Do NOT create a separate entry. It shares the 04:00 slot with `nightly`, so the order between them was undefined -- which became a real fault when `recompute_clean_standings` (step 2) started reading the flags it writes. It leads the chain so its START time is unchanged, which is what `evaluate_contract_candidates` at 04:45 still depends on. |
 | 03:00 UTC daily | `recalc_earn_rates` | Daily | None |
@@ -519,40 +518,20 @@ historical pass after Phase 3's rematch run.
 - **Idempotency**: Fully safe to re-run. The `CommunityTrophyDay.posted_at` field gates against double-posts. Use `--force-repost` to override (e.g., after editing a row in the admin to fix a bad post). Use `--dry-run` to preview the embed JSON without writing to the DB or posting.
 - **Failure impact**: That day's tracker post is skipped. The data is reconstructable any time later by running `python manage.py post_community_trophy_tracker --date=YYYY-MM-DD`. Records are not lost (they're computed from stored rows on every post).
 
-### djstripe_sync_models + audit_subscription_status (the weekly pair)
+### audit_subscription_status (the membership report)
 
-- **Schedule**: Tue 14:00 UTC, as **ONE** cron entry.
-- **Command**: `python manage.py djstripe_sync_models Subscription && python manage.py audit_subscription_status --fix`
-> **Payload shape, worth knowing (2026-09-06).** This sync writes whatever the API returns,
-> verbatim, at stripe-python's pinned version. That shape has moved: `current_period_end` now lives
-> on the subscription's ITEMS, not at the top level (`plan` is still present, though deprecated and
-> single-item only). Five call sites read those fields directly and failed closed when they went
-> missing, revoking premium from members in a paid grace period. They now resolve through
-> `SubscriptionService.subscription_period_end` / `subscription_product_id` /
-> `subscription_price_id` / `subscription_charge`, which read item-first with the top-level as
-> fallback, so either shape works. **Never add a sixth direct read of those keys.** If a new Stripe
-> field is needed, check where it lives at the current API version first.
-
-- **Why one entry joined by `&&`, not two entries spaced apart.** The ordering is not a preference:
-  the audit reads djstripe's LOCAL MIRROR, so against a stale mirror a paying subscriber reads as
-  `[NO SUB]` and `--fix` revokes them. Two entries thirty minutes apart merely HOPE the sync
-  finished; `&&` guarantees the audit runs only if the sync exited 0. If the sync fails, the audit
-  does not run at all, which is the correct outcome -- a skipped audit costs a week, a wrong one
-  costs a subscriber.
-- **Since dj-stripe 2.11 (2026-10) the sync exits non-zero if ANY object fails to sync.** Before, it
-  logged the failure and exited 0. So a partial sync failure now skips that week's audit too. That is
-  deliberate and the `&&` stays: a partly refreshed mirror is exactly the stale mirror described
-  above. If the audit email does not arrive on a Tuesday, check this job's log first.
-- **Why that slot**: clear of the entire 02:00-06:00 daily block, and clear of both weekend
-  `enrich_from_igdb` runs (Sat 09:00 for up to 60 min, Sun 07:00 for up to 90 min), which are the
-  only other long jobs. 14:00 UTC is mid-morning US Eastern, so the run report lands on a working
-  day rather than sitting unread over a weekend.
-- **It emails, and the email needs reading.** The report goes to `AUDIT_REPORT_EMAIL` with topline
-  counts in the subject. ORPHANED subscriptions (a live subscription with no user -- the
-  account-deletion race) are REPORT-ONLY and must be cancelled by hand, so the email is the only
-  place that work surfaces.
-- **Sends no USER email**, so a surprising run cannot spam subscribers.
-- **First run**: consider dropping `--fix` once to read the report before anything is written.
+- **Command**: `python manage.py audit_subscription_status`
+- **Schedule**: none yet. Run it by hand until a schedule is agreed.
+- **What it does**: asks Stripe and PayPal who is paying, compares that with who has premium, and mails the
+  result to `AUDIT_REPORT_EMAIL`. It only reads. See
+  [Payment & Webhooks](../architecture/payment-webhooks.md#the-membership-report).
+- **Do not bring back the old weekly entry.** It was `djstripe_sync_models Subscription && ...` with `--fix`.
+  - `--fix` is gone, so a command that still has it stops with an error.
+  - The sync step is not needed: the report asks Stripe itself, not our local copy.
+  - Render runs a cron command without a shell, so `&&` never worked there. Two commands in one entry need
+    `sh -c "first && second"`.
+- **Failure impact**: none for members. If a provider cannot be read, the report says INCOMPLETE and the command
+  exits with an error. Run it again later, and do not act on an incomplete report.
 
 ### enrich_from_igdb (weekly retry)
 

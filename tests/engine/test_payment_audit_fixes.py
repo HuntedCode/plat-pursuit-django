@@ -169,6 +169,48 @@ def test_a_redelivered_paypal_event_is_processed_once(client):
     assert handler.call_count == 1, 'the replay re-ran the PayPal handler'
 
 
+def _paypal_delivery(client, transmission_id='tx-503'):
+    with patch('users.services.paypal_service.PayPalService.verify_webhook_signature', return_value=True), \
+            patch('users.services.paypal_service.PayPalService.handle_webhook_event') as handler:
+        response = client.post(reverse('paypal_webhook'), data=b'{"event_type": "X", "resource": {}}',
+                               content_type='application/json', HTTP_PAYPAL_TRANSMISSION_ID=transmission_id)
+    return response.status_code, handler.call_count
+
+
+def _redis_that_is_away():
+    """The production cache pointed at a closed port, so this is django-redis's own failure and not a guess at
+    it: with IGNORE_EXCEPTIONS a lost connection comes back as a quiet None."""
+    from django_redis.cache import RedisCache
+    return RedisCache('redis://127.0.0.1:1/0', {'OPTIONS': {
+        'CLIENT_CLASS': 'django_redis.client.DefaultClient', 'IGNORE_EXCEPTIONS': True,
+        'SOCKET_CONNECT_TIMEOUT': 1}})
+
+
+def test_a_paypal_event_is_refused_while_redis_is_away_and_processed_when_it_is_sent_again(client):
+    """With Redis away the duplicate check cannot be made. Answering 200 would tell PayPal the event was handled
+    and it would never be sent again."""
+    cache.clear()
+    with patch('django.core.cache.cache', _redis_that_is_away()):
+        assert _paypal_delivery(client) == (503, 0)
+
+    assert _paypal_delivery(client) == (200, 1), 'the retry must not be taken for a duplicate'
+    assert _paypal_delivery(client) == (200, 0), 'and a real duplicate still is'
+
+
+def test_a_paypal_claim_whose_reply_was_lost_is_still_processed(client):
+    """Redis took the claim and then the connection dropped, so add() reports failure. The claim is ours."""
+    cache.clear()
+    really_add = cache.add
+
+    def add_but_lose_the_reply(*args, **kwargs):
+        really_add(*args, **kwargs)
+        return None
+
+    with patch.object(cache, 'add', side_effect=add_but_lose_the_reply):
+        assert _paypal_delivery(client) == (200, 1)
+        assert _paypal_delivery(client) == (200, 0)
+
+
 # ------------------------------------------------------------------ cross-provider clobbers ----
 
 def test_a_stale_stripe_event_cannot_end_a_paypal_subscribers_premium():

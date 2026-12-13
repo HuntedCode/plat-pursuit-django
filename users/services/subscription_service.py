@@ -120,8 +120,8 @@ class SubscriptionService:
         THE FAILURE IS SILENT AND FAILS CLOSED, which is why it survived. `.get()` returns None, the
         `if period_end_ts and ...` guard short-circuits, and every caller takes its not-in-grace
         branch. TWO of the five readers then REVOKE premium from a member who has paid for time they
-        have not used -- `update_user_subscription` and `audit_subscription_status --fix`, the latter
-        weekly on prod. The other three merely mislead: the membership page reports no membership,
+        have not used -- `update_user_subscription` and the audit command's old `--fix` (since
+        removed). The other three merely mislead: the membership page reports no membership,
         and the billing row and next-billing date go blank. The visible symptom of the revocations is
         access ending at cancellation rather than at period end, which is indistinguishable from an
         ordinary expiry unless the member complains.
@@ -325,11 +325,18 @@ class SubscriptionService:
         Returns:
             bool: True if tier grants premium features
         """
+        update_fields = ['premium_tier', 'subscription_provider']
+        if user.premium_tier and not user.subscription_provider and not user.gifted_tier:
+            # Premium that no provider pays for is a gift, marked or not. The paid tier is about to overwrite
+            # it, so this is the last moment it can be remembered.
+            user.gifted_tier = user.premium_tier
+            update_fields.append('gifted_tier')
+            logger.warning(f"User {user.pk} held premium with no provider; kept it as a gift before activating")
+
         user.premium_tier = tier
         user.subscription_provider = provider
         is_premium = SubscriptionService.is_tier_premium(tier)
 
-        update_fields = ['premium_tier', 'subscription_provider']
         if provider == 'paypal':
             user.paypal_cancel_at = None  # Clear any previous cancellation
             update_fields += ['paypal_cancel_at', 'paypal_subscription_id']
@@ -363,11 +370,8 @@ class SubscriptionService:
         # Deferred via on_commit to avoid blocking the webhook response with HTTP calls.
         if hasattr(user, 'profile') and is_premium and user.profile.is_discord_verified and user.profile.discord_id:
             profile = user.profile
-            if user.premium_tier in PREMIUM_DISCORD_ROLE_TIERS and settings.DISCORD_PREMIUM_ROLE:
-                role_id = settings.DISCORD_PREMIUM_ROLE
-                transaction.on_commit(lambda p=profile, r=role_id: notify_bot_role_earned(p, r))
-            elif user.premium_tier in SUPPORTER_DISCORD_ROLE_TIERS and settings.DISCORD_PREMIUM_PLUS_ROLE:
-                role_id = settings.DISCORD_PREMIUM_PLUS_ROLE
+            role_id = SubscriptionService._discord_role_for_tier(user.premium_tier)
+            if role_id:
                 transaction.on_commit(lambda p=profile, r=role_id: notify_bot_role_earned(p, r))
 
         # Welcome email for new subscriptions (not upgrades/recoveries)
@@ -382,12 +386,27 @@ class SubscriptionService:
         return is_premium
 
     @staticmethod
+    def _discord_role_for_tier(tier: Optional[str]) -> Optional[int]:
+        """The Discord role this tier grants, or None when it grants none or the role is not configured."""
+        if tier in PREMIUM_DISCORD_ROLE_TIERS:
+            return settings.DISCORD_PREMIUM_ROLE or None
+        if tier in SUPPORTER_DISCORD_ROLE_TIERS:
+            return settings.DISCORD_PREMIUM_PLUS_ROLE or None
+        return None
+
+    @staticmethod
     def deactivate_subscription(user, provider: str, event_type: str = None) -> None:
         """
         Deactivate a subscription for a user.
 
         Called by both Stripe and PayPal when a subscription actually ends
         (Stripe deleted, PayPal EXPIRED/SUSPENDED).
+
+        GIFTS SURVIVE THIS. A provider can only end what a provider pays for:
+        - Premium with no `subscription_provider` came from us, so nothing happens, whether or not it has been
+          marked with `gifted_tier`. Only staff can end it ('admin_manual').
+        - A member who was given premium and then also paid goes back to the gifted tier. They still have
+          access, so no "your subscription has ended" message is sent.
 
         Args:
             user: CustomUser instance
@@ -396,8 +415,12 @@ class SubscriptionService:
         """
         # Capture tier before clearing for cancellation email
         original_tier = user.premium_tier
+        if original_tier and not user.subscription_provider and event_type != 'admin_manual':
+            logger.warning(f"{provider} event {event_type} ignored for user {user.pk}: their premium was a gift")
+            return
+        gifted_tier = user.gifted_tier or None
 
-        user.premium_tier = None
+        user.premium_tier = gifted_tier
         user.subscription_provider = None
         update_fields = ['premium_tier', 'subscription_provider']
         if provider == 'paypal':
@@ -411,6 +434,11 @@ class SubscriptionService:
             # cascading side effects of a real premium transition, e.g. deactivating premium-only
             # showcases.)
             SubscriptionService.reconcile_premium(user)
+            if gifted_tier:
+                # Reconcile leaves periods alone while premium stays true, but a gift earns no tenure.
+                from users.models import SubscriptionPeriod
+                SubscriptionPeriod.objects.filter(user=user, ended_at__isnull=True).update(
+                    ended_at=timezone.now())
 
         logger.info(f"Deactivated {provider} subscription for user {user.email} ({event_type})")
 
@@ -419,12 +447,12 @@ class SubscriptionService:
         if hasattr(user, 'profile') and user.profile.is_discord_verified and user.profile.discord_id:
             from trophies.services.discord_roles import notify_bot_role_removed
             profile = user.profile
-            if original_tier in PREMIUM_DISCORD_ROLE_TIERS and settings.DISCORD_PREMIUM_ROLE:
-                role_id = settings.DISCORD_PREMIUM_ROLE
-                transaction.on_commit(lambda p=profile, r=role_id: notify_bot_role_removed(p, r))
-            elif original_tier in SUPPORTER_DISCORD_ROLE_TIERS and settings.DISCORD_PREMIUM_PLUS_ROLE:
-                role_id = settings.DISCORD_PREMIUM_PLUS_ROLE
-                transaction.on_commit(lambda p=profile, r=role_id: notify_bot_role_removed(p, r))
+            old_role = SubscriptionService._discord_role_for_tier(original_tier)
+            gift_role = SubscriptionService._discord_role_for_tier(gifted_tier)
+            if old_role and old_role != gift_role:
+                transaction.on_commit(lambda p=profile, r=old_role: notify_bot_role_removed(p, r))
+            if gift_role and old_role != gift_role:
+                transaction.on_commit(lambda p=profile, r=gift_role: notify_bot_role_earned(p, r))
 
         # Send cancellation email and notification for voluntary cancellations.
         # Payment failures (SUSPENDED) are handled separately by handle_payment_failed
@@ -433,7 +461,7 @@ class SubscriptionService:
             'customer.subscription.deleted',          # Stripe
             'BILLING.SUBSCRIPTION.EXPIRED',           # PayPal
         ]
-        if event_type in cancellation_events:
+        if event_type in cancellation_events and not gifted_tier:
             tier_name = SubscriptionService.get_tier_display_name(original_tier) if original_tier else 'Premium'
             SubscriptionService._send_subscription_cancelled_email(user, tier_name)
 

@@ -263,7 +263,7 @@ class Command(BaseCommand):
         if not mirrored:
             self.stdout.write(self.style.ERROR(
                 f'  [NO SUB] {label} - no subscription under this customer. The likely cause is '
-                f'the duplicate-customer case: run `audit_subscription_status --fix` to repoint '
+                f'the duplicate-customer case: `audit_subscription_status` will say so. Correct their '
                 f'stripe_customer_id, then re-run this command.'
             ))
             results['errors'] += 1
@@ -284,7 +284,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING(
                 f'  [SKIP status] {label} - subscription is {sub.get("status")}; leave it alone. '
                 f'(If they ARE still paying, this may be a dead row under a duplicate customer: '
-                f'run `audit_subscription_status --fix` to repoint, then re-run.)'
+                f'`audit_subscription_status` will say so. Correct their customer id, then re-run.)'
             ))
             results['skipped'] += 1
             return

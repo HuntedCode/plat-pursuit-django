@@ -51,7 +51,7 @@ class CustomUserAdmin(UserAdmin):
                            'dismissal, so it may not reappear instantly on the browser it was closed on. '
                            'The zone itself is what months are bucketed by.',
         }),
-        ('Subscription', {'fields': ('subscription_provider', 'stripe_customer_id', 'paypal_subscription_id', 'paypal_cancel_at')}),
+        ('Subscription', {'fields': ('gifted_tier', 'subscription_provider', 'stripe_customer_id', 'paypal_subscription_id', 'paypal_cancel_at')}),
         ('Email Preferences', {'fields': ('email_preferences',)}),
         ('Permissions', {
             'fields': ('role', 'is_active', 'is_staff', 'is_superuser', 'groups', 'user_permissions'),

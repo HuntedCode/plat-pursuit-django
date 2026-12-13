@@ -1,0 +1,363 @@
+"""Compare who has premium with who is paying, by asking Stripe and PayPal. READ ONLY.
+
+It looks in both directions: premium nobody pays for, and payments that give nobody premium. It writes nothing,
+messages no member and cancels nothing. What to do about a finding is a person's decision.
+
+Two rules shape it:
+  - AN INCOMPLETE ANSWER IS NEVER A CLEAN ONE. Whatever could not be read is named in `Report.problems`, and the
+    members it affects are counted as not checked. They are never reported as fine, nor as unpaid.
+  - NOTHING PERSONAL COMES OUT. Findings carry our internal user id, a status and dates. Never an email, a name
+    or a provider's id, because this output is mailed and logged.
+
+The local dj-stripe copy is not trusted as evidence. Every decision rests on what Stripe says now, and the copy
+is only compared with it, because that copy is what the webhook handlers read.
+"""
+import logging
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from typing import Optional
+
+import stripe
+from django.conf import settings
+from django.db.models import Q
+from django.utils import timezone
+from djstripe.models import Customer, Subscription
+
+from users.models import CustomUser
+from users.services.access_rule import (
+    END, KEEP, PAYPAL_STOPPED, STRIPE_LIVE, STRIPE_NEVER_STARTED, STRIPE_STOPPED, UNKNOWN, Verdict,
+    best_verdict, judge_paypal, judge_stripe, moment,
+)
+from users.services.paypal_service import PayPalService
+from users.services.subscription_service import SubscriptionService
+
+logger = logging.getLogger('users.services.reconciliation')
+
+#: Findings a person should look at, in the order they are reported: (kind, heading).
+FINDINGS = [
+    ('no_longer_paid', 'Premium, but the paid time is over'),
+    ('paid_without_premium', 'Paid for, but no premium'),
+    ('gift_without_premium', 'Marked as a gift, but no premium'),
+    ('no_member', 'A live subscription with no member'),
+    ('unknown', 'Cannot be decided, so leave access alone'),
+    ('unclassified', 'Premium with no provider and no gift mark'),
+    ('several_live', 'More than one live subscription'),
+    ('shared_link', 'One payment record linked to several members'),
+    ('wrong_provider', 'Paying through a different provider than we recorded'),
+    ('wrong_customer', 'Paying under a different Stripe customer than we recorded'),
+    ('not_linked', 'A PayPal subscription we had no link to'),
+    ('retrying_for_long', 'Stripe has been retrying a payment for over 30 days'),
+    ('flag_differs', 'The profile premium flag disagrees with the account'),
+    ('copy_is_behind', 'Our copy of a Stripe subscription is out of date'),
+]
+
+
+class NotLiveMode(Exception):
+    """The site is not pointed at both providers' live accounts, so there is nothing true to compare."""
+
+
+@dataclass(frozen=True)
+class Finding:
+    kind: str
+    user_id: Optional[int]
+    detail: str
+
+
+@dataclass
+class Report:
+    counts: Counter = field(default_factory=Counter)
+    findings: list = field(default_factory=list)
+    problems: list = field(default_factory=list)
+
+    @property
+    def complete(self) -> bool:
+        return not self.problems
+
+    def add(self, kind, user_id, detail=''):
+        self.findings.append(Finding(kind, user_id, detail))
+
+
+@dataclass
+class _Member:
+    id: int
+    premium: bool
+    provider: str
+    customer_id: str
+    paypal_id: str
+    gifted: bool
+    stripe: list = field(default_factory=list)      # Stripe subscriptions, as dicts
+    paypal: list = field(default_factory=list)      # PayPal subscriptions, as dicts
+    shared_link: bool = False                       # the same provider record points at somebody else too
+    unreachable: bool = False                       # something about this member could not be read
+
+
+def require_live_mode():
+    key = settings.STRIPE_SECRET_KEY or ''
+    if settings.STRIPE_MODE != 'live' or not key.startswith(('sk_live_', 'rk_live_')):
+        raise NotLiveMode('Stripe is not in live mode')
+    if settings.PAYPAL_MODE != 'live':
+        raise NotLiveMode('PayPal is not in live mode')
+
+
+def reconcile() -> Report:
+    require_live_mode()
+    report = Report()
+    now = timezone.now()
+    members = _read_members()
+    _report_flag_differences(report)
+    _attach_stripe(members, report)
+    _attach_paypal(members, report)
+    for member in members.values():
+        _judge(member, report, now)
+    order = {kind: n for n, (kind, _) in enumerate(FINDINGS)}
+    report.findings.sort(key=lambda f: (order[f.kind], f.user_id or 0))
+    return report
+
+
+# ── What the site believes ───────────────────────────────────────────────────────────────────────────────
+
+def _read_members() -> dict:
+    """Everyone with premium, a gift mark or any link to a provider."""
+    rows = CustomUser.objects.filter(
+        Q(premium_tier__gt='') | Q(gifted_tier__gt='') | Q(stripe_customer_id__gt='')
+        | Q(paypal_subscription_id__gt='') | Q(djstripe_customers__isnull=False)
+    ).distinct().values_list('id', 'premium_tier', 'subscription_provider', 'stripe_customer_id',
+                             'paypal_subscription_id', 'gifted_tier')
+    return {
+        pk: _Member(id=pk, premium=SubscriptionService.is_tier_premium(tier), provider=provider or '',
+                    customer_id=customer or '', paypal_id=paypal or '', gifted=bool(gifted))
+        for pk, tier, provider, customer, paypal, gifted in rows
+    }
+
+
+def _report_flag_differences(report):
+    """`Profile.user_is_premium` is what the site's pages read, so it has to agree with the account."""
+    from users.constants import ACTIVE_PREMIUM_TIERS
+    has_tier = Q(premium_tier__in=ACTIVE_PREMIUM_TIERS)
+    for pk, flag in CustomUser.objects.filter(
+        (has_tier & Q(profile__user_is_premium=False))
+        | (Q(profile__user_is_premium=True) & (~has_tier | Q(premium_tier__isnull=True)))
+    ).values_list('id', 'profile__user_is_premium'):
+        report.add('flag_differs', pk, 'profile says premium' if flag else 'profile says not premium')
+
+
+# ── What the providers say ───────────────────────────────────────────────────────────────────────────────
+
+def _failed(report, what, error):
+    """Name the failure without its message: provider errors quote ids, keys and addresses."""
+    code = getattr(getattr(error, 'response', None), 'status_code', None) or getattr(error, 'http_status', None)
+    reason = f"{type(error).__name__}{f' {code}' if code else ''}"
+    logger.error('Membership reconciliation could not read %s: %s', what, reason)
+    report.problems.append(f'{what} ({reason})')
+
+
+def _stripe_list(resource, **params) -> list:
+    """A whole Stripe list as plain dicts. The key is passed explicitly so no stored key can be used."""
+    pages = resource.list(limit=100, api_key=settings.STRIPE_SECRET_KEY, **params)
+    return [row.to_dict() for row in pages.auto_paging_iter()]
+
+
+def _attach_stripe(members, report):
+    try:
+        subscriptions = _stripe_list(stripe.Subscription, status='all')
+    except Exception as error:   # noqa: BLE001 - any failure means the same thing: not read
+        _failed(report, 'Stripe subscriptions', error)
+        for member in members.values():
+            member.unreachable = member.unreachable or bool(member.customer_id) or member.provider == 'stripe'
+        return
+
+    test_mode = [s for s in subscriptions if s.get('livemode') is not True]
+    if test_mode:
+        report.problems.append(f'Stripe returned {len(test_mode)} subscriptions that are not live')
+        subscriptions = [s for s in subscriptions if s.get('livemode') is True]
+
+    owners = defaultdict(set)
+    for member in members.values():
+        if member.customer_id:
+            owners[member.customer_id].add(member.id)
+    for customer_id, user_id in Customer.objects.filter(
+            livemode=True, subscriber__isnull=False).values_list('id', 'subscriber_id'):
+        owners[customer_id].add(user_id)
+    copies = {pk: (data or {}).get('status')
+              for pk, data in Subscription.objects.values_list('id', 'stripe_data')}
+
+    for subscription in subscriptions:
+        status = subscription.get('status')
+        if status in STRIPE_NEVER_STARTED:
+            continue
+        customer = subscription.get('customer')
+        customer_id = customer.get('id') if isinstance(customer, dict) else customer
+        owning = [members[pk] for pk in owners.get(customer_id, ()) if pk in members]
+        if not owning:
+            if status != 'canceled':
+                report.add('no_member', None, f"Stripe, {status}, started {_day(subscription.get('created'))}")
+            continue
+        for member in owning:
+            member.stripe.append(subscription)
+            member.shared_link = member.shared_link or len(owning) > 1
+            copy = copies.get(subscription['id'])
+            if copy != status:
+                report.add('copy_is_behind', member.id, f"ours says {copy or 'nothing'}, Stripe says {status}")
+
+
+def _attach_paypal(members, report):
+    by_subscription = defaultdict(list)
+    for member in members.values():
+        if member.paypal_id:
+            by_subscription[member.paypal_id].append(member)
+    stored = {}
+    for subscription_id, owning in by_subscription.items():
+        try:
+            stored[subscription_id] = PayPalService.get_subscription_details(subscription_id)
+        except Exception as error:   # noqa: BLE001
+            if getattr(getattr(error, 'response', None), 'status_code', None) == 404:
+                continue   # an answer, not a failure: PayPal has no such subscription
+            _failed(report, 'a PayPal subscription', error)
+            for member in owning:
+                member.unreachable = True
+            continue
+        for member in owning:
+            member.paypal.append(stored[subscription_id])
+            member.shared_link = len(owning) > 1
+
+    try:
+        listed = {s['id']: s for s in PayPalService.list_subscriptions('ACTIVE', 'SUSPENDED')}
+    except Exception as error:   # noqa: BLE001
+        _failed(report, "PayPal's list of subscriptions", error)
+        for member in members.values():
+            member.unreachable = member.unreachable or (member.provider == 'paypal' and not member.paypal_id)
+        return
+
+    # PayPal does not document how its list is filtered by default, so it is tested against what we know.
+    absent = sum(1 for pk, sub in stored.items() if sub.get('status') in ('ACTIVE', 'SUSPENDED') and pk not in listed)
+    if absent:
+        report.problems.append(f"PayPal's list leaves out {absent} subscriptions we know of")
+
+    for subscription_id in listed.keys() - by_subscription.keys():
+        try:
+            subscription = PayPalService.get_subscription_details(subscription_id)
+        except Exception as error:   # noqa: BLE001
+            _failed(report, 'a PayPal subscription', error)
+            continue
+        status = subscription.get('status')
+        member = _member_named_by(subscription, members)
+        detail = f"PayPal, {status}, started {_day(subscription.get('start_time'))}"
+        if member is None:
+            report.add('no_member', None, detail)
+            continue
+        member.paypal.append(subscription)
+        report.add('not_linked', member.id, detail)
+
+
+def _member_named_by(subscription, members) -> Optional[_Member]:
+    """The member whose id we stamped on this subscription when it was created (`custom_id`)."""
+    try:
+        pk = int(subscription.get('custom_id') or '')
+    except ValueError:
+        return None
+    if pk not in members and CustomUser.objects.filter(pk=pk).exists():
+        members[pk] = _Member(id=pk, premium=False, provider='', customer_id='', paypal_id='', gifted=False)
+    return members.get(pk)
+
+
+# ── The comparison ───────────────────────────────────────────────────────────────────────────────────────
+
+def _paid_invoices(member, subscription, report):
+    """This subscription's paid invoices, or None when they were not needed or could not be read."""
+    if subscription.get('status') not in STRIPE_STOPPED:
+        return None
+    if not member.premium:
+        # Only worth asking when the last billing period has not finished, so some of it may have been paid for.
+        end = moment(SubscriptionService.subscription_period_end(subscription))
+        if end is None or end <= timezone.now():
+            return None
+    try:
+        return _stripe_list(stripe.Invoice, subscription=subscription['id'], status='paid')
+    except Exception as error:   # noqa: BLE001
+        member.unreachable = True
+        _failed(report, "a member's paid invoices", error)
+        return None
+
+
+def _judge(member, report, now):
+    live_stripe = [s for s in member.stripe if s.get('status') in STRIPE_LIVE]
+    live_paypal = [s for s in member.paypal if s.get('status') == 'ACTIVE']
+    _report_links(member, live_stripe, live_paypal, report)
+
+    if member.shared_link:
+        verdict = Verdict(UNKNOWN, 'shared_link')
+    else:
+        verdict = best_verdict([judge_paypal(s, now) for s in member.paypal]
+                               + [judge_stripe(s, None, now) for s in live_stripe])
+        if verdict.answer != KEEP:
+            # Only now is an ended subscription worth a request: somebody who is paying is already answered.
+            verdict = best_verdict([judge_paypal(s, now) for s in member.paypal]
+                                   + [judge_stripe(s, _paid_invoices(member, s, report), now) for s in member.stripe])
+    statuses = sorted({f"Stripe {s.get('status')}" for s in member.stripe}
+                      | {f"PayPal {s.get('status')}" for s in member.paypal})
+    detail = f"{', '.join(statuses) or 'no subscription'}; {_why(verdict)}"
+
+    if verdict.reason == 'retrying_for_long':
+        report.add('retrying_for_long', member.id, detail)
+    if member.gifted and not member.premium:
+        report.add('gift_without_premium', member.id, detail)
+
+    if not member.premium:
+        _judge_without_premium(member, verdict, detail, report)
+        return
+    report.counts['premium'] += 1
+    if member.gifted:
+        report.counts['gifts'] += 1
+    elif verdict.answer == KEEP:
+        report.counts[verdict.reason] += 1
+    elif not member.provider:
+        report.add('unclassified', member.id, detail)
+    elif member.unreachable:
+        report.counts['not_checked'] += 1
+    elif verdict.answer == END:
+        report.add('no_longer_paid', member.id, detail)
+    else:
+        report.add('unknown', member.id, detail)
+
+
+def _judge_without_premium(member, verdict, detail, report):
+    if verdict.answer == KEEP:
+        report.add('paid_without_premium', member.id, detail)
+    elif member.unreachable:
+        report.counts['not_checked'] += 1
+    elif verdict.answer == UNKNOWN and not _all_over(member):
+        report.add('unknown', member.id, detail)
+
+
+def _all_over(member) -> bool:
+    """Nothing here can still be collecting, so without premium there is no question left to ask."""
+    return (all(s.get('status') in STRIPE_STOPPED for s in member.stripe)
+            and all(s.get('status') in PAYPAL_STOPPED for s in member.paypal))
+
+
+def _report_links(member, live_stripe, live_paypal, report):
+    """The record of HOW someone pays, which decides whose events can reach them."""
+    live = len(live_stripe) + len(live_paypal)
+    if live > 1:
+        report.add('several_live', member.id, f'{len(live_stripe)} Stripe, {len(live_paypal)} PayPal')
+    if member.shared_link:
+        report.add('shared_link', member.id)
+    if member.premium and live:
+        paying_through = {name for name, subs in (('stripe', live_stripe), ('paypal', live_paypal)) if subs}
+        if member.provider not in paying_through and (member.provider or not member.gifted):
+            report.add('wrong_provider', member.id,
+                       f"recorded {member.provider or 'none'}, paying through {' and '.join(sorted(paying_through))}")
+    customers = {s['customer'].get('id') if isinstance(s.get('customer'), dict) else s.get('customer')
+                 for s in live_stripe}
+    if customers and member.customer_id not in customers:
+        report.add('wrong_customer', member.id)
+
+
+def _why(verdict) -> str:
+    reason = verdict.reason.replace('_', ' ')
+    return f'{reason} ({verdict.until:%Y-%m-%d})' if verdict.until else reason
+
+
+def _day(value) -> str:
+    when = moment(value)
+    return f'{when:%Y-%m-%d}' if when else 'on an unknown date'

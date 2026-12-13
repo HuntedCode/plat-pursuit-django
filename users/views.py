@@ -1,5 +1,6 @@
 # users/views.py
 import json
+import uuid
 import pytz
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
@@ -1171,9 +1172,19 @@ def paypal_webhook(request):
         cache_key = f'paypal_webhook:{transmission_id}'
         # cache.add is an atomic set-if-absent, so two concurrent redeliveries cannot both pass
         # the way the old get-then-set pair could. 7 day TTL.
-        if not cache.add(cache_key, True, timeout=60 * 60 * 24 * 7):
-            logger.info(f"PayPal webhook duplicate skipped: {transmission_id}")
-            return HttpResponse(status=200)
+        claim = uuid.uuid4().hex
+        if not cache.add(cache_key, claim, timeout=60 * 60 * 24 * 7):
+            # A failed add has TWO meanings. Our cache swallows connection errors, so with Redis away it looks
+            # exactly like a duplicate, and answering 200 would tell PayPal never to send the event again.
+            # Read the key back to tell them apart. Nobody's claim: ask PayPal to retry, which it does for up
+            # to three days. Our own claim: Redis took it but the reply was lost, so carry on.
+            holder = cache.get(cache_key)
+            if holder is None:
+                logger.error("PayPal webhook: duplicate check unavailable, asking PayPal to send it again")
+                return HttpResponse(status=503)
+            if holder != claim:
+                logger.info(f"PayPal webhook duplicate skipped: {transmission_id}")
+                return HttpResponse(status=200)
 
     event_type = event_data.get('event_type', '')
     resource = event_data.get('resource', {})
