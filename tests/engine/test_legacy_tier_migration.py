@@ -11,7 +11,7 @@ scoping and the status pre-filter unpinned (deleting `customer__id=...`, i.e. re
 subscription, passed 19/19); the second patched `sync_from_stripe_data` with a stub that FABRICATED
 a top-level `plan` key, which let the swap's mirror write look safe when it was not. A mock that
 BUILDS a payload asserts its author's idea of the wire format rather than Stripe's, and that is how
-both generations went wrong. Follow `test_audit_subscription_status._djstripe_sub`, not the mock.
+both generations went wrong. Copy the provider's real shape, as `_api_sub` does below, not the mock.
 
 The four tests that matter most:
 

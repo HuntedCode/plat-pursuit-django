@@ -783,9 +783,7 @@ class SubscriptionService:
                 # Django 5.0). Historically this line raised on every grace check; that was fixed,
                 # and the check then went on failing SILENTLY because the period read a line above
                 # always returned None, so this never ran at all. Both halves are fixed now -- see
-                # `subscription_period_end`, and the same pairing spelled out in
-                # audit_subscription_status, where the AttributeError twin sat unreachable until
-                # the period fix made it live.
+                # `subscription_period_end`.
                 if period_end_ts and datetime.fromtimestamp(period_end_ts, tz=dt_timezone.utc) > timezone.now():
                     # Still in grace period, keep premium active
                     return SubscriptionService.is_tier_premium(user.premium_tier) if user.premium_tier else False

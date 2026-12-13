@@ -390,8 +390,8 @@ class PayPalService:
                 except (ValueError, AttributeError):
                     logger.warning(f"Failed to parse next_billing_time '{next_billing}' for user {user.email}")
             else:
-                # No expiry date from PayPal: use a 30-day safety fallback so the user
-                # doesn't stay premium forever if the EXPIRED webhook is never received.
+                # No expiry date from PayPal, so show a guess of 30 days. It never ends premium: only the
+                # EXPIRED event does, and the membership report lists the member if that never arrives.
                 cancel_at = timezone.now() + timedelta(days=30)
                 logger.warning(
                     f"PayPal CANCELLED event for user {user.email} has no next_billing_time, "

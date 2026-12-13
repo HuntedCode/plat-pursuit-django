@@ -166,7 +166,7 @@ def test_the_roles_follow_the_tier_they_end_up_on(settings, django_capture_on_co
 # ── staff can still end one, on purpose ──────────────────────────────────────────────────────────────────
 
 def test_a_mark_left_behind_gives_no_premium_back():
-    """Staff cleared the tier and forgot the mark. A late event for an old subscription must not undo that."""
+    """Staff cleared the tier and forgot the mark. A late ending of an old subscription must not undo that."""
     user = gift(marked=True, stripe_customer_id='cus_a')
     user.premium_tier = None
     user.save()
