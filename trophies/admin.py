@@ -4136,7 +4136,7 @@ class ConceptJoinReviewAdmin(admin.ModelAdmin):
                     f'Created {approved} sibling Concept(s); resolved '
                     f'{approved + bulk_resolved} review(s) total '
                     f'({approved} selected + {bulk_resolved} auto-merged by '
-                    f'matching trophy fingerprint).',
+                    f'matching version and trophy fingerprint).',
                 )
             else:
                 messages.success(

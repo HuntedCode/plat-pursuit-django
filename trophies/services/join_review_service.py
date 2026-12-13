@@ -154,8 +154,8 @@ def approve_as_separate(review, user):
     comments and badges stay apart. Always a concept with nothing on it, never one that already stands for this
     version, whose trophy list is the one that differs.
 
-    Other pending reviews of the same family with the same trophy fingerprint are the same list, so their games join
-    it too. Returns the pks of those reviews.
+    Other pending reviews about the same IGDB version with the same trophy fingerprint are the same list, so their
+    games join it too. Returns the pks of those reviews.
     """
     preparer = TargetPreparer()
     first = _pending(review)
@@ -191,10 +191,12 @@ def approve_as_separate(review, user):
 
 
 def _same_list(review):
+    """The fingerprint is only trophy counts, which an original and its remaster often share, so the version must match
+    too. An older review without one (no raw id) goes only with others without one."""
     if not review.trophy_fingerprint:
         return []
     others = ConceptJoinReview.objects.filter(
         status='pending', proposed_canonical_igdb_id=review.proposed_canonical_igdb_id,
-        trophy_fingerprint=review.trophy_fingerprint,
+        proposed_raw_igdb_id=review.proposed_raw_igdb_id, trophy_fingerprint=review.trophy_fingerprint,
     ).exclude(pk=review.pk).select_related('game').order_by('pk')
     return [other for other in others if TROPHY_FLAGS & set(other.flag_reasons or [])]

@@ -26,7 +26,7 @@ from trophies.services.catalogue_locks import GAME, LockOrderError, lock, locks_
 from trophies.services.checked_merge import MergeConflictError, Plan, PlanStale, apply_plan
 from trophies.services.concept_anchor_service import (
     TargetCollision, TargetPreparer, anchor_concept_to_canonical, anchor_game_to_canonical, find_target,
-    place_concept_less_game, place_profile_orphan_games, try_anchor_new_game,
+    place_concept_less_game, place_profile_orphan_games, trophy_fingerprint, try_anchor_new_game,
 )
 from trophies.services.concept_merge import guarded_delete
 from trophies.services.concept_split_service import ConceptSplitError, reverse_split, split_compilation
@@ -845,6 +845,40 @@ def test_a_separate_concept_takes_every_review_of_the_same_list(igdb):
         review.refresh_from_db()
         assert review.status == status
     assert same.notes.startswith('Seen\n[auto-merged')
+
+
+@pytest.mark.parametrize('first', [0, 1], ids=['original first', 'remaster first'])
+def test_two_versions_with_equal_trophy_counts_each_get_a_concept_of_their_own(igdb, first):
+    """Their fingerprints are the same, because it only counts trophies."""
+    igdb.add(116, 'Echo Valley')
+    igdb.add(117, 'Echo Valley Remastered', version_parent={'id': 116})
+    versions = [116, 117]
+    anchored = [_anchored(version) for version in versions]
+    for concept in anchored:
+        _game(concept)
+    games = [_game(ConceptFactory(), defined_trophies={'bronze': 5}) for _ in versions]
+    reviews = [_review(game, 116, version, concept, fingerprint=trophy_fingerprint(game))
+               for game, version, concept in zip(games, versions, anchored)]
+    assert reviews[0].trophy_fingerprint == reviews[1].trophy_fingerprint
+    second = 1 - first
+
+    assert join_review_service.approve_as_separate(reviews[first], UserFactory()) == set()
+    reviews[second].refresh_from_db()
+    assert reviews[second].status == 'pending' and _concept_of(games[second]) == [games[second].concept_id]
+
+    assert join_review_service.approve_as_separate(reviews[second], UserFactory()) == set()
+    homes = [Concept.objects.get(pk=pk) for pk in _concept_of(*games)]
+    assert [home.concept_id for home in homes] == ['116-2', '117-2']
+    assert [home.igdb_match.igdb_id for home in homes] == versions
+
+
+@pytest.mark.parametrize('chosen, other, together', [(None, None, True), (None, 118, False), (118, None, False)])
+def test_an_older_review_without_a_version_only_goes_with_others_like_it(igdb, chosen, other, together):
+    igdb.add(118, 'Echo Valley')
+    _game(_anchored(118))
+    reviews = [_review(_game(ConceptFactory()), 118, raw) for raw in (chosen, other)]
+    taken = join_review_service.approve_as_separate(reviews[0], UserFactory())
+    assert taken == ({reviews[1].pk} if together else set())
 
 
 def test_a_failed_separate_approval_undoes_the_cluster_and_its_concept_is_used_next_time(igdb):
