@@ -25,7 +25,7 @@ Key relationships:
 - `concept` FK to `Concept` (nullable, PROTECT: a Concept with Games cannot be deleted)
 
 ### Concept
-The cross-stack unifier. All regional/platform variants of the same game share one Concept. Stores publisher info, release date, genres, media URLs, and a `slug` for URL routing. The `absorb(other)` method is critical: it migrates all related data (comments, ratings, checklists, featured guides, badge references, stages, etc.) from one Concept to another when a game is reassigned. Any new model with a relationship to Concept **must** update `absorb()`.
+The cross-stack unifier. All regional/platform variants of the same game share one Concept. Stores publisher info, release date, genres, media URLs, and a `slug` for URL routing. When its last Game moves away, a Concept is merged into the one the Game went to, with everything hunters and staff put on it. Any new model with a relationship to Concept **must** be classified in `concept_merge.REGISTRY` and, if it moves, get a branch in `Concept.absorb()` ([concept-model.md](concept-model.md)).
 
 Key relationships:
 - `family` FK to `GameFamily` (nullable)
@@ -524,12 +524,13 @@ Key relationships:
   the legacy model. The site's word "game" is the Concept; a `Game` is one trophy list. Keyed on
   `Game`, a backlog held Elden Ring twice, once per platform stack.
 
-Because entries point at `Concept`, **`Concept.absorb()` carries a `GameListItem` branch** — see the
-`absorb()` contract in CLAUDE.md for the dedup rule and why it cannot be a bare `.update()`.
+Because entries point at `Concept`, a concept merge moves them. A list holding both concepts loses the duplicate
+only when nothing a hunter wrote or ordered is lost with it, and otherwise the merge is refused (the collision rules
+in [concept-model.md](concept-model.md)).
 
 `position` is **dense** and that is load-bearing beyond ordering: `gamelists.services.covers`
 composes the browse tile's cover mosaic with `position__lt=4`, so a gap renders a three-cover mosaic
-on a four-game list. The service re-compacts on removal and `absorb()` repairs after a merge.
+on a four-game list. The service re-compacts on removal, and a merge closes the gap it makes.
 
 ### gamelists.GameListSection
 
@@ -784,13 +785,13 @@ Notification
 - **Concept as unifier**: Regional/platform stacks are separate Game rows, but all user-facing content (comments, ratings, reviews, checklists) is attached to the shared Concept.
 - **Stage-Badge linkage**: Stages connect to a series by a bare `series_slug` string rather than a direct FK, which is what lets one stage list back several `GroupBadge` editions and lets `StageAdmin` duplicate a stage set onto a new slug. (The tier-era `Stage.required_tiers` filter that this bullet used to describe was dropped in migration `0340`; the current engine routes stages by PLATFORM, not by tier.)
 - **JSON flexibility**: Fields like `defined_trophies`, `earned_trophies`, `title_platform`, `region`, `title_ids`, `metadata`, and recap data use JSONField for schema-flexible storage.
-- **Concept.absorb()**: The critical migration method that must be updated whenever a new model references Concept. See CLAUDE.md for the full list of currently handled relationships.
+- **Concept merges**: every relationship into Concept or ConceptTrophyGroup is classified in `concept_merge.REGISTRY`, which is the full list. See [concept-model.md](concept-model.md).
 
 ---
 
 ## Related Docs
 
-- `CLAUDE.md`: Project instructions including the Concept.absorb() contract, responsive design standards, and quality workflow
+- `CLAUDE.md`: Project instructions including the rule for new relationships to Concept, responsive design standards, and quality workflow
 - `docs/architecture/igdb-integration.md`: IGDB-layer models (Company, ConceptCompany, Franchise, ConceptFranchise, IGDBMatch) are documented there rather than here, since they're a supplementary enrichment layer on top of the core PSN-sourced model chain
 - `docs/features/review-hub.md`: Community reviews and ratings hub design (formerly `community-hub.md`; renamed because the new `community-hub.md` describes the site-wide Community Hub destination)
 - `docs/features/franchise-system.md`: Franchise and collection browse + detail pages

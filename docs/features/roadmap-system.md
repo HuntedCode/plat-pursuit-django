@@ -42,8 +42,8 @@ The shared reader-side render lives in [templates/trophies/partials/roadmap/vide
 ### Trophy Reference Strategy
 Trophies belong to Game (not Concept). A Concept can span multiple Games (PS4/PS5 stacks). Roadmap models store `trophy_id` rather than FK to Trophy. When rendering, trophy display data (name, icon, type) is resolved from the specific Game in the URL.
 
-### Concept.absorb()
-Roadmap migration is handled after CTG migration in `absorb()`. If the target concept has no roadmap, the source's roadmap moves over and its tabs are re-pointed to the target's CTGs. If both concepts have roadmaps, the target's is kept.
+### Concept merges
+When two concepts merge, each roadmap moves to the surviving concept's trophy group with the same `trophy_group_id`. If both have one for that group, an empty shell is dropped and two written ones refuse the merge ([concept-model.md](../architecture/concept-model.md)).
 
 ### Progress Tracking
 `RoadmapService.compute_progress(tab, profile_earned)` calculates per-step and overall progress from prefetched data. No additional queries needed. Returns earned/total counts per step and an overall percentage. Displayed as a progress bar in the page header and per-step earned counters.
@@ -178,7 +178,7 @@ rebuilds the game-page entry point from scratch; git history has the last copies
 
 ## Gotchas and Pitfalls
 
-- **Concept.absorb() must handle roadmaps**: Any changes to the roadmap model relationships must be reflected in `absorb()`.
+- **A new content field or child table on Roadmap counts as written content by itself**: whether a roadmap is an empty shell is derived from the model, so a merge then refuses to drop one that uses it.
 - **Trophy IDs, not FKs**: Roadmap models reference trophies by `trophy_id` (IntegerField), not FK. Deleted trophies won't cascade-delete roadmap associations. Templates handle missing trophies gracefully.
 - **Guide metadata vs. community ratings**: `RoadmapTab.difficulty` is the author's assessment. `UserConceptRating.difficulty` is community-submitted. These are completely separate systems displayed in different locations with different labels.
 - **YouTube URL validation**: Server-side regex validates youtube.com/youtu.be domains. The `youtube_embed_url` template filter extracts video IDs for iframe embedding.

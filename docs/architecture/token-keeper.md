@@ -350,7 +350,7 @@ Platinum pings are **one consolidated embed per sync**, not one per platinum (a 
 
 ### ConceptTrophyGroup Sync
 
-During `sync_trophy_groups`, after creating TrophyGroup records for a game, `ConceptTrophyGroupService.sync_for_concept()` is called to create/update concept-level trophy group mappings used by the Review Hub rating system.
+During `sync_trophy_groups`, after creating TrophyGroup records for a game, `ConceptTrophyGroupService.sync_for_game()` creates or updates the concept-level trophy groups that ratings use. It reads the game's concept again first: PSN was asked in between, and a merge may have moved the game.
 
 ### High Sync Volume Banner
 
@@ -474,6 +474,20 @@ This defensive chain ensures no game is left without a concept, which would brea
 ### Token Instance Selection and Locking
 
 `_get_instance_for_job()` uses a Redis SET NX lock (`instance_lock:{machine_id}:{group_id}:{inst_id}`) with a 5-minute expiry as a safety net. After acquiring the Redis lock, it double-checks `inst.is_busy` in memory. If the in-memory flag was already set by another thread, the Redis lock is released immediately. This two-layer locking prevents both cross-machine and cross-thread conflicts.
+
+### Database Errors: what is run again
+
+Judged by the server's error code, in `trophies/util_modules/db_errors.py`. The class alone misleads: a session ended in the middle of a statement arrives as an `InternalError`.
+
+| Error | What the worker does |
+|---|---|
+| Deadlock, lock timeout | Queue the job again after 2 s, uncounted. No limit: somebody else got through, so the next try can too |
+| Lost session (connection dropped, server restart, `transaction_timeout`) | Wait for the database, queue the job again. After `MAX_SESSION_LOSSES` (5) for the same job within an hour it is given up, logged as an error with its arguments, and counted, so the hunter's sync can finish |
+| Anything else | Logged, counted, not run again |
+
+**A job method that catches everything must raise these first** (`if is_transient(e): raise`), before it counts progress: the second run does the counting. And it must be safe to run twice. `_job_sync_title_id` queues IGDB enrichment as soon as it has created a concept, because the second run finds that concept already there.
+
+A failed move marks the game `concept_stale`, so the next sync looks its concept up again. A move refused because both concepts hold content does not: it would be refused every time until staff resolve it.
 
 ### DB Connection Management
 

@@ -74,7 +74,7 @@ Full field-level detail in [data-model.md](../architecture/data-model.md). What 
 
 - **`GameListItem.concept`, not `game`.** Keyed on `Game`, a backlog held Elden Ring twice — once per
   platform stack. This is the most consequential difference from the legacy model, and it is why
-  `Concept.absorb()` carries a `GameListItem` branch (see CLAUDE.md for that contract).
+  a concept merge moves the entries ([concept-model.md](../architecture/concept-model.md)).
 - **`position` is dense**, and that is load-bearing past ordering: `covers.attach_cover_games` builds
   the tile mosaic with `position__lt=4`, so a gap renders a three-cover mosaic on a four-game list.
 - **`GameListFollow` is the site's first follow relation.** Nothing else on the site has
@@ -845,8 +845,8 @@ the full render — the bug class this page has hit before, where a check living
 
 ## Integration Points
 
-- **`Concept.absorb()`** — the `GameListItem` branch. Its dedup is load-bearing and cannot be a bare
-  `.update()`; see CLAUDE.md.
+- **Concept merges**: entries move to the surviving concept, and a list that held both follows the collision rules in
+  [concept-model.md](../architecture/concept-model.md). `add_concept` holds the concept before it locks the list.
 - **`restriction_service`** — scope `all_ugc`, checked by the service on every write that puts words
   in front of people.
 - **`BannedWord`** + `CommentService.sanitize_text` — note the sanitizer is **not idempotent**, so the
