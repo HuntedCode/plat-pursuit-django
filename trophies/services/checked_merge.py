@@ -55,7 +55,8 @@ class MergeError(Exception):
 class MergeConflictError(MergeError):
     """Both concepts hold content for the same hunter, list or trophy group, and no approved rule can choose.
 
-    `conflicts` maps each relationship to the primary keys of the doomed concept's rows in the way.
+    `conflicts` maps each relationship to the primary keys of the rows in the way: the doomed concept's, or another
+    concept's on one of its trophy groups.
     """
 
     def __init__(self, survivor, doomed, conflicts):
@@ -598,7 +599,8 @@ class Plan:
     The plan remembers what it read (which games each concept held, where each game was) and is refused as stale if
     any of that has changed by the time it is applied. It also answers as if its own moves had already happened, so a
     later decision can build on an earlier one. Each game has one destination, so a concept that receives a game is
-    never left empty: no concept merged away by a plan can be another one's survivor.
+    never left empty: no concept the moves empty can be another one's survivor. (`merge_empty` takes the caller's word
+    for its survivor: name one that keeps or receives a game.)
     """
 
     def __init__(self):
@@ -609,6 +611,9 @@ class Plan:
         self._concepts = {}         # pk -> every concept the plan touches
         self._seen = {}             # concept pk -> the game pks it held
         self._matches = {}          # concept pk -> the IGDB id it was prepared with
+        self._passed_on = {}        # concept pk -> a game sent there first and then elsewhere
+        self._referred = set()      # pks of games `record` will write about without moving them
+        self._merged_into = {}      # concept pk -> the survivor it was merged into, once applied
 
     def games_of(self, concept):
         """The games `concept` holds once this plan's moves so far are made, oldest first."""
@@ -627,6 +632,28 @@ class Plan:
         self._concepts.setdefault(concept.pk, concept)
         self._origin[game.pk] = (game.concept_id, game.concept_lock)
         self.moves[game.pk] = (game, concept)
+
+    def redirect(self, game, concept):
+        """Send `game`, which this plan already moves, to `concept` instead. If that leaves the first destination
+        without games, it is merged away like any other, though it may never have held one."""
+        self._concepts.setdefault(concept.pk, concept)
+        game, first = self.moves.pop(game.pk)
+        self._passed_on[first.pk] = game.pk
+        self.moves[game.pk] = (game, concept)
+
+    def refer_to(self, game, concept=None):
+        """Lock these too, because `record` will write a row that points at them (a join review).
+
+        The database locks both itself when such a row commits. Left to then, that comes after every other lock, and
+        an operation holding the game and waiting for a concept of this plan would deadlock with it.
+        """
+        self._referred.add(game.pk)
+        if concept is not None:
+            self._concepts.setdefault(concept.pk, concept)
+
+    def final(self, concept):
+        """Once applied: the concept that now holds what was on `concept`, itself unless it was merged away."""
+        return self._merged_into.get(concept.pk, concept)
 
     def merge_empty(self, concept, survivor):
         """Merge a concept that has no games at all into `survivor`."""
@@ -649,7 +676,7 @@ class Plan:
 
         origins = {pk for pk, _ in self._origin.values() if pk is not None}
         self._concepts.update(Concept.objects.in_bulk(origins - set(self._concepts)))
-        for pk in sorted(origins | {concept.pk for _, concept in self._empties}):
+        for pk in sorted(origins | set(self._passed_on) | {concept.pk for _, concept in self._empties}):
             if pk in self._concepts and pk not in self._seen:
                 self.games_of(self._concepts[pk])
         return origins | set(self._concepts)
@@ -658,7 +685,7 @@ class Plan:
         """Under the locks: everything the plan read is still so. Raises `PlanStale` naming what is not."""
         from trophies.models import Game, IGDBMatch
 
-        if set(self.moves) - locked_games or concept_pks - locked_concepts:
+        if (set(self.moves) | self._referred) - locked_games or concept_pks - locked_concepts:
             raise PlanStale('a game or a concept in the plan no longer exists')
         now = {pk: (concept, locked) for pk, concept, locked in
                Game._base_manager.filter(pk__in=self.moves).values_list('pk', 'concept_id', 'concept_lock')}
@@ -678,7 +705,7 @@ class Plan:
 
     def _merges(self):
         """`(survivor, doomed)` for every concept the moves leave empty. Its content goes where its last game went."""
-        into = {}
+        into = {pk: self.moves[game_pk][1] for pk, game_pk in self._passed_on.items()}
         for pk, (_, concept) in self.moves.items():
             origin = self._origin[pk][0]
             if origin is not None:
@@ -692,19 +719,23 @@ def _move_all(plan, source):
     from trophies.models import Concept, Game
 
     concept_pks = plan._ready()
-    games = lock(Game, plan.moves, rank=(GAME,))
+    games = lock(Game, set(plan.moves) | plan._referred, rank=(GAME,))
     concepts = lock(Concept, concept_pks, rank=(CONCEPT_LEVEL,))
     plan._check_current(games, concepts, concept_pks)
     merges = plan._merges()
     _lock_rows(merges)
 
     current = Concept.objects.in_bulk(concept_pks)
+    in_place = [pk for pk, (_, concept) in plan.moves.items() if plan._origin[pk][0] == concept.pk]
     for pk, (game, concept) in plan.moves.items():
-        if plan._origin[pk][0] != concept.pk:
+        if pk not in in_place:
             _put(game, current[concept.pk])
+    # Its concept was looked up and stands: without this, sync would go on looking it up for ever.
+    Game._base_manager.filter(pk__in=in_place, concept_stale=True).update(concept_stale=False)
     for survivor, doomed in merges:
         if not merge(current[survivor.pk], current[doomed.pk], source=source, planned=True):
             raise PlanStale(f'concept pk={doomed.pk} could not be merged into pk={survivor.pk}')
+        plan._merged_into[doomed.pk] = survivor
     return len(merges)
 
 

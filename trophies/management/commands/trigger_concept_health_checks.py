@@ -6,6 +6,7 @@ from trophies.models import Game
 from trophies.services.concept_anchor_service import (
     PLACED_ANCHORED, PLACED_ELSEWHERE, place_concept_less_game,
 )
+from trophies.util_modules.db_errors import drop_broken_connection
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +74,7 @@ class Command(BaseCommand):
         anchored = 0
         stubbed = 0
         failed = 0
-        for game in games:
+        for game in list(games):    # read now: a lost connection would take an open cursor with it
             try:
                 # Anchor-or-stub, shared with sync's orphan reconcile. Unlike sync, stubs minted
                 # here are NOT queued for deferred IGDB enrichment (no worker/profile context to
@@ -100,6 +101,7 @@ class Command(BaseCommand):
                 logger.exception(
                     f"concept recovery failed for game {game.np_communication_id}"
                 )
+                drop_broken_connection()
 
         self.stdout.write(self.style.SUCCESS(
             f"\nDone. Anchored: {anchored}, Stubbed: {stubbed}, Failed: {failed}."

@@ -117,7 +117,12 @@ def _set_transaction_timeout():
         return
     with connection.cursor() as cursor:
         # Counted from this statement, and it ends the SESSION when it fires, not just the transaction.
-        cursor.execute("SELECT set_config('transaction_timeout', %s, true)", [f'{int(seconds)}s'])
+        #
+        # Off first, because the server only starts its timer when none is running. A savepoint that rolled back takes
+        # the setting with it and leaves the timer, even into this connection's next transaction, which would then be
+        # ended on the old one's clock.
+        cursor.execute("SELECT set_config('transaction_timeout', '0', true), "
+                       "set_config('transaction_timeout', %s, true)", [f'{int(seconds)}s'])
 
 
 def _still_open(savepoints):

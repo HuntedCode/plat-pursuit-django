@@ -115,6 +115,7 @@ def split_compilation(*, concept, user=None):
         ConceptSplitEvent
     """
     planned = set(concept.games.values_list('pk', flat=True))
+    child_ids = [Concept.next_stub_id() for _ in planned][1:]      # one game stays. Before the locks: Redis may be slow
     children = []
     with operation():
         lock(Game, planned, rank=(GAME,))
@@ -161,11 +162,10 @@ def split_compilation(*, concept, user=None):
         concept.unified_title = kept_game.title_name or original_title
         concept.save(update_fields=['unified_title'])
 
-        for game in other_games:
-            # create_default_concept() allocates a unique PP_* id via Redis
-            # counter. Then override its "Title (Platforms)" default with the
-            # raw game title — the new child is a real concept, not a stub.
-            child = Concept.create_default_concept(game)
+        for game, child_id in zip(other_games, child_ids, strict=True):
+            # The stub's "Title (Platforms)" default gives way to the raw game
+            # title: the new child is a real concept, not a stub.
+            child = Concept.create_default_concept(game, concept_id=child_id)
             child.unified_title = game.title_name or child.unified_title
             child.save(update_fields=['unified_title'])
             game.add_concept(child, source='admin')  # moves game FK off parent onto child

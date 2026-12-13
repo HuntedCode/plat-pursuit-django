@@ -1345,11 +1345,10 @@ class Concept(models.Model):
         return f"{game.title_name} ({platforms})"
 
     @classmethod
-    def create_default_concept(cls, game):
-        """Create a stub Concept for games that couldn't be looked up via PSN API.
+    def next_stub_id(cls):
+        """The next free `PP_` id, from an atomic Redis counter (started at the DB's highest if it isn't there).
 
-        Uses a Redis atomic counter for unique ID generation. Falls back to
-        DB-based max+1 with retries if the counter isn't initialized.
+        Waits on Redis, so ask before taking any catalogue lock.
         """
         from trophies.util_modules.cache import redis_client
 
@@ -1365,19 +1364,27 @@ class Concept(models.Model):
             )['max_val'] or 0
             # SET NX to avoid overwriting if another worker initialized it first
             redis_client.set(counter_key, max_counter, nx=True)
+        return f"PP_{redis_client.incr(counter_key)}"
 
+    @classmethod
+    def create_default_concept(cls, game, *, concept_id=None):
+        """Create a stub Concept for games that couldn't be looked up via PSN API.
+
+        Takes the next free id, and another if someone has it already. A caller that holds catalogue locks passes the
+        `concept_id` it got from `next_stub_id()` before taking them.
+        """
         for attempt in range(5):
-            next_id = redis_client.incr(counter_key)
+            new_id = concept_id or cls.next_stub_id()
             try:
                 # A savepoint per attempt, or a clash inside a caller's transaction would end that transaction.
                 with transaction.atomic():
                     return cls.objects.create(
-                        concept_id=f"PP_{next_id}",
+                        concept_id=new_id,
                         unified_title=cls.default_stub_title(game),
                         concept_icon_url=game.title_icon_url or None,
                     )
             except IntegrityError:
-                if attempt == 4:
+                if concept_id or attempt == 4:
                     raise
 
     def merge_in(self, other, *, source):

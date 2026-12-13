@@ -4097,8 +4097,8 @@ class ConceptJoinReviewAdmin(admin.ModelAdmin):
 
         The primary Concept (the one created first at concept_id =
         str(canonical_id)) is untouched. This action creates a sibling at
-        concept_id = "{canonical_id}-N" (next free suffix), enriches it
-        against canonical IGDB data, and moves the Game in.
+        concept_id = "{raw_igdb_id}-N" (next free suffix), enriches it
+        against that version's IGDB data, and moves the Game in.
 
         Gated to reviews whose flag_reasons include at least one trophy-
         related flag, to avoid propagating a bad IGDB match via siblings.

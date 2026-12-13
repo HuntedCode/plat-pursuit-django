@@ -24,14 +24,16 @@ from gamelists.models import GameList, GameListItem
 from gamelists.services import game_list_service
 from tests import concurrency
 from tests.factories import (
-    ConceptFactory, ConceptTrophyGroupFactory, GameFactory, ProfileFactory, ReviewFactory, StageFactory,
+    ConceptFactory, ConceptTrophyGroupFactory, GameFactory, IGDBMatchFactory, ProfileFactory, ReviewFactory, StageFactory,
     TrophyFactory, TrophyGroupFactory, UserConceptRatingFactory, UserFactory,
 )
 from trophies.models import (
-    BlurbReport, Concept, ConceptTrophyGroup, Game, ModerationAction, Review, Roadmap, RoadmapEditLock, Stage,
-    UserConceptRating,
+    BlurbReport, Concept, ConceptJoinReview, ConceptTrophyGroup, Game, ModerationAction, Review, Roadmap,
+    RoadmapEditLock, Stage, UserConceptRating,
 )
-from trophies.services import catalogue_locks, checked_merge, concept_merge, moderation_service, review_service
+from trophies.services import (
+    catalogue_locks, checked_merge, concept_anchor_service, concept_merge, moderation_service, review_service,
+)
 from trophies.services.concept_trophy_group_service import ConceptTrophyGroupService
 from trophies.services.curated_group_service import Pack, apply_split
 from trophies.services.roadmap_merge_service import merge_branch
@@ -540,6 +542,36 @@ def test_a_plan_of_several_moves_races_the_sync_of_one_of_its_games(monkeypatch)
     assert len(plans) == 1
 
 
+def test_a_game_left_behind_for_review_is_locked_before_the_concepts(monkeypatch):
+    """Staff anchor a concept and one of its games goes to review instead, while sync moves that same game. The review
+    points at the game, so the database locks it at commit: too late in the order unless the plan did it first."""
+    source, target, elsewhere = (ConceptFactory() for _ in range(3))
+    IGDBMatchFactory(concept=target, igdb_id=900)
+    game = GameFactory(concept=source)
+    pause = Pause()
+    data = {'id': 900, 'name': 'Echo Valley'}
+    monkeypatch.setattr(concept_anchor_service, '_staff_target_data', lambda *_: (900, data, 900, None))
+    monkeypatch.setattr(concept_anchor_service.TargetPreparer, 'target', lambda *args, **kwargs: target)
+    monkeypatch.setattr(concept_anchor_service, 'vet_join', lambda *_: (['trophy_count_mismatch'], {}))
+    real = concept_anchor_service._record_flagged
+    monkeypatch.setattr(concept_anchor_service, '_record_flagged',
+                        lambda *args, **kwargs: (pause.here(), real(*args, **kwargs)))
+
+    staff = concurrency.start(
+        lambda: concept_anchor_service.anchor_concept_to_canonical(Concept.objects.get(pk=source.pk), 900), 'staff')
+    pause.wait()
+    sync = concurrency.start(
+        lambda: Game.objects.get(pk=game.pk).add_concept(Concept.objects.get(pk=elsewhere.pk)), 'sync')
+    sync.wait_until_blocked()
+    pause.release()
+    assert staff.finish()['flagged_count'] == 1
+    sync.finish()
+
+    game.refresh_from_db()
+    assert game.concept_id == elsewhere.pk and _gone(source)
+    assert ConceptJoinReview.objects.get(game=game).proposed_concept_id == target.pk
+
+
 def test_a_plan_overtaken_by_the_sync_of_one_of_its_games_is_made_again():
     target, elsewhere, left, right = (ConceptFactory() for _ in range(4))
     first, second = GameFactory(concept=left), GameFactory(concept=right)
@@ -711,6 +743,18 @@ def test_history_cannot_be_written_for_a_rating_that_is_being_dropped(paused_mer
     with pytest.raises(moderation_service.ModerationError, match='no longer exists'):
         other.finish()
     assert not ModerationAction.objects.exists()
+
+
+def test_the_rating_that_stays_is_held_until_its_duplicate_is_settled(paused_merge):
+    """The merge reads the survivor's rating to judge the pair and may copy an answer onto it. Moderation does not hold
+    the concept, so the lock on that row is all that keeps it still meanwhile."""
+    survivor, doomed, kept, duplicate = _duplicate_ratings()
+    UserConceptRating.objects.filter(pk=kept.pk).update(blurb='Mine')
+    other = _while_merging(paused_merge, survivor, doomed, lambda: moderation_service.hide_blurb_without_a_report(
+        kept, UserFactory(), 'Against the rules.'))
+    other.finish()
+    kept.refresh_from_db()
+    assert kept.blurb_hidden and not UserConceptRating.objects.filter(pk=duplicate.pk).exists()
 
 
 @pytest.mark.parametrize('decision', ['dismiss', 'reopen'])

@@ -2202,8 +2202,8 @@ class TokenKeeper:
         per-game `match_game` (the canonical signal per the title-name-
         poisoning rule) -> `anchor_game_to_canonical` routes each Game to its
         per-version `str(raw_igdb_id)` slot, exactly like `anchor_concepts`
-        does. The now-empty PSN concept absorbs into the survivor(s) via
-        add_concept's cascade.
+        does. A PSN concept left without games is merged into the one its last
+        game went to, in the same transaction.
 
         Skips the older concept-level `enrich_concept` call. It used
         `match_concept` (PSN's `unified_title`, which the title-name-poisoning
@@ -2287,14 +2287,17 @@ class TokenKeeper:
             if fallback is None:
                 try:
                     IGDBService.record_no_match(concept)
-                except Exception:
+                except Exception as e:
+                    if is_transient(e):
+                        raise
                     logger.exception(
                         f"Failed to record no_match marker for concept {concept.concept_id}"
                     )
 
     def _enrich_or_keep_queued(self, profile_id, concept) -> bool:
         """`_try_igdb_enrich`, leaving the concept queued for this profile's next sync when a lock or the
-        connection was lost. Returns whether it is done with."""
+        connection was lost. Returns whether it is done with. The queue lasts six hours; past that the weekly
+        `enrich_from_igdb --missing-or-no-match` finds the concept."""
         try:
             self._try_igdb_enrich(concept)
             return True

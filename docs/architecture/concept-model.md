@@ -169,7 +169,12 @@ Anchoring a Concept, approving a join review, splitting a compilation and both a
 
 If something changed in between, the plan is `PlanStale`: it is made once more, then the error is raised. Rows that must only exist if the moves do (a stamp, a resolved review) are written by the `record` callback, inside the transaction.
 
-Nothing may call IGDB while catalogue locks are held. The client raises in tests and logs an error in production.
+A planner has two things to declare besides its moves:
+
+- `expect_match(target, igdb_id)`: the plan is only good while the target still has that IGDB match
+- `refer_to(game, concept)`: `record` will write a row pointing at these (a join review). Postgres locks both when such a row commits, so they must be locked with the rest or two operations can deadlock
+
+Nothing may call IGDB or wait on Redis while catalogue locks are held. The IGDB client raises in tests and logs an error in production. A stub made under locks takes its id from `Concept.next_stub_id()` beforehand.
 
 ### Deleting a Concept or a trophy group (`concept_merge`)
 
@@ -189,6 +194,8 @@ A writer that commits a row pointing at the concept or group before the locks is
 **An empty roadmap shell** is one nobody has written in: every content field at its default, `last_edited_by` null, and no child rows of any kind (steps, guides, collectibles, revisions, notes, note reads, edit locks, hidden authors, trial writers). It is derived from the model, so a field added later counts as content until classified otherwise.
 
 ### Default Concept Creation (`Concept.create_default_concept`)
+
+`Concept.next_stub_id()` does the first two steps and returns the next ID; `create_default_concept()` does the rest, or takes a `concept_id` the caller already got.
 
 1. Uses a Redis atomic counter (`pp_concept_counter`) for thread-safe unique ID generation
 2. If the counter key does not exist in Redis, initializes it from the database by finding the max numeric suffix among existing `PP_*` concept IDs (`SET NX` to avoid race conditions)
@@ -241,11 +248,13 @@ A writer that commits a row pointing at the concept or group before the locks is
 
 - **Trophy groups merge first, by `trophy_group_id`.** A duplicate group goes with the doomed Concept, and everything hanging off it cascades. So `absorb()` moves ratings, reviews, roadmaps and badge-stage membership onto the survivor's own group before that.
 
-- **Redis counter for default concept IDs can drift.** If Redis is flushed or restarted, the `pp_concept_counter` key disappears. On next use, `create_default_concept()` re-initializes from the database max. The `SET NX` ensures only one worker initializes it, but there is a brief window where multiple workers could race on initialization.
+- **Redis counter for default concept IDs can drift.** If Redis is flushed or restarted, the `pp_concept_counter` key disappears. On next use, `next_stub_id()` re-initializes from the database max. The `SET NX` ensures only one worker initializes it, but there is a brief window where multiple workers could race on initialization.
 
 - **Slug collisions for Asian-character titles.** If `slugify()` produces an empty string (common for CJK titles), the fallback `"concept-{concept_id}"` is used. This means the URL is less human-readable but still functional and unique.
 
 - **`cover_url` vs `bg_url` are not interchangeable.** `Concept.get_cover_url()` (exposed as the `cover_url` property) returns a portrait image for display in square/portrait containers. Priority: `concept_icon_url` (PSN MASTER) > trusted IGDB cover. `bg_url` is deliberately **excluded** from this chain because it's landscape art (GAMEHUB_COVER_ART) and crops badly in portrait containers. If you want the landscape background specifically (e.g. share-card backdrops), use `concept.bg_url` directly.
+
+- **A rolled-back savepoint leaves `transaction_timeout` running.** Postgres restores the setting but not the timer, and the timer survives into the connection's next transaction. `catalogue_locks` switches it off before setting it; do the same anywhere else that sets it.
 
 - **A joined row in `select_for_update()` is locked too, and checked again after a wait.** Joining a Concept or a trophy group there can deadlock with a merge, or find nothing because the row moved. Lock the row alone, or name it with `of=`.
 
@@ -257,7 +266,7 @@ A writer that commits a row pointing at the concept or group before the locks is
 | `backfill_game_families_from_igdb` | One-shot historical pass: populate `GameFamily` records from existing accepted IGDB matches. Live path (`_apply_enrichment`) handles new matches automatically. | `python manage.py backfill_game_families_from_igdb [--dry-run]` |
 | `cleanup_empty_concepts` | Delete gameless concepts. With a canonical target it locks, rechecks and merges; without one the guarded delete decides, and a concept still holding content is kept and reported (the dry run shows the same verdict) | `python manage.py cleanup_empty_concepts [--dry-run] [--pp-only] [--concept-id ID] [--limit N]` |
 | `anchor_concepts` | Anchor PSN concepts to their IGDB versions, batch by batch. A failed batch moves nothing and the run goes on | `python manage.py anchor_concepts [--dry-run] ...` |
-| `refresh_anchored_concept_versions` | Re-match anchored concepts and move Games that belong to another version. Deliberately separate trophy lists of one version (`<id>-2`) stay separate | `python manage.py refresh_anchored_concept_versions [--dry-run] [--concept-id ID] [--limit N]` |
+| `refresh_anchored_concept_versions` | Re-match anchored concepts and move Games that belong to another version, to a new `<id>-N` if another family has the slot. A whole concept whose slot is taken is reported as an error. Deliberately separate trophy lists of one version (`<id>-2`) stay separate | `python manage.py refresh_anchored_concept_versions [--dry-run] [--concept-id ID] [--limit N]` |
 | `check_catalogue_integrity` | Read-only (Postgres enforces it): lists gameless concepts that still hold hunters' content, which a merge cut off part-way used to leave. Run before and after a deploy and compare | `python manage.py check_catalogue_integrity` |
 
 `backfill_default_concepts`, `cleanup_empty_concepts` and both anchoring commands exit non-zero when any unit failed, so an `&&` chain stops. Run them from the worker's shell: a long run in the web service shares its memory with page requests.

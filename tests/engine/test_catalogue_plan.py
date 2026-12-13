@@ -12,21 +12,23 @@ import fakeredis
 import pytest
 from django.core.management import CommandError, call_command
 from django.db import OperationalError
+from django.utils import timezone
 
 from tests.factories import (
-    ConceptFactory, ConceptTrophyGroupFactory, GameFactory, IGDBMatchFactory, ProfileFactory, TrophyGroupFactory,
-    UserConceptRatingFactory, UserFactory,
+    ConceptBundleFactory, ConceptFactory, ConceptTrophyGroupFactory, GameFactory, IGDBMatchFactory, ProfileFactory,
+    ProfileGameFactory, StageFactory, TrophyGroupFactory, UserConceptRatingFactory, UserFactory,
 )
 from trophies.models import (
     Concept, ConceptGenre, ConceptJoinReview, ConceptSplitEvent, Game, IGDBMatch, UserConceptRating,
 )
 from trophies.services import checked_merge, concept_anchor_service, join_review_service
-from trophies.services.catalogue_locks import GAME, LockOrderError, lock, operation
+from trophies.services.catalogue_locks import GAME, LockOrderError, lock, locks_held, operation
 from trophies.services.checked_merge import MergeConflictError, Plan, PlanStale, apply_plan
 from trophies.services.concept_anchor_service import (
     TargetCollision, TargetPreparer, anchor_concept_to_canonical, anchor_game_to_canonical, find_target,
-    place_concept_less_game, try_anchor_new_game,
+    place_concept_less_game, place_profile_orphan_games, try_anchor_new_game,
 )
+from trophies.services.concept_merge import guarded_delete
 from trophies.services.concept_split_service import ConceptSplitError, reverse_split, split_compilation
 from trophies.services.igdb_service import IGDBService
 
@@ -204,6 +206,63 @@ def test_a_plan_sees_its_own_moves():
     assert plan.games_of(target) == sorted([moving, there], key=lambda game: game.pk)
     with pytest.raises(ValueError):
         plan.move(moving, source)
+
+
+def test_a_concept_games_only_passed_through_is_merged_after_them():
+    # `via` never held a game, so nothing it loses would empty it. What is on it must still go with them.
+    source, via, target = ConceptFactory(), ConceptFactory(), ConceptFactory()
+    game, rating = _game(source), _rated(via)
+
+    def make_plan():
+        plan = _moving((game, via))()
+        plan.redirect(game, target)
+        assert plan.games_of(via) == [] and plan.games_of(target) == [game]
+        return plan
+
+    plan = apply_plan(make_plan, source='command')
+
+    assert _concept_of(game) == [target.pk] and _gone(source) and _gone(via)
+    assert UserConceptRating.objects.get(pk=rating.pk).concept_id == target.pk
+    assert plan.final(via) == plan.final(target) == target
+
+
+def test_a_game_already_in_place_is_marked_as_looked_up():
+    target = ConceptFactory()
+    game = _game(target, concept_stale=True)
+    apply_plan(_moving((game, target)), source='command')
+    game.refresh_from_db()
+    assert game.concept_id == target.pk and not game.concept_stale, 'sync would look it up for ever'
+
+
+def test_emptied_concepts_sharing_a_badge_stage_and_a_bundle_leave_the_survivor_on_both():
+    # The first merge puts the survivor on the stage. The next must not try to lock that new row: the bundle's rows,
+    # later in the order, are held by then.
+    target, sources = ConceptFactory(), [ConceptFactory() for _ in range(3)]
+    games, holders = [_game(source) for source in sources], [StageFactory(), ConceptBundleFactory()]
+    for holder in holders:
+        holder.concepts.set(sources)
+    apply_plan(_moving(*[(game, target) for game in games]), source='admin')
+    assert [list(holder.concepts.all()) for holder in holders] == [[target]] * 2
+
+
+@pytest.mark.parametrize('gone', ['target', 'reviewed game'])
+def test_a_plan_naming_something_deleted_since_is_stale(gone):
+    target, source = ConceptFactory(), ConceptFactory()
+    moving, reviewed = _game(source), _game(ConceptFactory())
+
+    def make_plan():
+        plan = _moving((moving, target))()
+        plan.refer_to(reviewed, target)
+        if gone == 'target':
+            for found in Concept.objects.filter(pk=target.pk):
+                guarded_delete(found)
+        else:
+            Game.objects.filter(pk=reviewed.pk).delete()
+        return plan
+
+    with pytest.raises(PlanStale, match='no longer exists'):
+        apply_plan(make_plan, source='admin')
+    assert _concept_of(moving) == [source.pk]
 
 
 def _change_after_planning(moves, change, times):
@@ -389,6 +448,30 @@ def test_a_new_game_is_anchored_and_the_stamp_is_saved_with_the_move(igdb):
     assert target.concept_id == '70' and target.anchor_migration_completed_at is not None
 
 
+def test_a_new_game_joins_the_concept_of_an_entry_igdb_no_longer_gives(igdb, monkeypatch):
+    game, target = _new_game(igdb, 72), _anchored(72)
+    monkeypatch.setattr(IGDBService, 'fetch_full_game_data', staticmethod(_matched_then_nothing(game, igdb)))
+    assert try_anchor_new_game(game) == target
+    assert _concept_of(game) == [target.pk] and IGDBMatch.objects.get(concept=target).igdb_id == 72
+
+
+def test_with_no_concept_for_it_there_is_nothing_to_join(igdb, monkeypatch):
+    game, before = _new_game(igdb, 73), Concept.objects.count()
+    monkeypatch.setattr(IGDBService, 'fetch_full_game_data', staticmethod(_matched_then_nothing(game, igdb)))
+    assert try_anchor_new_game(game) is None
+    assert _concept_of(game) == [None] and Concept.objects.count() == before
+
+
+def _matched_then_nothing(game, igdb):
+    """IGDB answers the search and then has no full entry."""
+    real, answers = IGDBService.fetch_full_game_data, []
+
+    def fetch(igdb_id):
+        answers.append(igdb_id)
+        return real(igdb_id) if len(answers) == 1 else None
+    return fetch
+
+
 def test_a_game_placed_while_igdb_was_asked_keeps_its_concept(igdb, monkeypatch):
     game, winner = _new_game(igdb), ConceptFactory()
     real = IGDBService.process_match
@@ -432,6 +515,24 @@ def test_a_collision_goes_to_staff_and_the_game_gets_a_stub(igdb):
     assert ConceptJoinReview.objects.get(game=game).flag_reasons == ['concept_id_collision']
 
 
+def test_a_batch_of_orphans_goes_on_with_a_new_connection(monkeypatch):
+    profile, replaced = ProfileFactory(), []
+    for _ in range(2):
+        ProfileGameFactory(profile=profile, game=GameFactory(concept=None))
+
+    def lose_the_connection(game):
+        raise OperationalError('the connection is closed')
+
+    monkeypatch.setattr(concept_anchor_service, 'place_concept_less_game', lose_the_connection)
+    monkeypatch.setattr(concept_anchor_service, 'drop_broken_connection', lambda: replaced.append(1))
+    assert place_profile_orphan_games(profile) == 0
+    command = 'trophies.management.commands.trigger_concept_health_checks'
+    monkeypatch.setattr(f'{command}.place_concept_less_game', lose_the_connection)
+    monkeypatch.setattr(f'{command}.drop_broken_connection', lambda: replaced.append(1))
+    call_command('trigger_concept_health_checks', stdout=StringIO(), stderr=StringIO())
+    assert len(replaced) == 4
+
+
 # --- staff anchoring -----------------------------------------------------------------------------------------------
 
 
@@ -462,6 +563,19 @@ def test_anchoring_a_concept_leaves_a_different_trophy_list_behind_for_review(ig
     assert _concept_of(clean, other) == [result['target_concept'].pk, source.pk]
     review = ConceptJoinReview.objects.get(game=other)
     assert review.proposed_concept == result['target_concept'] and review.status == 'pending'
+
+
+def test_a_concept_whose_games_all_go_to_review_settles_nothing(igdb):
+    igdb.add(89, 'Echo Valley')
+    target = _anchored(89)
+    _game(target)
+    source = ConceptFactory()
+    _game(source, defined_trophies={'bronze': 3})
+    assert anchor_concept_to_canonical(source, 89)['flagged_count'] == 1
+    target.refresh_from_db()
+    source.refresh_from_db()
+    assert target.anchor_migration_completed_at is None
+    assert source.anchor_migration_last_attempt_at is not None
 
 
 def test_anchoring_an_empty_concept_merges_what_is_on_it(igdb):
@@ -568,6 +682,30 @@ def test_approving_creates_the_target_when_there_is_none(igdb):
     game = _game(ConceptFactory())
     join_review_service.approve(_review(game, 101), UserFactory())
     assert Concept.objects.get(pk=_concept_of(game)[0]).concept_id == '101'
+
+
+def test_approving_without_a_proposed_concept_joins_the_right_version(igdb):
+    igdb.add(120, 'Echo Valley')
+    igdb.add(121, 'Echo Valley Remastered', version_parent={'id': 120})
+    original = _anchored(120)
+    game = _game(ConceptFactory())
+    join_review_service.approve(_review(game, 120, 121), UserFactory())
+    assert Concept.objects.get(pk=_concept_of(game)[0]).concept_id == '121'
+    assert IGDBMatch.objects.get(concept=original).igdb_id == 120, 'the original was described as the remaster'
+
+
+def test_approving_an_entry_igdb_removed_joins_the_concept_as_it_is(igdb):
+    target, game = _anchored(122), _game(ConceptFactory())
+    join_review_service.approve(_review(game, 122, 122, target), UserFactory())
+    assert _concept_of(game) == [target.pk] and IGDBMatch.objects.get(concept=target).igdb_id == 122
+
+
+def test_a_review_without_a_family_cannot_be_approved(igdb):
+    game = _game(ConceptFactory())
+    review = _review(game, 0)
+    for approve in (join_review_service.approve, join_review_service.approve_as_separate):
+        with pytest.raises(ValueError, match='no proposed canonical'):
+            approve(review, UserFactory())
 
 
 def test_a_different_trophy_list_is_refused_before_the_target_is_touched(igdb):
@@ -677,7 +815,72 @@ def test_a_separate_concept_is_never_one_with_content_on_it(igdb):
     assert Concept.objects.get(pk=_concept_of(game)[0]).concept_id == '112-3'
 
 
+def test_a_separate_concept_is_never_one_staff_settled_already(igdb):
+    igdb.add(113, 'Echo Valley')
+    _game(_anchored(113))
+    settled = _anchored(113, concept_id='113-2')
+    Concept.objects.filter(pk=settled.pk).update(anchor_migration_completed_at=timezone.now())
+    game = _game(ConceptFactory())
+    join_review_service.approve_as_separate(_review(game, 113, 113), UserFactory())
+    assert Concept.objects.get(pk=_concept_of(game)[0]).concept_id == '113-3'
+
+
+def test_a_separate_concept_taken_meanwhile_is_left_to_the_game_on_it(igdb, monkeypatch):
+    igdb.add(114, 'Echo Valley')
+    _game(_anchored(114))
+    game, taker = _game(ConceptFactory()), _game(ConceptFactory())
+    real, refreshed = IGDBService.process_match, []
+
+    def taken_while_enriching(concept, *args, **kwargs):
+        refreshed.append(concept.pk)
+        if len(refreshed) == 1:
+            Game.objects.filter(pk=taker.pk).update(concept=concept)
+        return real(concept, *args, **kwargs)
+
+    monkeypatch.setattr(IGDBService, 'process_match', staticmethod(taken_while_enriching))
+    join_review_service.approve_as_separate(_review(game, 114, 114), UserFactory())
+    assert _concept_of(taker) == [refreshed[0]] and _concept_of(game) == [refreshed[1]]
+
+
+def test_reviews_without_a_fingerprint_are_not_taken_for_the_same_list(igdb):
+    igdb.add(115, 'Echo Valley')
+    _game(_anchored(115))
+    chosen, other = [_review(_game(ConceptFactory()), 115, 115, fingerprint='') for _ in range(2)]
+    assert join_review_service.approve_as_separate(chosen, UserFactory()) == set()
+    other.refresh_from_db()
+    assert other.status == 'pending'
+
+
 # --- compilations --------------------------------------------------------------------------------------------------
+
+
+def test_a_split_asks_redis_before_it_takes_any_lock(igdb, monkeypatch):
+    class Redis(fakeredis.FakeStrictRedis):
+        def execute_command(self, *args, **options):
+            assert not locks_held(), f'{args[0]} while other workers wait for the locks'
+            return super().execute_command(*args, **options)
+
+    monkeypatch.setattr('trophies.util_modules.cache.redis_client', Redis())
+    parent = ConceptFactory()
+    for _ in range(3):
+        _game(parent)
+    assert split_compilation(concept=parent).child_concepts.count() == 2
+
+
+def test_a_compilation_that_gains_a_game_as_the_split_starts_is_left_alone(igdb, monkeypatch):
+    parent = ConceptFactory()
+    for _ in range(2):
+        _game(parent)
+    real = Concept.next_stub_id
+
+    def joined_meanwhile():
+        _game(parent)
+        return real()
+
+    monkeypatch.setattr(Concept, 'next_stub_id', staticmethod(joined_meanwhile))
+    with pytest.raises(ConceptSplitError, match='changed while the split was starting'):
+        split_compilation(concept=parent)
+    assert parent.games.count() == 4
 
 
 def test_a_split_and_its_reverse_round_trip(igdb):
@@ -693,6 +896,10 @@ def test_a_split_and_its_reverse_round_trip(igdb):
     assert event.child_concepts.count() == 2 and event.parent_original_title == 'Echo Trilogy'
     assert Concept.objects.get(pk=parent.pk).unified_title == 'Echo 1'
     ratings = [_rated(child) for child in event.child_concepts.all()]
+    IGDBMatch.objects.filter(concept=parent).delete()
+    for child in event.child_concepts.all():
+        IGDBMatch.objects.filter(concept=child).delete()
+        IGDBMatchFactory(concept=child, igdb_id=121)
 
     staff = UserFactory()
     reverse_split(event=ConceptSplitEvent.objects.get(pk=event.pk), user=staff)
@@ -700,6 +907,7 @@ def test_a_split_and_its_reverse_round_trip(igdb):
     assert _concept_of(*games) == [parent.pk] * 3
     assert Concept.objects.get(pk=parent.pk).unified_title == 'Echo Trilogy'
     assert UserConceptRating.objects.filter(pk__in=[r.pk for r in ratings], concept=parent).count() == 2
+    assert not IGDBMatch.objects.filter(igdb_id=121).exists(), 'the bundle would be shown as one of its games'
     event.refresh_from_db()
     assert event.is_reversed and event.reversed_by == staff
 
@@ -749,6 +957,58 @@ def test_a_split_reversed_by_two_staff_is_reversed_once(igdb):
         reverse_split(event=older_page)
 
 
+# --- every planner refuses a target that was matched to something else meanwhile -----------------------------------------
+
+
+
+@pytest.mark.parametrize('place', [
+    lambda game: anchor_concept_to_canonical(game.concept, 500),
+    lambda game: anchor_game_to_canonical(game, 500),
+    lambda game: join_review_service.approve(_review(game, 500, 500), UserFactory()),
+    lambda game: join_review_service.approve_as_separate(_review(game, 500, 500), UserFactory()),
+], ids=['a concept', 'a game', 'approve', 'approve as separate'])
+def test_a_staff_move_onto_a_rematched_target_is_refused(igdb, monkeypatch, place):
+    igdb.add(500, 'Echo Valley')
+    source = ConceptFactory()
+    game = _game(source)
+    _rematch_after_planning(monkeypatch)
+    with pytest.raises(PlanStale, match='no longer have the IGDB match'):
+        place(game)
+    assert _concept_of(game) == [source.pk]
+
+
+def test_a_new_game_is_not_anchored_on_a_rematched_target(igdb, monkeypatch):
+    game = _new_game(igdb, 500)
+    _rematch_after_planning(monkeypatch)
+    assert try_anchor_new_game(game) is None and _concept_of(game) == [None]
+
+
+def test_the_commands_do_not_move_games_onto_a_rematched_target(igdb, monkeypatch):
+    igdb.add(500, 'Echo Valley')
+    igdb.add(501, 'Echo Valley Remastered', version_parent={'id': 500})
+    anchored, (wrong_version,) = _anchored_with_games(igdb, '500', 500, 'Echo Valley Remastered')
+    source = ConceptFactory()
+    game = _game(source)
+    igdb.matches.update({game.pk: 501, wrong_version.pk: 501})
+    _rematch_after_planning(monkeypatch)
+
+    _, failed = _run('anchor_concepts', '--concept', source.concept_id)
+    assert failed and _concept_of(game) == [source.pk]
+    _, failed = _run('refresh_anchored_concept_versions', '--concept-id', '500', '--api-delay', '0')
+    assert failed and _concept_of(wrong_version) == [anchored.pk]
+
+
+def _rematch_after_planning(monkeypatch):
+    """Someone matches every concept to another IGDB entry after each plan is made and before it is applied."""
+    real = Plan._ready
+
+    def rematch_first(plan):
+        IGDBMatch.objects.update(igdb_id=999)
+        return real(plan)
+
+    monkeypatch.setattr(Plan, '_ready', rematch_first)
+
+
 # --- the manual commands -------------------------------------------------------------------------------------------
 
 
@@ -786,6 +1046,75 @@ def test_a_family_is_anchored_in_one_go(igdb):
     assert Concept.objects.get(pk=two.pk).anchor_migration_completed_at is None
     assert Concept.objects.get(pk=two.pk).anchor_migration_last_attempt_at is not None
     assert 'Games moved:                   3' in out and 'Targets created:               2' in out
+
+
+def _family(igdb, canonical=250, remaster=251):
+    from trophies.models import GameFamily
+
+    igdb.add(canonical, 'Echo Valley')
+    igdb.add(remaster, 'Echo Valley Remastered', version_parent={'id': canonical})
+    return GameFamily.objects.create(igdb_id=canonical, canonical_name='Echo Valley')
+
+
+def test_one_version_never_ends_up_on_two_concepts(igdb):
+    """The concept named '250' stands for version 251, so the busier concept's games are sent there first. Its own turn
+    then comes, and its game belongs at '251': the others must follow, and so must a review that named it."""
+    family = _family(igdb)
+    misnamed = _anchored(251, concept_id='250', raw_response={'id': 251, 'version_parent': {'id': 250}})
+    busier = ConceptFactory(family=family)
+    Concept.objects.filter(pk=misnamed.pk).update(family=family)
+    own, others = _game(misnamed), [_game(busier), _game(busier)]
+    other_list = _game(busier, defined_trophies={'bronze': 2})
+    igdb.matches.update({game.pk: 251 for game in (own, other_list, *others)})
+    rating = _rated(misnamed)
+
+    out, failed = _run('anchor_concepts', '--family', str(family.pk))
+
+    assert failed is None, out
+    remaster = Concept.objects.get(concept_id='251')
+    assert _concept_of(own, *others) == [remaster.pk] * 3 and _gone(misnamed)
+    assert UserConceptRating.objects.get(pk=rating.pk).concept == remaster
+    assert _concept_of(other_list) == [busier.pk]
+    assert ConceptJoinReview.objects.get(game=other_list).proposed_concept == remaster
+    assert 'Games moved:                   3' in out
+
+
+def test_a_target_shared_by_several_concepts_is_counted_once(igdb):
+    family = _family(igdb)
+    games = [_game(ConceptFactory(family=family)) for _ in range(3)]
+    igdb.matches.update({game.pk: 250 for game in games})
+    for arguments in (['--dry-run'], []):
+        out, _ = _run('anchor_concepts', '--family', str(family.pk), *arguments)
+        assert 'Targets created:               1' in out and 'Targets reused:                0' in out
+        assert 'Games moved:                   3' in out
+
+
+def test_a_limit_stops_after_that_many_families(igdb):
+    games = []
+    for canonical in (260, 270):
+        family = _family(igdb, canonical, canonical + 1)
+        games.append(_game(ConceptFactory(family=family)))
+        igdb.matches[games[-1].pk] = canonical
+    _run('anchor_concepts', '--limit', '1')
+    moved = [Concept.objects.get(pk=pk).concept_id in ('260', '270') for pk in _concept_of(*games)]
+    assert moved == [True, False]
+
+
+def test_an_empty_concept_is_settled_and_a_collision_goes_to_staff(igdb):
+    igdb.add(280, 'Echo Valley')
+    empty, taken = ConceptFactory(), _anchored(99, concept_id='280')
+    game = _game(ConceptFactory())
+    igdb.matches[game.pk] = 280
+
+    out, _ = _run('anchor_concepts', '--concept', empty.concept_id)
+    empty.refresh_from_db()
+    assert empty.anchor_migration_completed_at is not None
+
+    out, failed = _run('anchor_concepts', '--concept', game.concept.concept_id)
+    review = ConceptJoinReview.objects.get(game=game)
+    assert failed is None and 'Concepts deferred (collision): 1' in out
+    assert review.flag_reasons == ['concept_id_collision'] and review.proposed_concept == taken
+    assert _concept_of(game) == [game.concept_id]
 
 
 def test_a_refused_family_is_reported_and_the_next_one_still_runs(igdb):
@@ -833,6 +1162,15 @@ def test_a_dry_run_writes_nothing(igdb):
     assert Concept.objects.get(pk=source.pk).anchor_migration_last_attempt_at is None
 
 
+def test_a_game_is_compared_with_the_others_on_its_concept_not_with_itself(igdb):
+    igdb.add(290, 'Echo Valley')
+    concept = _anchored(290)
+    game, _ = _game(concept, defined_trophies={'bronze': 2}), _game(concept, 'Nobody on IGDB')
+    igdb.matches[game.pk] = 290
+    _run('anchor_concepts', '--concept', '290')
+    assert ConceptJoinReview.objects.get(game=game).flag_reasons == ['platinum_status_diverged']
+
+
 def test_a_resolved_review_is_not_reopened_by_a_rerun(igdb):
     igdb.add(240, 'Echo Valley')
     _game(_anchored(240))
@@ -846,8 +1184,6 @@ def test_a_resolved_review_is_not_reopened_by_a_rerun(igdb):
 
 
 def _anchored_with_games(igdb, concept_id, matched_to, *names):
-    from django.utils import timezone
-
     concept = _anchored(matched_to, concept_id=concept_id)
     Concept.objects.filter(pk=concept.pk).update(anchor_migration_completed_at=timezone.now())
     return concept, [_game(concept, name) for name in names]
@@ -880,11 +1216,36 @@ def test_a_second_trophy_list_of_a_version_is_not_merged_into_the_first(igdb):
 def test_a_concept_holding_two_versions_is_split(igdb):
     igdb.add(320, 'Echo Valley')
     igdb.add(321, 'Echo Valley Remastered', version_parent={'id': 320})
-    concept, games = _anchored_with_games(igdb, '320', 320, 'Echo Valley', 'Echo Valley Remastered')
+    concept, games = _anchored_with_games(igdb, '320', 321, 'Echo Valley', 'Echo Valley Remastered')
     igdb.matches.update({games[0].pk: 320, games[1].pk: 321})
     _, failed = _run('refresh_anchored_concept_versions', '--concept-id', '320', '--api-delay', '0')
     assert failed is None
-    assert _concept_of(*games) == [concept.pk, Concept.objects.get(concept_id='321').pk]
+    remaster = Concept.objects.get(concept_id='321')
+    assert _concept_of(*games) == [concept.pk, remaster.pk]
+    assert remaster.anchor_migration_completed_at is not None
+    assert IGDBMatch.objects.get(concept=concept).igdb_id == 320, 'still described as the version that left'
+
+
+def test_a_split_goes_to_a_sibling_when_another_family_has_the_slot(igdb):
+    igdb.add(340, 'Echo Valley')
+    igdb.add(341, 'Echo Valley Remastered', version_parent={'id': 340})
+    unrelated = _anchored(99, concept_id='341')
+    concept, games = _anchored_with_games(igdb, '340', 340, 'Echo Valley', 'Echo Valley Remastered')
+    igdb.matches.update({games[0].pk: 340, games[1].pk: 341})
+    _, failed = _run('refresh_anchored_concept_versions', '--concept-id', '340', '--api-delay', '0')
+    sibling = Concept.objects.get(concept_id='341-2')
+    assert failed is None and _concept_of(*games) == [concept.pk, sibling.pk]
+    assert IGDBMatch.objects.get(concept=sibling).igdb_id == 341 and not unrelated.games.exists()
+
+
+def test_a_whole_concept_is_not_merged_into_another_familys(igdb):
+    igdb.add(350, 'Echo Valley')
+    igdb.add(351, 'Echo Valley Remastered', version_parent={'id': 350})
+    _anchored(99, concept_id='351')
+    concept, games = _anchored_with_games(igdb, '350', 350, 'Echo Valley Remastered')
+    igdb.matches[games[0].pk] = 351
+    out, failed = _run('refresh_anchored_concept_versions', '--concept-id', '350', '--api-delay', '0')
+    assert failed and 'Resolve manually' in out and _concept_of(*games) == [concept.pk]
 
 
 def test_a_failed_concept_makes_the_command_fail_and_stays_as_it_was(igdb):

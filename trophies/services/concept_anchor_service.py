@@ -598,11 +598,15 @@ def _anchor_new_game(game):
             raise _AlreadyPlaced
         if raw_data is None:
             raw_data = IGDBService.fetch_full_game_data(raw_id)
-        if not raw_data:
-            return None
         plan = Plan()
-        target = preparer.target(raw_id, match['canonical_igdb_id'], raw_data)
-        plan.expect_match(target, raw_id)
+        if raw_data:
+            target = preparer.target(raw_id, match['canonical_igdb_id'], raw_data)
+            plan.expect_match(target, raw_id)
+        else:
+            # IGDB has no entry to create or refresh a concept from. One already standing for it will do as it is.
+            target, _ = find_target(raw_id, match['canonical_igdb_id'])
+            if target is None:
+                return None
         plan.move(game, target)
         return plan
 
@@ -780,6 +784,12 @@ def _staff_target_data(canonical_igdb_id, raw_data=None):
     return igdb_id, raw_data, IGDBService._resolve_canonical_igdb_id(raw_data, igdb_id), None
 
 
+def _flag(plan, game, flags, identity):
+    """Leave `game` where it is, for `_record_flagged` to queue."""
+    plan.refer_to(game, plan.details['target'])
+    plan.details['flagged'].append((game, flags, identity))
+
+
 def _record_flagged(plan, *, canonical_id, raw_igdb_id, label):
     """Queue a review for every game the plan left behind. A staff-resolved one is kept unless something new shows."""
     for game, flags, identity in plan.details['flagged']:
@@ -853,7 +863,7 @@ def anchor_concept_to_canonical(source_concept, canonical_igdb_id, *, user=None)
         for game in games:
             flags, identity = vet_join(game, raw_data, reference)
             if flags:
-                plan.details['flagged'].append((game, flags, identity))
+                _flag(plan, game, flags, identity)
             else:
                 plan.move(game, target)
                 reference = reference or game
@@ -944,7 +954,7 @@ def anchor_game_to_canonical(game, canonical_igdb_id, *, user=None, raw_data=Non
         reference = next(iter(plan.games_of(target)), None)
         flags, identity = vet_join(game, raw_data, reference)
         if flags:
-            plan.details['flagged'].append((game, flags, identity))
+            _flag(plan, game, flags, identity)
         else:
             plan.move(game, target)
         return plan

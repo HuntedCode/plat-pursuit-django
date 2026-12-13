@@ -143,6 +143,37 @@ def test_an_operation_that_overruns_loses_its_session_and_the_next_one_gets_a_ne
         assert lock(Concept, [concept.pk], rank=(CONCEPT,)) == {concept.pk}
 
 
+def _sleep(seconds):
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT pg_sleep(%s)', [seconds])
+
+
+def _rolled_back_operation(settings, seconds):
+    """An operation that set the limit inside a savepoint and was undone, in a transaction that went on."""
+    settings.CATALOGUE_TRANSACTION_TIMEOUT_SECONDS = seconds
+    with transaction.atomic():
+        with pytest.raises(ZeroDivisionError), operation():
+            1 / 0
+
+
+@committed
+def test_an_undone_operations_clock_does_not_end_the_next_one(settings):
+    """Undoing the savepoint undoes the setting but not the server's running timer, which outlives the transaction."""
+    _rolled_back_operation(settings, 1)
+    settings.CATALOGUE_TRANSACTION_TIMEOUT_SECONDS = 60
+    with operation():
+        _sleep(1.5)
+
+
+@committed
+def test_an_undone_operations_clock_does_not_replace_the_next_ones(settings):
+    _rolled_back_operation(settings, 60)
+    settings.CATALOGUE_TRANSACTION_TIMEOUT_SECONDS = 1
+    with pytest.raises(RETRYABLE_CLASSES) as caught, operation():
+        _sleep(5)
+    assert is_connection_error(caught.value)
+
+
 @committed
 def test_a_batch_replaces_a_connection_one_of_its_units_broke():
     broken = _backend_pid()
@@ -175,6 +206,7 @@ def test_a_merge_that_overruns_changes_nothing_and_works_the_next_time(settings,
     assert game.concept_id == old.pk
     assert UserConceptRating.objects.get(pk=rating.pk).concept_id == old.pk
 
+    settings.CATALOGUE_TRANSACTION_TIMEOUT_SECONDS = 60     # a busy test machine may need more than a second
     game.add_concept(new)
     assert UserConceptRating.objects.get(pk=rating.pk).concept_id == new.pk
     assert not Concept.objects.filter(pk=old.pk).exists()

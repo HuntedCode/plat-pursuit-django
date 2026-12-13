@@ -140,6 +140,25 @@ def test_an_inner_operation_that_completes_hands_its_locks_to_the_outer_one():
         assert lock(Concept, [low], rank=(CONCEPT,)) == {low}
 
 
+def test_locks_handed_over_are_not_taken_twice_in_the_same_transaction():
+    pk, = _concepts(1)
+    with transaction.atomic():
+        with operation(), operation():
+            lock(Concept, [pk], rank=(CONCEPT,))
+        with operation(), CaptureQueriesContext(connection) as queries:
+            assert lock(Concept, [pk], rank=(CONCEPT,)) == {pk}
+    assert not any('FOR UPDATE' in query['sql'] for query in queries)
+
+
+def test_the_advisory_lock_is_refused_inside_a_savepoint_too():
+    with operation():
+        with transaction.atomic():
+            with pytest.raises(LockOrderError, match='nested savepoint'):
+                lock_advisory(1)
+            with operation(), pytest.raises(LockOrderError, match='nested savepoint'):
+                lock_advisory(1)
+
+
 def test_the_locks_are_still_held_after_the_operation_while_its_transaction_lasts():
     """An operation inside someone else's transaction (an admin action's) keeps its locks until that commits."""
     assert not locks_held()
@@ -313,14 +332,17 @@ class TestAcrossTransactions:
                 cursor.execute('SHOW transaction_timeout')
                 return cursor.fetchone()[0]
 
-        with transaction.atomic():
-            with pytest.raises(ZeroDivisionError):
-                with transaction.atomic():
-                    with operation():
+        for operation_finished in (False, True):
+            with transaction.atomic():
+                with pytest.raises(ZeroDivisionError):
+                    with transaction.atomic():
+                        with operation():
+                            lock(Concept, _concepts(1), rank=(CONCEPT,))
+                            1 / operation_finished
                         1 / 0
-            assert bound() == '0'
-            with operation():
-                assert bound() == '2min'
+                assert bound() == '0'
+                with operation():
+                    assert bound() == '2min'
 
     def test_an_outermost_operation_drops_its_ledger_when_it_ends(self):
         with operation():

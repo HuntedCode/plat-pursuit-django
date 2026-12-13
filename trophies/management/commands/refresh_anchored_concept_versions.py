@@ -136,7 +136,7 @@ class Command(BaseCommand):
                 '\n[DRY RUN] No writes were made.'
             ))
         if errors:
-            raise CommandError(f'{errors} Concept(s) failed; they are unchanged. See above, then run again.')
+            raise CommandError(f'{errors} Concept(s) failed. See above, then run again.')
 
     def _process_concept(self, concept):
         """Returns one of: 'refreshed', 'split', 'no_match', 'noop'."""
@@ -215,19 +215,17 @@ class Command(BaseCommand):
             TargetPreparer().refresh(concept, raw_data)
             return 'refreshed'
 
-        try:
-            # Every Game, the ones IGDB could not match included: the Concept as a whole is this version.
-            self._move(concept, lambda games: [(raw_id, raw_data, games)], group[0][1]['canonical_igdb_id'])
-        except TargetCollision as exc:
-            self.stderr.write(self.style.ERROR(f'    Left as-is: {exc}'))
-            return 'noop'
+        # Every Game, the ones IGDB could not match included: the Concept as a whole is this version. A slot another
+        # family has is for staff (`TargetCollision`): merging the whole Concept elsewhere is not ours to decide.
+        self._move(concept, lambda games: [(raw_id, raw_data, games)], group[0][1]['canonical_igdb_id'])
         return 'refreshed'
 
-    def _move(self, concept, group_games, canonical_id):
+    def _move(self, concept, group_games, canonical_id, *, sibling_on_collision=False):
         """Move Games of `concept` to the Concepts of other versions, in one transaction.
 
         `group_games(games)` splits the Concept's current Games into `(raw id, its IGDB data, games)`. If none stay,
-        the Concept is merged into the last version's. Raises `TargetCollision` before anything moves.
+        the Concept is merged into the last version's. When another family has a version's slot, that version gets a
+        new `raw-N` Concept (`sibling_on_collision`), or `TargetCollision` is raised before anything moves.
         """
         preparer = TargetPreparer()
 
@@ -238,7 +236,13 @@ class Command(BaseCommand):
             for raw_id, raw_data, games in groups:
                 if not games:
                     continue
-                target = preparer.target(raw_id, canonical_id, raw_data, exclude_pk=concept.pk)
+                try:
+                    target = preparer.target(raw_id, canonical_id, raw_data, exclude_pk=concept.pk)
+                except TargetCollision:
+                    if not sibling_on_collision:
+                        raise
+                    target = preparer.empty_sibling(raw_id, raw_data)
+                    preparer.refresh(target, raw_data)
                 plan.expect_match(target, raw_id)
                 plan.details['targets'].append(target)
                 for game in games:
@@ -294,12 +298,9 @@ class Command(BaseCommand):
                 for raw_id, group in by_raw.items() if raw_id != keeper_raw
             ]
 
-        try:
-            self._move(concept, group_games, canonical_id)
-        except TargetCollision as exc:
-            self.stderr.write(self.style.ERROR(f'    Left as-is: {exc}'))
-            return 'noop'
-        # Last: the Concept stands for the keeper's version once the others have left.
+        self._move(concept, group_games, canonical_id, sibling_on_collision=True)
+        # Last: the Concept stands for the keeper's version once the others have left. If this fails the Games have
+        # moved all the same, and the next run finds one version here and refreshes it.
         TargetPreparer().refresh(concept, by_raw[keeper_raw][0][1]['igdb_data'])
         return 'split'
 

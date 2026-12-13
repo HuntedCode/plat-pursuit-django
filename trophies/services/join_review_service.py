@@ -9,7 +9,9 @@ from django.utils import timezone
 
 from trophies.models import Concept, ConceptJoinReview
 from trophies.services.checked_merge import Plan, PlanStale, apply_plan
-from trophies.services.concept_anchor_service import TargetPreparer, compare_trophy_metrics, stamp_anchored
+from trophies.services.concept_anchor_service import (
+    TargetPreparer, compare_trophy_metrics, find_target, stamp_anchored,
+)
 from trophies.services.igdb_service import IGDBService
 
 #: The flags `approve_as_separate` answers: the trophy lists differ. The others (a weak match, a dissimilar title, a
@@ -75,7 +77,8 @@ def approve(review, user):
     """Move the review's game to its proposed concept, created if there is none yet.
 
     The concept is refreshed from IGDB as the specific version it stands for: the review's raw id, else the version
-    the concept already has, else the canonical one (older reviews have no raw id).
+    the concept already has, else the canonical one (older reviews have no raw id). With no proposed concept the target
+    is the one standing for the raw id (`find_target`), never another version of the family.
 
     Raises `TrophyMismatch` when the target already holds a game with a different trophy list, so a bulk approve
     cannot group different games. The first game into an empty target becomes the reference for the rest.
@@ -93,8 +96,12 @@ def approve(review, user):
         canonical_id = current.proposed_canonical_igdb_id
 
         def look():
+            if current.proposed_concept is not None:
+                return current.proposed_concept, current.proposed_concept.concept_id
+            if current.proposed_raw_igdb_id:
+                return find_target(current.proposed_raw_igdb_id, canonical_id)
             slot = str(canonical_id)
-            return current.proposed_concept or Concept.objects.filter(concept_id=slot).first(), slot
+            return Concept.objects.filter(concept_id=slot).first(), slot
 
         target = look()[0]
         if target is None:
