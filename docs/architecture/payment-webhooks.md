@@ -283,15 +283,16 @@ with how things stand now before it gives access:
 |---|---|
 | PayPal says the subscription is cancelled, suspended or expired | Ignored. It cannot bring an ended membership back |
 | The member has a live Stripe membership | Ignored. Checkout refuses PayPal while Stripe is live, so it is never a real switch |
-| The member has another membership that began later | Ignored |
-| The member has another membership that began earlier, or none | Gives access |
-| PayPal cannot be read, the state is an unexpected one, or there is no date to compare | 503, and nothing changes. PayPal sends it again |
+| The member has another membership that is still valid and began later | Ignored |
+| The other one began earlier, its paid time is over, or there is none | Gives access |
+| PayPal cannot be read, the state is an unexpected one, there is no date to compare, or the membership changed while we asked | 503, and nothing changes. PayPal sends it again, for up to three days |
 
 - **The subscription's own status is not enough.** An old PayPal subscription can still be active after its owner
   moved to Stripe.
 - **The check runs before the event is marked as handled.** Otherwise the resend would look like a duplicate.
-- An ignored activation is logged as an error with the user id. If the subscription is still active, that member is
-  paying twice, and the membership report lists them.
+- An ignored or refused activation is logged as an error. If PayPal still charges for the ignored one, the
+  membership report lists that member. **Somebody has to act on it:** nothing looks at that subscription again, so if
+  the newer membership ends, the member is paying without access.
 - Somebody who subscribes and cancels before the activation is handled gets no access, although they paid. Look for
   "activation ignored" in the log.
 

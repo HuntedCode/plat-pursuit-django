@@ -6,7 +6,7 @@ providers must still work, and an event that cannot be judged yet must be sent a
 Everything goes through the webhook, with PayPal faked at the request that reads a subscription.
 """
 import json
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -69,15 +69,21 @@ def deliver(client, settings, user, sub_id, event=ACTIVATED, transmission='tx-1'
                        content_type='application/json', HTTP_PAYPAL_TRANSMISSION_ID=transmission).status_code
 
 
-def on_stripe(user, status='active', began=-1, tier='patron'):
+def on_stripe(user, status='active', began=-1, tier='patron', period_end=20):
     """A Stripe membership as the webhooks leave it: our copy of the subscription, then the activation."""
     customer, _ = Customer.objects.get_or_create(id=f'cus_{user.pk}', defaults={'livemode': False})
-    began_at = datetime.now(dt_timezone.utc) + timedelta(days=began)
     Subscription.objects.create(id=f'sub_{user.pk}_{status}', customer=customer, livemode=False,
-                                stripe_data={'status': status, 'created': int(began_at.timestamp())})
+                                stripe_data=stripe_data(status, began, period_end))
     user.stripe_customer_id = customer.id
     user.save()
     SubscriptionService.activate_subscription(user, tier, 'stripe')
+
+
+def stripe_data(status, began, period_end):
+    def ts(days):
+        return int((timezone.now() + timedelta(days=days)).timestamp())
+    return {'status': status, 'created': ts(began),
+            'items': {'object': 'list', 'data': [{'id': 'si_1', 'current_period_end': ts(period_end)}]}}
 
 
 def membership(user):
@@ -107,6 +113,19 @@ def test_a_gifted_member_can_also_subscribe(client, settings, paypal):
 
     assert deliver(client, settings, user, 'I-A', tier='patron') == 200
     assert membership(user) == ('patron', 'paypal', 'I-A')
+
+
+def test_a_repeat_for_the_membership_they_already_have_is_not_a_rival(client, settings, paypal):
+    """It is applied again, which also repairs a profile flag that was lost."""
+    user = ProfileFactory().user
+    paypal.has('I-A')
+    deliver(client, settings, user, 'I-A')
+    user.profile.update_profile_premium(False)
+    paypal.asked.clear()
+
+    assert deliver(client, settings, user, 'I-A', transmission='tx-2') == 200
+    assert membership(user) == ('backer', 'paypal', 'I-A')
+    assert paypal.asked == ['I-A'], 'it is not compared with itself'
 
 
 def test_a_member_whose_payment_recovered_is_activated_again(client, settings, paypal):
@@ -153,6 +172,29 @@ def test_a_checkout_that_never_completed_is_not_a_newer_membership(client, setti
 
     assert deliver(client, settings, user, 'I-A') == 200
     assert membership(user) == ('backer', 'paypal', 'I-A')
+
+
+def test_a_stripe_membership_that_is_over_blocks_nothing(client, settings, paypal):
+    """Premium was never taken away, but the time is over. The PayPal one is older, and it is being paid for."""
+    user = ProfileFactory().user
+    on_stripe(user, 'canceled', began=-40, period_end=-3)
+    paypal.has('I-A', began=-60)
+
+    assert deliver(client, settings, user, 'I-A') == 200
+    assert membership(user) == ('backer', 'paypal', 'I-A')
+
+
+def test_a_paypal_membership_that_is_over_blocks_nothing(client, settings, paypal):
+    user = ProfileFactory().user
+    paypal.has('I-NEW', began=-50)
+    deliver(client, settings, user, 'I-NEW', tier='patron')
+    paypal.subscriptions['I-NEW'].update(
+        status='CANCELLED', plan_id=PAYPAL_LADDER_PLANS['live']['patron']['monthly'],
+        billing_info={'last_payment': {'time': iso(-50)}})
+    paypal.has('I-OLD', began=-60)
+
+    assert deliver(client, settings, user, 'I-OLD', transmission='tx-2') == 200
+    assert membership(user) == ('backer', 'paypal', 'I-OLD')
 
 
 # ── an ended membership stays ended ──────────────────────────────────────────────────────────────────────
@@ -202,11 +244,31 @@ def test_an_old_paypal_subscription_never_replaces_a_stripe_membership(client, s
     assert membership(user) == ('patron', 'stripe', None)
 
 
-def test_a_live_stripe_membership_is_kept_even_when_it_began_first(client, settings, paypal):
+@pytest.mark.parametrize('stripe_status', ['active', 'trialing', 'past_due'])
+def test_a_live_stripe_membership_is_kept_even_when_it_began_first(client, settings, paypal, stripe_status):
     """Cancelled, moved to PayPal, then resumed on Stripe: the live membership has the older start date."""
     user = ProfileFactory().user
-    on_stripe(user, 'active', began=-400)
+    on_stripe(user, stripe_status, began=-400)
     paypal.has('I-A', began=-5)
+
+    assert deliver(client, settings, user, 'I-A') == 200
+    assert membership(user) == ('patron', 'stripe', None)
+
+
+@pytest.mark.parametrize('others', [
+    [('canceled', -400, -370)],                  # an older one that is over
+    [('canceled', -400, None)],                  # an older one with no end date
+])
+def test_the_newest_stripe_membership_is_the_one_compared(client, settings, paypal, others):
+    user = ProfileFactory().user
+    on_stripe(user, 'canceled', began=-2)
+    for n, (status, began, end) in enumerate(others):
+        data = stripe_data(status, began, end or 0)
+        if end is None:
+            del data['items']
+        Subscription.objects.create(id=f'sub_other_{n}', customer_id=user.stripe_customer_id, livemode=False,
+                                    stripe_data=data)
+    paypal.has('I-A', began=-40)
 
     assert deliver(client, settings, user, 'I-A') == 200
     assert membership(user) == ('patron', 'stripe', None)
@@ -288,6 +350,46 @@ def test_access_is_kept_when_there_is_no_date_to_compare(client, settings, paypa
 
     assert deliver(client, settings, user, 'I-A') == 503
     assert membership(user) == ('patron', 'stripe', None)
+
+
+def test_a_stripe_membership_that_starts_while_paypal_is_asked_is_kept(client, settings, paypal):
+    user = ProfileFactory().user
+    paypal.has('I-A', began=-40)
+
+    def stripe_gets_there_first(sub_id):
+        on_stripe(type(user).objects.get(pk=user.pk))
+        return paypal.subscriptions[sub_id]
+
+    with patch.object(PayPalService, 'get_subscription_details', side_effect=stripe_gets_there_first):
+        assert deliver(client, settings, user, 'I-A') == 503
+    assert membership(user) == ('patron', 'stripe', None)
+
+    cache.clear()
+    assert deliver(client, settings, user, 'I-A') == 200, 'and the resend is judged with the new membership'
+    assert membership(user) == ('patron', 'stripe', None)
+
+
+def test_a_cancellation_that_lands_while_paypal_is_asked_is_kept(client, settings, paypal):
+    user = ProfileFactory().user
+    paypal.has('I-A')
+    deliver(client, settings, user, 'I-A')
+    ends = timezone.now() + timedelta(days=20)
+
+    def cancelled_meanwhile(sub_id):
+        type(user).objects.filter(pk=user.pk).update(paypal_cancel_at=ends)
+        return paypal.subscriptions[sub_id]
+
+    with patch.object(PayPalService, 'get_subscription_details', side_effect=cancelled_meanwhile):
+        assert deliver(client, settings, user, 'I-A', transmission='tx-2') == 503
+    user.refresh_from_db()
+    assert user.paypal_cancel_at == ends
+
+
+@pytest.mark.parametrize('custom_id', [None, '', 'not a number', [], {}])
+def test_an_activation_that_names_nobody_asks_nothing_and_changes_nothing(paypal, custom_id):
+    assert PayPalService.confirm_activation({'id': 'I-A', 'custom_id': custom_id}) is True
+    assert PayPalService.confirm_activation({}) is True
+    assert paypal.asked == []
 
 
 def test_the_handler_checks_for_itself_when_nobody_did(paypal):

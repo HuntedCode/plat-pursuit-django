@@ -17,7 +17,7 @@ from django.conf import settings
 from django.core.cache import cache
 from django.utils import timezone
 from users.constants import PAYPAL_PLANS, PAYPAL_PLAN_TO_TIER
-from users.services.access_rule import PAYPAL_STOPPED, STRIPE_LIVE, STRIPE_NEVER_STARTED, moment
+from users.services.access_rule import END, PAYPAL_STOPPED, STRIPE_LIVE, STRIPE_NEVER_STARTED, judge_paypal, moment
 
 logger = logging.getLogger('psn_api')
 
@@ -284,8 +284,9 @@ class PayPalService:
         slip past the duplicate check. So it is compared with how things stand now.
           - PayPal has to say the subscription is active NOW. If it was cancelled, suspended or has expired,
             the membership is over or ending, and this event must not bring it back.
-          - It may not displace another membership unless it is the newer of the two. Its own status cannot
-            answer that, because an old PayPal subscription can still be active after a move to Stripe.
+          - It may not displace another membership that is still valid, unless it is the newer of the two. Its
+            own status cannot answer that, because an old PayPal subscription can still be active after a move
+            to Stripe.
 
         Raises ActivationUnconfirmed when the evidence is missing. Never guess: "yes" could overwrite a valid
         membership, and "no" would drop an event somebody has paid for.
@@ -299,11 +300,23 @@ class PayPalService:
         if user is None:
             try:
                 user = CustomUser.objects.filter(pk=int(resource.get('custom_id') or '')).first()
-            except ValueError:
+            except (TypeError, ValueError):
                 pass
         if user is None:
             return True
 
+        def membership():
+            return user.premium_tier, user.subscription_provider, user.paypal_subscription_id, user.paypal_cancel_at
+
+        before = membership()
+        answer = PayPalService._activation_is_current(user, subscription_id)
+        user.refresh_from_db()
+        if membership() != before:
+            raise ActivationUnconfirmed('the membership changed while PayPal was being asked')
+        return answer
+
+    @staticmethod
+    def _activation_is_current(user, subscription_id: str) -> bool:
         subscription = PayPalService._read_for_activation(subscription_id)
         status = (subscription or {}).get('status')
         if status in PAYPAL_STOPPED:
@@ -320,18 +333,24 @@ class PayPalService:
             current = PayPalService._read_for_activation(user.paypal_subscription_id)
             if current is None:
                 return True   # PayPal has no such subscription, so there is nothing to displace
+            if judge_paypal(current, timezone.now()).answer == END:
+                return True   # its paid time is over, so it is no longer a membership
             current_began = moment(current.get('create_time'))
         else:
             from djstripe.models import Subscription
+            from users.services.subscription_service import SubscriptionService
             mirrored = [data or {} for data in Subscription.objects.filter(
                 customer__id=user.stripe_customer_id).values_list('stripe_data', flat=True)]
             if any(data.get('status') in STRIPE_LIVE for data in mirrored):
                 # Our checkout refuses PayPal while Stripe is live, so this is never a real switch.
                 logger.error(f"PayPal activation ignored for user {user.pk}: their Stripe membership is live, "
-                             f"and the PayPal one is active too")
+                             f"and PayPal is still charging too")
                 return False
-            began = [moment(data.get('created')) for data in mirrored
-                     if data.get('status') not in STRIPE_NEVER_STARTED]
+            mirrored = [data for data in mirrored if data.get('status') not in STRIPE_NEVER_STARTED]
+            ends = [moment(SubscriptionService.subscription_period_end(data)) for data in mirrored]
+            if mirrored and all(end and end <= timezone.now() for end in ends):
+                return True   # every one of them is over, so there is no longer a membership
+            began = [moment(data.get('created')) for data in mirrored]
             current_began = max(filter(None, began), default=None)
 
         this_began = moment(subscription.get('create_time'))
@@ -339,7 +358,7 @@ class PayPalService:
             raise ActivationUnconfirmed('there is no date to tell which membership is newer')
         if this_began <= current_began:
             logger.error(f"PayPal activation ignored for user {user.pk}: their {user.subscription_provider} "
-                         f"membership is newer, and the older PayPal one is active too")
+                         f"membership is newer, and PayPal is still charging for the older one")
             return False
         return True
 
