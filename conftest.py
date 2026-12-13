@@ -8,6 +8,19 @@ import types
 
 import pytest
 
+from tests import worker_import_guard
+
+# Before Django loads, so nothing can import the worker first.
+worker_import_guard.install()
+
+
+@pytest.fixture(autouse=True)
+def _live_worker_is_never_imported():
+    """Fail the test during which anything tried to import the live sync worker (tests/worker_import_guard.py), even if
+    the code that tried swallowed the refusal."""
+    yield
+    worker_import_guard.fail_on_attempt()
+
 
 @pytest.fixture(autouse=True)
 def _cache_starts_empty():
