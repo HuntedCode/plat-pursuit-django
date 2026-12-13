@@ -11,7 +11,7 @@ scoping and the status pre-filter unpinned (deleting `customer__id=...`, i.e. re
 subscription, passed 19/19); the second patched `sync_from_stripe_data` with a stub that FABRICATED
 a top-level `plan` key, which let the swap's mirror write look safe when it was not. A mock that
 BUILDS a payload asserts its author's idea of the wire format rather than Stripe's, and that is how
-both generations went wrong. Follow `test_audit_subscription_status._djstripe_sub`, not the mock.
+both generations went wrong. Copy the provider's real shape, as `_api_sub` does below, not the mock.
 
 The four tests that matter most:
 
@@ -493,7 +493,7 @@ def test_a_stripe_error_on_modify_is_reported_not_swallowed():
 
 def test_a_user_with_no_mirror_row_is_pointed_at_the_duplicate_customer_fix():
     """The likely real cause of a missing subscription is the duplicate-customer case the audit
-    command exists to repoint, not a stale mirror."""
+    command reports, not a stale mirror."""
     profile = ProfileFactory()
     user = profile.user
     SubscriptionService.activate_subscription(user, 'premium_yearly', 'stripe')
@@ -502,7 +502,7 @@ def test_a_user_with_no_mirror_row_is_pointed_at_the_duplicate_customer_fix():
 
     output = _run('--fix', '--provider', 'stripe')
 
-    assert 'NO SUB' in output and 'audit_subscription_status --fix' in output
+    assert 'NO SUB' in output and '`audit_subscription_status` will say so' in output
 
 
 def test_live_mode_requires_the_live_ok_flag():

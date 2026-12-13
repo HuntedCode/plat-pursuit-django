@@ -175,7 +175,7 @@ class SettingsView(LoginRequiredMixin, View):
         processors write our identifiers only from the webhook) -- but the activation
         webhooks now SELF-HEAL that case, cancelling at the processor when they resolve to
         no user (see _self_heal_orphaned_stripe_sub and the PayPal ACTIVATED branch; both
-        behind PAYMENT_SELF_HEAL_ENABLED, backstopped by the weekly audit's orphan sweep).
+        behind PAYMENT_SELF_HEAL_ENABLED, backstopped by the membership report).
         """
         if membership.state in ('active', 'past_due'):
             return True

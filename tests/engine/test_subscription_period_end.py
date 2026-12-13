@@ -16,11 +16,9 @@ that is what production actually stores. The old shape is covered too, since the
 rows written at the older version and a webhook may deliver either.
 """
 from datetime import timedelta
-from io import StringIO
 from unittest.mock import patch
 
 import pytest
-from django.core.management import call_command
 from django.utils import timezone
 from djstripe.models import Customer, Subscription
 
@@ -166,31 +164,6 @@ def test_membership_status_dates_a_scheduled_cancel_from_the_item():
 
     assert ms.state == 'active'
     assert ms.cancels_at is not None and int(ms.cancels_at.timestamp()) == end
-
-
-def test_the_weekly_audit_reports_grace_instead_of_revoking():
-    """`audit_subscription_status --fix` runs weekly on prod. Reading the top-level key, a member in
-    paid grace was not recognised as grace and the sweep revoked their premium early."""
-    user, _ = _subscriber(_clover(period_end=_ts(days=20)))
-
-    out = StringIO()
-    call_command('audit_subscription_status', '--fix', '--no-email', stdout=out)
-    output = out.getvalue()
-
-    user.refresh_from_db()
-    assert '[GRACE]' in output
-    assert 'NEEDS FIX' not in output
-    assert user.premium_tier == 'patron', 'the weekly cron revoked a grace member'
-
-
-def test_the_weekly_audit_still_revokes_once_grace_has_expired():
-    user, _ = _subscriber(_clover(period_end=_ts(days=-3)))
-
-    out = StringIO()
-    call_command('audit_subscription_status', '--fix', '--no-email', stdout=out)
-
-    user.refresh_from_db()
-    assert user.premium_tier is None, 'an expired subscription kept premium'
 
 
 def test_the_membership_page_shows_a_next_billing_date():
@@ -381,35 +354,6 @@ def test_an_unmigrated_paypal_holder_keeps_their_cycle_when_paypal_is_unreachabl
         billing = SubscriptionService.describe_billing(user, MembershipStatus('active', 'paypal'))
 
     assert billing == {'amount': None, 'cycle': 'year'}
-
-
-def test_the_audit_repoints_a_duplicate_customer_instead_of_calling_it_grace():
-    """The regression the grace fix itself introduced.
-
-    In the duplicate-customer case the OLD customer keeps the old canceled sub while the member pays
-    under a new one. Granting grace `continue`d past `_resolve_stripe_row`, where the repoint lives,
-    so a PAYING member was filed as GRACE and their stale pointer survived for a whole period, with
-    the membership page telling them they had cancelled.
-    """
-    user, _ = _subscriber(_clover(period_end=_ts(days=20)), customer_id='cus_stale',
-                          sub_id='sub_stale')
-    live_customer = Customer.objects.create(id='cus_live', subscriber=user)
-    Subscription.objects.create(
-        id='sub_live', customer=live_customer,
-        stripe_data={'status': 'active',
-                     'items': {'data': [{'id': 'si_1', 'current_period_end': _ts(days=25),
-                                         'price': {'id': 'price_patron',
-                                                   'product': PATRON_PRODUCT}}]}},
-    )
-
-    out = StringIO()
-    call_command('audit_subscription_status', '--fix', '--no-email', stdout=out)
-    output = out.getvalue()
-
-    user.refresh_from_db()
-    assert 'GRACE+MISMATCH' in output or '[MISMATCH]' in output
-    assert user.stripe_customer_id == 'cus_live', 'the stale customer pointer was not repointed'
-    assert user.premium_tier == 'patron', 'a paying member lost premium'
 
 
 @pytest.mark.parametrize('lines', [

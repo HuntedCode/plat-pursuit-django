@@ -928,6 +928,9 @@ anytime, LIVE only at rebuild cutover** — prod's `main` build deactivates subs
 id it does not recognise, and webhooks fan out to every registered endpoint. `bootstrap_support_skus`
 refuses live mode without `--live-ok` for exactly this reason.
 
+> **Superseded 2026-12-13.** Do not recreate this cron. `--fix` is gone and the report asks Stripe itself.
+> See [cron-jobs.md](../../guides/cron-jobs.md).
+
 **Cron: the weekly subscription-audit pair must exist after cutover.** Created on prod 2026-08-21
 (PR #58): `djstripe_sync_models Subscription` then `audit_subscription_status --fix`, in that order
 (the audit reads only djstripe's local mirror; a stale mirror is how a paying subscriber reads as
@@ -1412,7 +1415,7 @@ adoption that makes no billing change. Full reasoning in the `migrate_legacy_tie
 - [ ] **Expect `past_due` / `canceled` / cancelling members under `errors` or `skipped`, not
       migrated.** They are deliberately left alone. A `[NO SUB]` line means no subscription exists
       under that customer at all, most likely the duplicate-customer case: run
-      `audit_subscription_status --fix` to repoint, then re-run this command.
+      `audit_subscription_status` to confirm it, correct their customer id, then re-run this command.
 - [ ] **Verify by re-running `python manage.py migrate_legacy_tiers`** (no flags). It should report
       no legacy holders. Do NOT use `audit_subscription_status` for this: it branches on
       subscription STATUS and never compares the tier to the product, so it cannot see a member left

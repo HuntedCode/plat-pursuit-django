@@ -186,7 +186,7 @@ All actions POST to the same endpoint with `action` and `user_id` in the request
 | `resend_payment_email` | None | Sends first-warning payment failed email |
 | `resend_payment_email_final` | None | Sends final-warning payment failed email |
 | `resend_notification` | `attempt_count`, `is_final` | Creates in-app payment failed notification |
-| `force_deactivate` | `notes` (optional) | Deactivates subscription, logs to EmailLog |
+| `force_deactivate` | `notes` (optional) | Deactivates subscription, logs to EmailLog. Refused for a marked gift (clear *Gifted tier* in the admin first) |
 | `send_welcome_email` | None | Re-sends welcome email |
 | `send_payment_succeeded_email` | None | Re-sends payment confirmation email |
 | `resend_action_required_email` | None | Re-sends 3D Secure email (finds invoice URL from latest notification) |
@@ -276,6 +276,7 @@ When `global_unsubscribe` is set to `True`, all other preferences are forced to 
 
 ## Gotchas and Pitfalls
 
+- **Gifted premium is never ended by a provider**: see [Gifted Premium](../architecture/payment-webhooks.md#gifted-premium). `deactivate_subscription()` returns without doing anything when the member has premium and no provider, unless staff asked for it.
 - **PayPal double-email guard**: PayPal fires both `BILLING.SUBSCRIPTION.ACTIVATED` and `PAYMENT.SALE.COMPLETED` on initial subscription. The welcome email is sent in `activate_subscription()` (from the activation event), and `handle_payment_succeeded()` skips initial invoices by checking `billing_reason`. For PayPal, the payment succeeded handler also checks for a recent `subscription_welcome` EmailLog before sending.
 - **past_due keeps premium active**: Unlike `unpaid` which triggers full deactivation, `past_due` preserves premium features. This is intentional: Stripe is still retrying payment, and revoking access during retry would cause a bad user experience. However, `SubscriptionPeriod` is closed to prevent milestone time from accumulating during the unpaid window.
 - **Stripe grace period for canceled subscriptions**: A subscription with status `canceled` may still have paid time remaining. The system checks this before deactivating. **Always read that end date through `SubscriptionService.subscription_period_end`, never `stripe_data['current_period_end']` directly.** Stripe moved the field onto the subscription's ITEMS in the 2025-03-31 API version, so the top-level key is `None` on every payload written since; the five call sites that read it directly failed closed, and three of them revoked premium from members who had paid for time they had not used. The helper reads item-first with the top-level as fallback, so rows written at either API version resolve.

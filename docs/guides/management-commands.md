@@ -114,7 +114,7 @@ PlatPursuit has custom management commands in 8 Django apps: `trophies` (most of
 | Command | Purpose | Key Flags | Typical Usage |
 |---------|---------|-----------|---------------|
 | `backfill_subscription_periods` | Create SubscriptionPeriod records for existing premium subscribers who don't have one, using a specified start date. | `--start` (required, format: YYYY-MM-DD), `--dry-run` | `python manage.py backfill_subscription_periods --start 2026-01-20 --dry-run` |
-| `audit_subscription_status` | Audit users marked as premium against actual Stripe/PayPal subscription status. Optionally revoke premium for users with unpaid or missing subscriptions. | `--fix`, `--dry-run` | `python manage.py audit_subscription_status --fix --dry-run` |
+| `audit_subscription_status` | Report where premium and payment disagree, by asking Stripe and PayPal. Read only: it has no option that changes anything. Refuses to run outside live mode. | `--no-email` | `python manage.py audit_subscription_status` |
 | `bootstrap_support_skus` | Idempotently create the supporter ladder's Stripe products/prices and PayPal products/plans, then print the constants blocks to paste. Never edits source. | `--provider`, `--dry-run`, `--live-ok` | `python manage.py bootstrap_support_skus --dry-run` |
 | `migrate_legacy_tiers` | Move grandfathered tier holders onto the supporter ladder. Stripe gets a real price swap; PayPal is adopted in place (its plan keeps billing). One-time, but safe to re-run: a matching price still re-derives the tier, which is how an interrupted run is repaired. | `--fix`, `--provider`, `--live-ok` | `python manage.py migrate_legacy_tiers` (report), then `--fix --provider paypal` |
 

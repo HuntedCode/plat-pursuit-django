@@ -120,8 +120,8 @@ class SubscriptionService:
         THE FAILURE IS SILENT AND FAILS CLOSED, which is why it survived. `.get()` returns None, the
         `if period_end_ts and ...` guard short-circuits, and every caller takes its not-in-grace
         branch. TWO of the five readers then REVOKE premium from a member who has paid for time they
-        have not used -- `update_user_subscription` and `audit_subscription_status --fix`, the latter
-        weekly on prod. The other three merely mislead: the membership page reports no membership,
+        have not used -- `update_user_subscription` and the audit command's old `--fix` (since
+        removed). The other three merely mislead: the membership page reports no membership,
         and the billing row and next-billing date go blank. The visible symptom of the revocations is
         access ending at cancellation rather than at period end, which is indistinguishable from an
         ordinary expiry unless the member complains.
@@ -325,11 +325,18 @@ class SubscriptionService:
         Returns:
             bool: True if tier grants premium features
         """
+        update_fields = ['premium_tier', 'subscription_provider']
+        if user.premium_tier and not user.subscription_provider and not user.gifted_tier:
+            # Premium that no provider pays for is a gift, marked or not. The paid tier is about to overwrite
+            # it, so this is the last moment it can be remembered.
+            user.gifted_tier = user.premium_tier
+            update_fields.append('gifted_tier')
+            logger.warning(f"User {user.pk} held premium with no provider; kept it as a gift before activating")
+
         user.premium_tier = tier
         user.subscription_provider = provider
         is_premium = SubscriptionService.is_tier_premium(tier)
 
-        update_fields = ['premium_tier', 'subscription_provider']
         if provider == 'paypal':
             user.paypal_cancel_at = None  # Clear any previous cancellation
             update_fields += ['paypal_cancel_at', 'paypal_subscription_id']
@@ -363,11 +370,8 @@ class SubscriptionService:
         # Deferred via on_commit to avoid blocking the webhook response with HTTP calls.
         if hasattr(user, 'profile') and is_premium and user.profile.is_discord_verified and user.profile.discord_id:
             profile = user.profile
-            if user.premium_tier in PREMIUM_DISCORD_ROLE_TIERS and settings.DISCORD_PREMIUM_ROLE:
-                role_id = settings.DISCORD_PREMIUM_ROLE
-                transaction.on_commit(lambda p=profile, r=role_id: notify_bot_role_earned(p, r))
-            elif user.premium_tier in SUPPORTER_DISCORD_ROLE_TIERS and settings.DISCORD_PREMIUM_PLUS_ROLE:
-                role_id = settings.DISCORD_PREMIUM_PLUS_ROLE
+            role_id = SubscriptionService._discord_role_for_tier(user.premium_tier)
+            if role_id:
                 transaction.on_commit(lambda p=profile, r=role_id: notify_bot_role_earned(p, r))
 
         # Welcome email for new subscriptions (not upgrades/recoveries)
@@ -382,12 +386,27 @@ class SubscriptionService:
         return is_premium
 
     @staticmethod
+    def _discord_role_for_tier(tier: Optional[str]) -> Optional[int]:
+        """The Discord role this tier grants, or None when it grants none or the role is not configured."""
+        if tier in PREMIUM_DISCORD_ROLE_TIERS:
+            return settings.DISCORD_PREMIUM_ROLE or None
+        if tier in SUPPORTER_DISCORD_ROLE_TIERS:
+            return settings.DISCORD_PREMIUM_PLUS_ROLE or None
+        return None
+
+    @staticmethod
     def deactivate_subscription(user, provider: str, event_type: str = None) -> None:
         """
         Deactivate a subscription for a user.
 
         Called by both Stripe and PayPal when a subscription actually ends
         (Stripe deleted, PayPal EXPIRED/SUSPENDED).
+
+        GIFTS SURVIVE THIS. A provider can only end what a provider pays for:
+        - Premium with no `subscription_provider` came from us, so nothing happens, whether or not it has been
+          marked with `gifted_tier`. Only staff can end it ('admin_manual').
+        - A member who was given premium and then also paid goes back to the gifted tier. They still have
+          access, so no "your subscription has ended" message is sent.
 
         Args:
             user: CustomUser instance
@@ -396,8 +415,13 @@ class SubscriptionService:
         """
         # Capture tier before clearing for cancellation email
         original_tier = user.premium_tier
+        if original_tier and not user.subscription_provider and event_type != 'admin_manual':
+            logger.warning(f"{provider} event {event_type} ignored for user {user.pk}: their premium was a gift")
+            return
+        # Only somebody who HAS premium can return to a gift. With none, a mark left behind grants nothing.
+        gifted_tier = (original_tier and user.gifted_tier) or None
 
-        user.premium_tier = None
+        user.premium_tier = gifted_tier
         user.subscription_provider = None
         update_fields = ['premium_tier', 'subscription_provider']
         if provider == 'paypal':
@@ -411,6 +435,11 @@ class SubscriptionService:
             # cascading side effects of a real premium transition, e.g. deactivating premium-only
             # showcases.)
             SubscriptionService.reconcile_premium(user)
+            if gifted_tier:
+                # Reconcile leaves periods alone while premium stays true, but a gift earns no tenure.
+                from users.models import SubscriptionPeriod
+                SubscriptionPeriod.objects.filter(user=user, ended_at__isnull=True).update(
+                    ended_at=timezone.now())
 
         logger.info(f"Deactivated {provider} subscription for user {user.email} ({event_type})")
 
@@ -419,12 +448,12 @@ class SubscriptionService:
         if hasattr(user, 'profile') and user.profile.is_discord_verified and user.profile.discord_id:
             from trophies.services.discord_roles import notify_bot_role_removed
             profile = user.profile
-            if original_tier in PREMIUM_DISCORD_ROLE_TIERS and settings.DISCORD_PREMIUM_ROLE:
-                role_id = settings.DISCORD_PREMIUM_ROLE
-                transaction.on_commit(lambda p=profile, r=role_id: notify_bot_role_removed(p, r))
-            elif original_tier in SUPPORTER_DISCORD_ROLE_TIERS and settings.DISCORD_PREMIUM_PLUS_ROLE:
-                role_id = settings.DISCORD_PREMIUM_PLUS_ROLE
-                transaction.on_commit(lambda p=profile, r=role_id: notify_bot_role_removed(p, r))
+            old_role = SubscriptionService._discord_role_for_tier(original_tier)
+            gift_role = SubscriptionService._discord_role_for_tier(gifted_tier)
+            if old_role and old_role != gift_role:
+                transaction.on_commit(lambda p=profile, r=old_role: notify_bot_role_removed(p, r))
+            if gift_role and old_role != gift_role:
+                transaction.on_commit(lambda p=profile, r=gift_role: notify_bot_role_earned(p, r))
 
         # Send cancellation email and notification for voluntary cancellations.
         # Payment failures (SUSPENDED) are handled separately by handle_payment_failed
@@ -433,7 +462,7 @@ class SubscriptionService:
             'customer.subscription.deleted',          # Stripe
             'BILLING.SUBSCRIPTION.EXPIRED',           # PayPal
         ]
-        if event_type in cancellation_events:
+        if event_type in cancellation_events and not gifted_tier:
             tier_name = SubscriptionService.get_tier_display_name(original_tier) if original_tier else 'Premium'
             SubscriptionService._send_subscription_cancelled_email(user, tier_name)
 
@@ -682,8 +711,7 @@ class SubscriptionService:
             return False
 
         # Find a premium-granting subscription. `trialing` counts: Stripe grants access during a
-        # trial, and before this it fell through EVERY branch below into deactivate_subscription
-        # -- the audit command's repoint arm handed trialing rescues straight to that cliff.
+        # trial, and before this it fell through EVERY branch below into deactivate_subscription.
         active_sub = Subscription.objects.filter(
             customer__id=user.stripe_customer_id,
             stripe_data__status__in=['active', 'trialing']
@@ -755,9 +783,7 @@ class SubscriptionService:
                 # Django 5.0). Historically this line raised on every grace check; that was fixed,
                 # and the check then went on failing SILENTLY because the period read a line above
                 # always returned None, so this never ran at all. Both halves are fixed now -- see
-                # `subscription_period_end`, and the same pairing spelled out in
-                # audit_subscription_status, where the AttributeError twin sat unreachable until
-                # the period fix made it live.
+                # `subscription_period_end`.
                 if period_end_ts and datetime.fromtimestamp(period_end_ts, tz=dt_timezone.utc) > timezone.now():
                     # Still in grace period, keep premium active
                     return SubscriptionService.is_tier_premium(user.premium_tier) if user.premium_tier else False
@@ -1521,18 +1547,18 @@ class SubscriptionService:
         - POSITIVE evidence only: the local Customer row must EXIST with subscriber NULL. Our
           checkout creates the row synchronously with subscriber set, and account deletion
           SET_NULLs it -- so exists-with-null is the deletion race's exact fingerprint. A row
-          with a subscriber is the duplicate-customer [MISMATCH] the audit repoints (a PAYING
+          with a subscriber is the duplicate-customer case the membership report lists (a PAYING
           member), and a MISSING row is a customer we know nothing about (dashboard-created,
           imported, a mirror gap) -- absence of knowledge is not proof of orphanhood, so both
-          cases log and leave it to the weekly sweep.
+          cases log and leave it to the membership report.
         The initial invoice is already paid in this race, so the log line carries
-        latest_invoice for a by-hand refund. The weekly audit's orphan sweep backstops any
-        failure here.
+        latest_invoice for a by-hand refund. `audit_subscription_status` lists a live
+        subscription with no member, so a failure here still comes to light.
         """
         if not getattr(settings, 'PAYMENT_SELF_HEAL_ENABLED', False):
             logger.warning(
                 f"Self-heal disabled: sub {event_data.get('id')} under unknown customer "
-                f"{customer_id} left for the weekly audit's orphan sweep")
+                f"{customer_id} left for the membership report to list")
             return
         if event_type not in ('customer.subscription.created', 'customer.subscription.updated'):
             return
@@ -1544,12 +1570,12 @@ class SubscriptionService:
         if known is None and not Customer.objects.filter(id=customer_id).exists():
             logger.error(
                 f"Sub {sub_id} under customer {customer_id} which the mirror does not know at "
-                f"all; NOT cancelling (no positive orphan evidence) -- weekly sweep will list it")
+                f"all; NOT cancelling (no positive orphan evidence) -- the membership report will list it")
             return
         if known is not None:
             logger.warning(
                 f"Sub {sub_id} under unknown customer {customer_id} has a djstripe subscriber; "
-                f"leaving it for the audit's repoint (duplicate-customer case, NOT an orphan)")
+                f"leaving it for the membership report (duplicate-customer case, NOT an orphan)")
             return
         try:
             stripe.Subscription.cancel(sub_id)
@@ -1559,5 +1585,5 @@ class SubscriptionService:
                 f"user no longer exists (account-deletion race); refund the invoice by hand")
         except Exception:
             logger.exception(
-                f"SELF-HEAL FAILED for orphaned Stripe sub {sub_id}; the weekly audit's orphan "
-                f"sweep will surface it for a hand-cancel")
+                f"SELF-HEAL FAILED for orphaned Stripe sub {sub_id}; the membership "
+                f"report will list it for a hand-cancel")

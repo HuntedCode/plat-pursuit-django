@@ -52,8 +52,7 @@ and the `premium_months` milestone survive intact. `Profile.display_mark` does n
 single user either: `worn_supporter_level` already collapsed the legacy slugs onto their ladder
 level, so every name on the site renders identically before and after.
 
-VERIFY, NEVER NARRATE. Both arms confirm the tier actually landed before printing success, the lesson
-`audit_subscription_status._repoint` already encodes: after a Stripe modify the money has already
+VERIFY, NEVER NARRATE. Both arms confirm the tier actually landed before printing success: after a Stripe modify the money has already
 moved, so a green line the operator's eye slides past is the worst possible outcome.
 
 RE-RUNNABLE, INCLUDING AFTER A CRASH. The dangerous window is between the Stripe modify returning and
@@ -263,7 +262,7 @@ class Command(BaseCommand):
         if not mirrored:
             self.stdout.write(self.style.ERROR(
                 f'  [NO SUB] {label} - no subscription under this customer. The likely cause is '
-                f'the duplicate-customer case: run `audit_subscription_status --fix` to repoint '
+                f'the duplicate-customer case: `audit_subscription_status` will say so. Correct their '
                 f'stripe_customer_id, then re-run this command.'
             ))
             results['errors'] += 1
@@ -284,7 +283,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING(
                 f'  [SKIP status] {label} - subscription is {sub.get("status")}; leave it alone. '
                 f'(If they ARE still paying, this may be a dead row under a duplicate customer: '
-                f'run `audit_subscription_status --fix` to repoint, then re-run.)'
+                f'`audit_subscription_status` will say so. Correct their customer id, then re-run.)'
             ))
             results['skipped'] += 1
             return
@@ -430,8 +429,7 @@ class Command(BaseCommand):
 
         user.refresh_from_db(fields=['premium_tier'])
         if user.premium_tier != target_slug:
-            # VERIFY THE OUTCOME INSTEAD OF NARRATING THE INTENT, the lesson
-            # `audit_subscription_status._repoint` already encodes. The money has moved by this
+            # VERIFY THE OUTCOME INSTEAD OF NARRATING THE INTENT. The money has moved by this
             # point, so a green line the operator's eye slides past is the worst possible outcome.
             logger.error(
                 'migrate_legacy_tiers: %s expected %s after write, got %r',
