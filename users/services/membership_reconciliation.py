@@ -218,7 +218,7 @@ def _attach_paypal(members, report):
             continue
         for member in owning:
             member.paypal.append(stored[subscription_id])
-            member.shared_link = len(owning) > 1
+            member.shared_link = member.shared_link or len(owning) > 1
 
     try:
         listed = {s['id']: s for s in PayPalService.list_subscriptions('ACTIVE', 'SUSPENDED')}

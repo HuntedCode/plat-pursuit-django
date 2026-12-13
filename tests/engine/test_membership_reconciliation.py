@@ -341,6 +341,16 @@ def test_a_record_shared_by_two_members_decides_nothing(providers):
         assert kinds(result, user) == ['shared_link', 'unknown']
 
 
+def test_a_shared_stripe_record_is_not_forgotten_because_the_paypal_one_is_their_own(providers):
+    user, _other = [member('stripe', stripe_customer_id='cus_a') for _ in range(2)]
+    CustomUser.objects.filter(pk=user.pk).update(paypal_subscription_id='I-A')
+    copy_of('sub_a', 'cus_a', 'canceled')
+    providers.stripe('sub_a', 'cus_a', 'canceled', paid_until=-14)
+    providers.paypal_sub('I-A', 'CANCELLED', paid=-90)
+
+    assert kinds(report(), user) == ['shared_link', 'unknown']
+
+
 def test_the_flag_the_pages_read_is_checked_against_the_account(providers):
     hidden, leftover = member('stripe', stripe_customer_id='cus_a'), member(tier=None)
     copy_of('sub_a', 'cus_a')
