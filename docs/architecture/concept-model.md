@@ -174,6 +174,8 @@ A planner has two things to declare besides its moves:
 - `expect_match(target, igdb_id)`: the plan is only good while the target still has that IGDB match
 - `refer_to(game, concept)`: `record` will write a row pointing at these (a join review). Postgres locks both when such a row commits, so they must be locked with the rest or two operations can deadlock
 
+A merge re-points a join review at the surviving Concept, which may stand for another IGDB version. Approving such a review is refused, because it would describe that Concept as the review's version. Clear the review's proposed concept and approve again: the right Concept is then found or created.
+
 Nothing may call IGDB or wait on Redis while catalogue locks are held. The IGDB client raises in tests and logs an error in production. A stub made under locks takes its id from `Concept.next_stub_id()` beforehand.
 
 ### Deleting a Concept or a trophy group (`concept_merge`)

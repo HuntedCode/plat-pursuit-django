@@ -748,6 +748,30 @@ def test_a_different_trophy_list_is_refused_before_the_target_is_touched(igdb):
     assert review.status == 'pending'
 
 
+def test_a_review_merged_onto_another_version_is_refused_until_its_concept_is_cleared(igdb):
+    """The merge re-points the review. Their trophy lists are alike, so nothing else would stop the approval."""
+    igdb.add(106, 'Echo Valley')
+    igdb.add(107, 'Echo Valley Remastered', version_parent={'id': 106})
+    original, proposed = _anchored(106), _anchored(107)
+    settled, game = _game(original), _game(ConceptFactory())
+    review = _review(game, 106, 107, proposed)
+    assert original.merge_in(proposed, source='command')
+    review.refresh_from_db()
+    assert review.proposed_concept == original
+
+    with pytest.raises(ValueError, match='stands for IGDB 106'):
+        join_review_service.approve(review, UserFactory())
+    review.refresh_from_db()
+    assert review.status == 'pending' and _concept_of(game) == [game.concept_id]
+    assert IGDBMatch.objects.get(concept=original).igdb_id == 106
+
+    review.proposed_concept = None
+    review.save()
+    join_review_service.approve(review, UserFactory())
+    assert Concept.objects.get(pk=_concept_of(game)[0]).concept_id == '107'
+    assert _concept_of(settled) == [original.pk] and IGDBMatch.objects.get(concept=original).igdb_id == 106
+
+
 def test_a_proposed_concept_that_changed_family_is_refused(igdb):
     game = _game(ConceptFactory())
     review = _review(game, 104, 104, _anchored(99))
@@ -1110,6 +1134,27 @@ def test_one_version_never_ends_up_on_two_concepts(igdb):
     assert _concept_of(other_list) == [busier.pk]
     assert ConceptJoinReview.objects.get(game=other_list).proposed_concept == remaster
     assert 'Games moved:                   3' in out
+
+
+def test_a_review_does_not_follow_its_concept_to_another_version(igdb):
+    """'251' is proposed for a doubtful game, then its own game turns out to be version 252 and takes it along."""
+    family = _family(igdb)
+    igdb.add(252, 'Echo Valley Deluxe', version_parent={'id': 250})
+    misused = _anchored(251, raw_response={'id': 251, 'version_parent': {'id': 250}})
+    Concept.objects.filter(pk=misused.pk).update(family=family)
+    busier = ConceptFactory(family=family)
+    doubtful, _ = _game(busier, 'Moss Harbor'), _game(busier, 'Unknown')
+    deluxe = _game(misused, 'Echo Valley Deluxe')
+    igdb.matches.update({doubtful.pk: 251, deluxe.pk: 252})
+
+    out, failed = _run('anchor_concepts', '--family', str(family.pk))
+
+    assert failed is None and _gone(misused), out
+    review = ConceptJoinReview.objects.get(game=doubtful)
+    assert (review.status, review.proposed_raw_igdb_id, review.proposed_concept) == ('pending', 251, None)
+    join_review_service.approve(review, UserFactory())
+    assert Concept.objects.get(pk=_concept_of(doubtful)[0]).concept_id == '251'
+    assert IGDBMatch.objects.get(concept_id=_concept_of(deluxe)[0]).igdb_id == 252
 
 
 def test_a_version_moved_on_to_its_own_concept_takes_later_games_with_it(igdb):

@@ -82,6 +82,10 @@ def approve(review, user):
 
     Raises `TrophyMismatch` when the target already holds a game with a different trophy list, so a bulk approve
     cannot group different games. The first game into an empty target becomes the reference for the rest.
+
+    Refused (`ValueError`) when the proposed concept stands for another version than the review. A merge re-points a
+    review at the surviving concept, which need not be the same version, and refreshing that one as the review's
+    version would describe the games on it as something they are not.
     """
     preparer = TargetPreparer()
     family_checked, raw_by_id = set(), {}
@@ -124,6 +128,10 @@ def approve(review, user):
         match = getattr(target, 'igdb_match', None)
         raw_id = current.proposed_raw_igdb_id or (match.igdb_id if match else None) or canonical_id
         if raw(raw_id):     # an entry IGDB has since removed: join the concept as it is
+            if match and match.igdb_id and match.igdb_id != raw_id:
+                raise ValueError(
+                    f'Concept {target.concept_id!r} stands for IGDB {match.igdb_id}, and this review is about {raw_id}. '
+                    f'Clear its proposed concept and approve again to use the right one.')
             preparer.refresh(target, raw(raw_id))
             plan.expect_match(target, raw_id)
         plan.move(current.game, target)

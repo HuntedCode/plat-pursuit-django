@@ -55,7 +55,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from trophies.models import (
-    Concept, ConceptJoinReview, GameFamily,
+    Concept, ConceptJoinReview, GameFamily, IGDBMatch,
 )
 from trophies.services.checked_merge import Plan, apply_plan
 from trophies.services.concept_anchor_service import (
@@ -298,8 +298,12 @@ class Command(BaseCommand):
         for concept in [*settled.values(), *plan.details['empty']]:
             stamp_anchored(concept)
         for review in plan.details['reviews']:
-            # Its target may have been merged away by this same batch: the review follows its games.
+            # Its target may have been merged away by this same batch: the review follows the games that were there,
+            # unless they belong to another version. Then it names none, and approving finds or creates the right one.
             target = review['target'] and plan.final(review['target'])
+            if target != review['target'] and not IGDBMatch.objects.filter(
+                    concept=target, igdb_id=review['proposal']['match']['raw_igdb_id']).exists():
+                target = None
             self._write_review(review['proposal'], target, review['flags'])
 
     # ------------------------------------------------------------------

@@ -482,12 +482,14 @@ Judged by the server's error code, in `trophies/util_modules/db_errors.py`. The 
 | Error | What the worker does |
 |---|---|
 | Deadlock, lock timeout | Queue the job again after 2 s, uncounted. No limit: somebody else got through, so the next try can too |
-| Lost session (connection dropped, server restart, `transaction_timeout`) | Wait for the database, queue the job again. After `MAX_SESSION_LOSSES` (5) for the same job within an hour it is given up, logged as an error with its arguments, and counted, so the hunter's sync can finish |
+| Lost session (connection dropped, server restart, `transaction_timeout`) | Wait for the database, queue the job again. The fifth loss of the same job (`MAX_SESSION_LOSSES`), each within an hour of the one before, gives it up: logged as an error with its arguments, and taken off the hunter's pending count so the rest of the sync can finish. It gets no `DONE` line and no progress |
 | Anything else | Logged, counted, not run again |
 
 **A job method that catches everything must raise these first** (`if is_transient(e): raise`), before it counts progress: the second run does the counting. And it must be safe to run twice. `_job_sync_title_id` queues IGDB enrichment as soon as it has created a concept, because the second run finds that concept already there.
 
 A failed move marks the game `concept_stale`, so the next sync looks its concept up again. A move refused because both concepts hold content does not: it would be refused every time until staff resolve it.
+
+A title sync that was given up changed nothing, so what queued it is still true: the game has no concept, its title ID is not on its concept, or it is still `concept_stale`. A game with no concept is placed by the same sync's `sync_complete`. The others are queued again the next time a hunter's sync reads that title's play stats, which for a hunter already synced means after they play it again. To find them, search the logs for `given up`, and for the `merge attempt failed` lines before it, which name the two concepts.
 
 ### DB Connection Management
 

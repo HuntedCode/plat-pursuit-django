@@ -1860,8 +1860,10 @@ No migration and no new environment variable. The founder holds every step.
       actions or manual commands in the window, because the web service and the workers change over at different
       moments and the old code does not take the new locks; queues empty on the token monitor. Keep the output of
       `python manage.py check_catalogue_integrity` as the baseline.
-- [ ] **2. After deploying:** both workers run the merge commit; `check_catalogue_integrity` shows nothing new against
-      the baseline; re-enable `refresh_profiles`.
-- [ ] **3. For the first days, in the worker and web logs:** `merge committed` is the normal line. Look into
-      `merge attempt refused` (staff must resolve the two concepts it names), `merge attempt failed`,
-      `while holding catalogue locks`, and a job given up after losing its database session too many times.
+- [ ] **2. After deploying, sweep still paused:** the web service and both workers run the merge commit, and no old
+      instance is left; both workers are healthy; `check_catalogue_integrity` compared with the baseline line by line
+      (new, changed and disappeared entries all need an explanation).
+- [ ] **3. Then** re-enable `refresh_profiles` and staff concept work, and check that syncs finish.
+- [ ] **4. For the first three days, in the worker and web logs:** `merge committed` is the normal line. Look into
+      `merge attempt refused` (staff must resolve the two concepts it names), `merge attempt failed` (above all with
+      `MergeInvariantError`), `LockOrderError`, `while holding catalogue locks`, `lock error recorded`, and `given up`.
