@@ -197,6 +197,24 @@ def test_a_paypal_membership_that_is_over_blocks_nothing(client, settings, paypa
     assert membership(user) == ('backer', 'paypal', 'I-OLD')
 
 
+@pytest.mark.parametrize('why', ['it is still active and failing', 'the end date we showed is still to come'])
+def test_a_paypal_membership_is_not_called_over_too_early(client, settings, paypal, why):
+    user = ProfileFactory().user
+    paypal.has('I-NEW', began=-50)
+    deliver(client, settings, user, 'I-NEW', tier='patron')
+    paypal.subscriptions['I-NEW'].update(
+        status='ACTIVE', plan_id=PAYPAL_LADDER_PLANS['live']['patron']['monthly'],
+        billing_info={'last_payment': {'time': iso(-50)}, 'failed_payments_count': 3})
+    if why.startswith('the end date'):
+        paypal.subscriptions['I-NEW']['status'] = 'CANCELLED'
+        user.refresh_from_db()
+        SubscriptionService.mark_subscription_cancelling(user, timezone.now() + timedelta(days=3))
+    paypal.has('I-OLD', began=-60)
+
+    assert deliver(client, settings, user, 'I-OLD', transmission='tx-2') == 200
+    assert membership(user) == ('patron', 'paypal', 'I-NEW')
+
+
 # ── an ended membership stays ended ──────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize('status', ['CANCELLED', 'SUSPENDED', 'EXPIRED'])
@@ -338,15 +356,17 @@ def test_access_is_kept_when_the_current_paypal_membership_cannot_be_read(client
     assert membership(user) == ('patron', 'paypal', 'I-NOW')
 
 
-@pytest.mark.parametrize('undated', ['this one', 'the current one'])
+@pytest.mark.parametrize('undated', ['this one', 'the current one', 'no record of the current one'])
 def test_access_is_kept_when_there_is_no_date_to_compare(client, settings, paypal, undated):
     user = ProfileFactory().user
     on_stripe(user, 'canceled', began=-40)
     paypal.has('I-A', began=0)
     if undated == 'this one':
         paypal.subscriptions['I-A']['create_time'] = None
-    else:
+    elif undated == 'the current one':
         Subscription.objects.update(stripe_data={'status': 'canceled'})
+    else:
+        Subscription.objects.all().delete()
 
     assert deliver(client, settings, user, 'I-A') == 503
     assert membership(user) == ('patron', 'stripe', None)

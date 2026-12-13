@@ -333,8 +333,12 @@ class PayPalService:
             current = PayPalService._read_for_activation(user.paypal_subscription_id)
             if current is None:
                 return True   # PayPal has no such subscription, so there is nothing to displace
-            if judge_paypal(current, timezone.now()).answer == END:
-                return True   # its paid time is over, so it is no longer a membership
+            # Over means PayPal has STOPPED it and the paid time has run out. One that is active but failing is
+            # not judged here, and neither is one whose promised end date (the one we show) is still to come.
+            promised = user.paypal_cancel_at and user.paypal_cancel_at > timezone.now()
+            if (current.get('status') in PAYPAL_STOPPED and not promised
+                    and judge_paypal(current, timezone.now()).answer == END):
+                return True
             current_began = moment(current.get('create_time'))
         else:
             from djstripe.models import Subscription

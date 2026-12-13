@@ -81,7 +81,7 @@ General-purpose audit trail for all platform emails. Every email sent or suppres
 2. POST handler calls `PayPalService.create_subscription()`, which creates a subscription via `/v1/billing/subscriptions` with the user's `custom_id` set to their user ID.
 3. User is redirected to PayPal's approval URL.
 4. After approval, PayPal redirects to `/users/subscribe/success/?provider=paypal&subscription_id=...`. The view renders the welcome page, recovering the tier display-only from the subscription details (custom_id ownership check); activation stays asynchronous via webhook.
-5. PayPal fires `BILLING.SUBSCRIPTION.ACTIVATED`. The handler looks up the user by `custom_id` (since `paypal_subscription_id` is not yet stored), sets it on the user object, maps `plan_id` to tier, and delegates to `activate_subscription()`.
+5. PayPal fires `BILLING.SUBSCRIPTION.ACTIVATED`. The webhook first [confirms it is not stale](#a-late-paypal-activation). Then the handler looks up the user by `custom_id` (since `paypal_subscription_id` is not yet stored), sets it on the user object, maps `plan_id` to tier, and delegates to `activate_subscription()`.
 
 ### Donation Checkout Flow (Stripe)
 
@@ -284,7 +284,7 @@ with how things stand now before it gives access:
 | PayPal says the subscription is cancelled, suspended or expired | Ignored. It cannot bring an ended membership back |
 | The member has a live Stripe membership | Ignored. Checkout refuses PayPal while Stripe is live, so it is never a real switch |
 | The member has another membership that is still valid and began later | Ignored |
-| The other one began earlier, its paid time is over, or there is none | Gives access |
+| The other one began earlier, or has stopped and its paid time is over, or there is none | Gives access |
 | PayPal cannot be read, the state is an unexpected one, there is no date to compare, or the membership changed while we asked | 503, and nothing changes. PayPal sends it again, for up to three days |
 
 - **The subscription's own status is not enough.** An old PayPal subscription can still be active after its owner
