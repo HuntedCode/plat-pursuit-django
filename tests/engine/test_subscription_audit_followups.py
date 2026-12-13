@@ -72,8 +72,7 @@ def test_a_customer_the_mirror_does_not_know_is_never_cancelled(settings):
 
 def test_a_djstripe_subscriber_blocks_the_self_heal(settings):
     """The duplicate-customer guard: the event's customer maps to no user ROW, but djstripe
-    still links it to a live payer. Cancelling here would be the wrongful-cancellation bug
-    the audit's repoint exists to prevent."""
+    still links it to a live payer. Cancelling here would be the wrongful-cancellation bug."""
     settings.PAYMENT_SELF_HEAL_ENABLED = True
     profile = ProfileFactory(is_linked=True)
     Customer.objects.create(id='cus_sibling2', subscriber=profile.user)

@@ -418,7 +418,8 @@ class SubscriptionService:
         if original_tier and not user.subscription_provider and event_type != 'admin_manual':
             logger.warning(f"{provider} event {event_type} ignored for user {user.pk}: their premium was a gift")
             return
-        gifted_tier = user.gifted_tier or None
+        # Only somebody who HAS premium can return to a gift. With none, a mark left behind grants nothing.
+        gifted_tier = (original_tier and user.gifted_tier) or None
 
         user.premium_tier = gifted_tier
         user.subscription_provider = None
@@ -1549,18 +1550,18 @@ class SubscriptionService:
         - POSITIVE evidence only: the local Customer row must EXIST with subscriber NULL. Our
           checkout creates the row synchronously with subscriber set, and account deletion
           SET_NULLs it -- so exists-with-null is the deletion race's exact fingerprint. A row
-          with a subscriber is the duplicate-customer [MISMATCH] the audit repoints (a PAYING
+          with a subscriber is the duplicate-customer case the membership report lists (a PAYING
           member), and a MISSING row is a customer we know nothing about (dashboard-created,
           imported, a mirror gap) -- absence of knowledge is not proof of orphanhood, so both
-          cases log and leave it to the weekly sweep.
+          cases log and leave it to the membership report.
         The initial invoice is already paid in this race, so the log line carries
-        latest_invoice for a by-hand refund. The weekly audit's orphan sweep backstops any
-        failure here.
+        latest_invoice for a by-hand refund. `audit_subscription_status` lists a live
+        subscription with no member, so a failure here still comes to light.
         """
         if not getattr(settings, 'PAYMENT_SELF_HEAL_ENABLED', False):
             logger.warning(
                 f"Self-heal disabled: sub {event_data.get('id')} under unknown customer "
-                f"{customer_id} left for the weekly audit's orphan sweep")
+                f"{customer_id} left for the membership report to list")
             return
         if event_type not in ('customer.subscription.created', 'customer.subscription.updated'):
             return
@@ -1572,12 +1573,12 @@ class SubscriptionService:
         if known is None and not Customer.objects.filter(id=customer_id).exists():
             logger.error(
                 f"Sub {sub_id} under customer {customer_id} which the mirror does not know at "
-                f"all; NOT cancelling (no positive orphan evidence) -- weekly sweep will list it")
+                f"all; NOT cancelling (no positive orphan evidence) -- the membership report will list it")
             return
         if known is not None:
             logger.warning(
                 f"Sub {sub_id} under unknown customer {customer_id} has a djstripe subscriber; "
-                f"leaving it for the audit's repoint (duplicate-customer case, NOT an orphan)")
+                f"leaving it for the membership report (duplicate-customer case, NOT an orphan)")
             return
         try:
             stripe.Subscription.cancel(sub_id)
@@ -1587,5 +1588,5 @@ class SubscriptionService:
                 f"user no longer exists (account-deletion race); refund the invoice by hand")
         except Exception:
             logger.exception(
-                f"SELF-HEAL FAILED for orphaned Stripe sub {sub_id}; the weekly audit's orphan "
-                f"sweep will surface it for a hand-cancel")
+                f"SELF-HEAL FAILED for orphaned Stripe sub {sub_id}; the membership "
+                f"report will list it for a hand-cancel")

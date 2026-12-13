@@ -327,8 +327,8 @@ class PayPalService:
                         if not getattr(dj_settings, 'PAYMENT_SELF_HEAL_ENABLED', False):
                             logger.error(
                                 f"Self-heal disabled: PayPal sub {subscription_id} activated for "
-                                f"deleted user {custom_id}; cancel it BY HAND (no PayPal arm in "
-                                f"the audit sweep)")
+                                f"deleted user {custom_id}; cancel it BY HAND (the "
+                                f"membership report lists it until then)")
                             return
                         logger.error(
                             f"SELF-HEAL: PayPal sub {subscription_id} activated for deleted user "

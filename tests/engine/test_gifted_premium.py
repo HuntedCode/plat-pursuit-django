@@ -8,7 +8,9 @@ from io import StringIO
 from unittest.mock import patch
 
 import pytest
+from django.contrib import admin
 from django.core.management import call_command
+from django.test import RequestFactory
 from django.urls import reverse
 from django.utils import timezone
 from djstripe.models import Customer, Subscription
@@ -16,7 +18,7 @@ from djstripe.models import Customer, Subscription
 from core.models import EmailLog
 from notifications.models import Notification
 from tests.factories import ProfileFactory, UserFactory
-from users.models import SubscriptionPeriod
+from users.models import CustomUser, SubscriptionPeriod
 from users.services.paypal_service import PayPalService
 from users.services.subscription_service import SubscriptionService
 
@@ -162,6 +164,50 @@ def test_the_roles_follow_the_tier_they_end_up_on(settings, django_capture_on_co
 
 
 # ── staff can still end one, on purpose ──────────────────────────────────────────────────────────────────
+
+def test_a_mark_left_behind_gives_no_premium_back():
+    """Staff cleared the tier and forgot the mark. A late event for an old subscription must not undo that."""
+    user = gift(marked=True, stripe_customer_id='cus_a')
+    user.premium_tier = None
+    user.save()
+    user.profile.update_profile_premium(False)
+
+    SubscriptionService.deactivate_subscription(user, 'stripe', 'customer.subscription.deleted')
+
+    user.refresh_from_db()
+    user.profile.refresh_from_db()
+    assert user.premium_tier is None and user.profile.user_is_premium is False
+
+
+def save_in_admin(user, **changes):
+    """Through the real admin form class, so `changed_data` is Django's own."""
+    model_admin = admin.site._registry[CustomUser]
+    request = RequestFactory().post('/')
+    request.user = UserFactory(is_staff=True, is_superuser=True)
+    form_class = model_admin.get_form(request, user, fields=list(changes))
+    form = form_class(changes, instance=user)
+    assert form.is_valid(), form.errors
+    model_admin.save_model(request, form.save(commit=False), form, True)
+
+
+def test_premium_given_in_the_admin_reaches_the_pages_and_so_does_taking_it_away():
+    user = ProfileFactory().user
+    save_in_admin(user, premium_tier='backer', gifted_tier='backer')
+    still_has(user)
+    assert not SubscriptionPeriod.objects.filter(user=user).exists()
+
+    save_in_admin(user, premium_tier='', gifted_tier='')
+    user.profile.refresh_from_db()
+    assert user.profile.user_is_premium is False and user.profile.sync_tier == 'basic'
+
+
+def test_marking_an_existing_gift_in_the_admin_changes_nothing_else():
+    user = gift(marked=False)
+    with patch.object(SubscriptionService, 'reconcile_premium') as reconcile:
+        save_in_admin(user, premium_tier='backer', gifted_tier='backer')
+    assert not reconcile.called
+    still_has(user)
+
 
 def force_deactivate(client, user):
     client.force_login(UserFactory(is_staff=True))

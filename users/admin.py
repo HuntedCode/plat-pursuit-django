@@ -84,6 +84,13 @@ class CustomUserAdmin(UserAdmin):
     class Meta:
         model = CustomUser
 
+    def save_model(self, request, obj, form, change):
+        """The site reads premium from the profile, so a tier set or cleared here has to reach it too."""
+        super().save_model(request, obj, form, change)
+        if 'premium_tier' in form.changed_data:
+            from users.services.subscription_service import SubscriptionService
+            SubscriptionService.reconcile_premium(obj)
+
     def is_linked_to_profile(self, obj):
         return hasattr(obj, "profile") and obj.profile.is_linked
 

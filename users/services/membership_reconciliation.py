@@ -4,8 +4,9 @@ It looks in both directions: premium nobody pays for, and payments that give nob
 messages no member and cancels nothing. What to do about a finding is a person's decision.
 
 Two rules shape it:
-  - AN INCOMPLETE ANSWER IS NEVER A CLEAN ONE. Whatever could not be read is named in `Report.problems`, and the
-    members it affects are counted as not checked. They are never reported as fine, nor as unpaid.
+  - AN INCOMPLETE ANSWER IS NEVER A CLEAN ONE. Whatever could not be read is named in `Report.problems`. From
+    then on nobody is called unpaid: what is missing could be the very payment that covers them, through a
+    provider or a customer we have no record of. Anyone not shown to be paying is counted as not checked.
   - NOTHING PERSONAL COMES OUT. Findings carry our internal user id, a status and dates. Never an email, a name
     or a provider's id, because this output is mailed and logged.
 
@@ -15,6 +16,7 @@ is only compared with it, because that copy is what the webhook handlers read.
 import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Optional
 
 import stripe
@@ -26,12 +28,15 @@ from djstripe.models import Customer, Subscription
 from users.models import CustomUser
 from users.services.access_rule import (
     END, KEEP, PAYPAL_STOPPED, STRIPE_LIVE, STRIPE_NEVER_STARTED, STRIPE_STOPPED, UNKNOWN, Verdict,
-    best_verdict, judge_paypal, judge_stripe, moment,
+    best_verdict, judge_paypal, judge_stripe, moment, paypal_paid_through,
 )
 from users.services.paypal_service import PayPalService
 from users.services.subscription_service import SubscriptionService
 
 logger = logging.getLogger('users.services.reconciliation')
+
+#: The longest anybody can pay for at once. An older payment covers nothing, whatever plan it was for.
+LONGEST_CYCLE = timedelta(days=366)
 
 #: Findings a person should look at, in the order they are reported: (kind, heading).
 FINDINGS = [
@@ -88,7 +93,7 @@ class _Member:
     stripe: list = field(default_factory=list)      # Stripe subscriptions, as dicts
     paypal: list = field(default_factory=list)      # PayPal subscriptions, as dicts
     shared_link: bool = False                       # the same provider record points at somebody else too
-    unreachable: bool = False                       # something about this member could not be read
+    unreachable: bool = False                       # something that could concern them could not be read
 
 
 def require_live_mode():
@@ -107,7 +112,9 @@ def reconcile() -> Report:
     _report_flag_differences(report)
     _attach_stripe(members, report)
     _attach_paypal(members, report)
+    read_everything = report.complete
     for member in members.values():
+        member.unreachable = not read_everything
         _judge(member, report, now)
     order = {kind: n for n, (kind, _) in enumerate(FINDINGS)}
     report.findings.sort(key=lambda f: (order[f.kind], f.user_id or 0))
@@ -162,8 +169,6 @@ def _attach_stripe(members, report):
         subscriptions = _stripe_list(stripe.Subscription, status='all')
     except Exception as error:   # noqa: BLE001 - any failure means the same thing: not read
         _failed(report, 'Stripe subscriptions', error)
-        for member in members.values():
-            member.unreachable = member.unreachable or bool(member.customer_id) or member.provider == 'stripe'
         return
 
     test_mode = [s for s in subscriptions if s.get('livemode') is not True]
@@ -213,8 +218,6 @@ def _attach_paypal(members, report):
             if getattr(getattr(error, 'response', None), 'status_code', None) == 404:
                 continue   # an answer, not a failure: PayPal has no such subscription
             _failed(report, 'a PayPal subscription', error)
-            for member in owning:
-                member.unreachable = True
             continue
         for member in owning:
             member.paypal.append(stored[subscription_id])
@@ -224,8 +227,6 @@ def _attach_paypal(members, report):
         listed = {s['id']: s for s in PayPalService.list_subscriptions('ACTIVE', 'SUSPENDED')}
     except Exception as error:   # noqa: BLE001
         _failed(report, "PayPal's list of subscriptions", error)
-        for member in members.values():
-            member.unreachable = member.unreachable or (member.provider == 'paypal' and not member.paypal_id)
         return
 
     # PayPal does not document how its list is filtered by default, so it is tested against what we know.
@@ -262,15 +263,13 @@ def _member_named_by(subscription, members) -> Optional[_Member]:
 
 # ── The comparison ───────────────────────────────────────────────────────────────────────────────────────
 
-def _paid_invoices(member, subscription, report):
+def _paid_invoices(member, subscription, report, now):
     """This subscription's paid invoices, or None when they were not needed or could not be read."""
-    if subscription.get('status') not in STRIPE_STOPPED:
+    status = subscription.get('status')
+    if status != 'past_due' and status not in STRIPE_STOPPED:
         return None
-    if not member.premium:
-        # Only worth asking when the last billing period has not finished, so some of it may have been paid for.
-        end = moment(SubscriptionService.subscription_period_end(subscription))
-        if end is None or end <= timezone.now():
-            return None
+    if not member.premium and not _stripe_could_cover(subscription, now):
+        return None
     try:
         return _stripe_list(stripe.Invoice, subscription=subscription['id'], status='paid')
     except Exception as error:   # noqa: BLE001
@@ -288,11 +287,12 @@ def _judge(member, report, now):
         verdict = Verdict(UNKNOWN, 'shared_link')
     else:
         verdict = best_verdict([judge_paypal(s, now) for s in member.paypal]
-                               + [judge_stripe(s, None, now) for s in live_stripe])
+                               + [judge_stripe(s, _paid_invoices(member, s, report, now), now) for s in live_stripe])
         if verdict.answer != KEEP:
             # Only now is an ended subscription worth a request: somebody who is paying is already answered.
             verdict = best_verdict([judge_paypal(s, now) for s in member.paypal]
-                                   + [judge_stripe(s, _paid_invoices(member, s, report), now) for s in member.stripe])
+                                   + [judge_stripe(s, _paid_invoices(member, s, report, now), now)
+                                      for s in member.stripe])
     statuses = sorted({f"Stripe {s.get('status')}" for s in member.stripe}
                       | {f"PayPal {s.get('status')}" for s in member.paypal})
     detail = f"{', '.join(statuses) or 'no subscription'}; {_why(verdict)}"
@@ -303,10 +303,10 @@ def _judge(member, report, now):
         report.add('gift_without_premium', member.id, detail)
 
     if not member.premium:
-        _judge_without_premium(member, verdict, detail, report)
+        _judge_without_premium(member, verdict, detail, report, now)
         return
     report.counts['premium'] += 1
-    if member.gifted:
+    if member.gifted and not member.provider:
         report.counts['gifts'] += 1
     elif verdict.answer == KEEP:
         report.counts[verdict.reason] += 1
@@ -320,19 +320,35 @@ def _judge(member, report, now):
         report.add('unknown', member.id, detail)
 
 
-def _judge_without_premium(member, verdict, detail, report):
+def _judge_without_premium(member, verdict, detail, report, now):
+    """`not_checked` counts premium members only, so here a failed read is just the report being INCOMPLETE."""
     if verdict.answer == KEEP:
         report.add('paid_without_premium', member.id, detail)
-    elif member.unreachable:
-        report.counts['not_checked'] += 1
-    elif verdict.answer == UNKNOWN and not _all_over(member):
+    elif verdict.answer == UNKNOWN and not member.unreachable and not _all_over(member, now):
         report.add('unknown', member.id, detail)
 
 
-def _all_over(member) -> bool:
-    """Nothing here can still be collecting, so without premium there is no question left to ask."""
-    return (all(s.get('status') in STRIPE_STOPPED for s in member.stripe)
-            and all(s.get('status') in PAYPAL_STOPPED for s in member.paypal))
+def _all_over(member, now) -> bool:
+    """Nothing is still collecting and no paid time can be left, so without premium there is nothing to ask."""
+    return (all(s.get('status') in STRIPE_STOPPED and not _stripe_could_cover(s, now) for s in member.stripe)
+            and all(s.get('status') in PAYPAL_STOPPED and not _paypal_could_cover(s, now) for s in member.paypal))
+
+
+def _stripe_could_cover(subscription, now) -> bool:
+    """The billing period never ends before the paid time does, so once it is over there is no need to ask."""
+    end = moment(SubscriptionService.subscription_period_end(subscription))
+    return end is None or end > now
+
+
+def _paypal_could_cover(subscription, now) -> bool:
+    paid_through = paypal_paid_through(subscription)
+    if paid_through is not None:
+        return paid_through > now
+    last_payment = (subscription.get('billing_info') or {}).get('last_payment')
+    if not last_payment:
+        return False
+    paid_at = moment(last_payment.get('time'))
+    return paid_at is None or now - paid_at <= LONGEST_CYCLE
 
 
 def _report_links(member, live_stripe, live_paypal, report):

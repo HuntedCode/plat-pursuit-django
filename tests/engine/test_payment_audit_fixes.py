@@ -211,6 +211,26 @@ def test_a_paypal_claim_whose_reply_was_lost_is_still_processed(client):
         assert _paypal_delivery(client) == (200, 0)
 
 
+def test_a_claim_left_by_a_refused_paypal_delivery_does_not_lose_the_event(client):
+    """Redis took the claim, then its reply AND the read-back were lost, so the event was refused unhandled. The
+    claim is still there when PayPal tries again, and must not make the retry look like a duplicate."""
+    cache.clear()
+    really_add = cache.add
+    lifetimes = []
+
+    def add_but_lose_the_reply(key, value, timeout):
+        lifetimes.append(timeout)
+        really_add(key, value, timeout=timeout)
+
+    with patch.object(cache, 'add', side_effect=add_but_lose_the_reply), patch.object(cache, 'get', return_value=None):
+        assert _paypal_delivery(client) == (503, 0)
+
+    assert _paypal_delivery(client) == (503, 0), 'the leftover claim proves nothing, so ask again'
+    assert lifetimes == [60], 'and it has to be gone long before PayPal gives up'
+    cache.delete('paypal_webhook:tx-503')     # its minute is over
+    assert _paypal_delivery(client) == (200, 1)
+
+
 # ------------------------------------------------------------------ cross-provider clobbers ----
 
 def test_a_stale_stripe_event_cannot_end_a_paypal_subscribers_premium():

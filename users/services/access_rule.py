@@ -107,15 +107,15 @@ def _covered_until(paid_through: Optional[datetime], now: datetime) -> Verdict:
 
 
 def judge_stripe(subscription: dict, paid_invoices: Optional[Iterable[dict]], now: datetime) -> Verdict:
-    """`paid_invoices` is only needed once Stripe has stopped collecting. None means they were not read."""
+    """`paid_invoices` is not needed for a member who is paying. None means they were not read."""
     status = subscription.get('status')
     if status in ('active', 'trialing'):
         if subscription.get('pause_collection'):
             return Verdict(UNKNOWN, 'collection_paused')
         return Verdict(KEEP, 'paying')
     if status == 'past_due':
-        items = (subscription.get('items') or {}).get('data') or [{}]
-        since = moment(items[0].get('current_period_start'))
+        # Dated by what was paid. The billing period has already moved on to the one that is not paid for.
+        since = stripe_paid_through(paid_invoices)
         long = since is not None and now - since > STRIPE_RETRY_LONG
         return Verdict(KEEP, 'retrying_for_long' if long else 'payment_retrying', since)
     if status in STRIPE_STOPPED:
@@ -156,7 +156,7 @@ def _paypal_is_failing(subscription: dict) -> bool:
         if float((info.get('outstanding_balance') or {}).get('value') or 0) > 0:
             return True
     except (TypeError, ValueError):
-        return True
+        pass   # An amount we cannot read is no proof of a failure, and only a proven failure can lead to END.
     # PayPal may keep showing an old failure after a later success, so only a newer one counts.
     failed_at = moment((info.get('last_failed_payment') or {}).get('time'))
     paid_at = moment((info.get('last_payment') or {}).get('time'))

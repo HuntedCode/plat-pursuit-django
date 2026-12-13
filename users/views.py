@@ -176,7 +176,7 @@ class SettingsView(LoginRequiredMixin, View):
         processors write our identifiers only from the webhook) -- but the activation
         webhooks now SELF-HEAL that case, cancelling at the processor when they resolve to
         no user (see _self_heal_orphaned_stripe_sub and the PayPal ACTIVATED branch; both
-        behind PAYMENT_SELF_HEAL_ENABLED, backstopped by the weekly audit's orphan sweep).
+        behind PAYMENT_SELF_HEAL_ENABLED, backstopped by the membership report).
         """
         if membership.state in ('active', 'past_due'):
             return True
@@ -1171,20 +1171,23 @@ def paypal_webhook(request):
     if transmission_id:
         cache_key = f'paypal_webhook:{transmission_id}'
         # cache.add is an atomic set-if-absent, so two concurrent redeliveries cannot both pass
-        # the way the old get-then-set pair could. 7 day TTL.
+        # the way the old get-then-set pair could.
         claim = uuid.uuid4().hex
-        if not cache.add(cache_key, claim, timeout=60 * 60 * 24 * 7):
+        if not cache.add(cache_key, claim, timeout=60):
             # A failed add has TWO meanings. Our cache swallows connection errors, so with Redis away it looks
             # exactly like a duplicate, and answering 200 would tell PayPal never to send the event again.
-            # Read the key back to tell them apart. Nobody's claim: ask PayPal to retry, which it does for up
-            # to three days. Our own claim: Redis took it but the reply was lost, so carry on.
+            # So read the key back. True: a delivery went on to be handled, and this is a duplicate. Our own
+            # claim: Redis took it but the reply was lost, so carry on. Anything else proves nothing, so ask
+            # PayPal to retry, which it does for up to three days. The claim is short for that reason: one
+            # that was refused here is gone before long, and the retry is not taken for a duplicate of it.
             holder = cache.get(cache_key)
-            if holder is None:
-                logger.error("PayPal webhook: duplicate check unavailable, asking PayPal to send it again")
-                return HttpResponse(status=503)
-            if holder != claim:
+            if holder is True:
                 logger.info(f"PayPal webhook duplicate skipped: {transmission_id}")
                 return HttpResponse(status=200)
+            if holder != claim:
+                logger.error("PayPal webhook: duplicate check unavailable, asking PayPal to send it again")
+                return HttpResponse(status=503)
+        cache.set(cache_key, True, timeout=60 * 60 * 24 * 7)
 
     event_type = event_data.get('event_type', '')
     resource = event_data.get('resource', {})

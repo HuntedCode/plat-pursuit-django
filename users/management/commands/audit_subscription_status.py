@@ -85,6 +85,6 @@ class Command(BaseCommand):
         try:
             send_mail(f'PlatPursuit membership report: {topline}', text, None, [recipient], fail_silently=False)
             self.stdout.write('Report mailed.')
-        except Exception:
-            logger.exception('Failed to mail the membership report')
+        except Exception as error:   # noqa: BLE001 - the text of a mail error quotes the address
+            logger.error('Failed to mail the membership report: %s', type(error).__name__)
             self.stdout.write(self.style.ERROR('The report could not be mailed (see logs).'))

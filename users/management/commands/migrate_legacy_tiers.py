@@ -52,8 +52,7 @@ and the `premium_months` milestone survive intact. `Profile.display_mark` does n
 single user either: `worn_supporter_level` already collapsed the legacy slugs onto their ladder
 level, so every name on the site renders identically before and after.
 
-VERIFY, NEVER NARRATE. Both arms confirm the tier actually landed before printing success, the lesson
-`audit_subscription_status._repoint` already encodes: after a Stripe modify the money has already
+VERIFY, NEVER NARRATE. Both arms confirm the tier actually landed before printing success: after a Stripe modify the money has already
 moved, so a green line the operator's eye slides past is the worst possible outcome.
 
 RE-RUNNABLE, INCLUDING AFTER A CRASH. The dangerous window is between the Stripe modify returning and
@@ -430,8 +429,7 @@ class Command(BaseCommand):
 
         user.refresh_from_db(fields=['premium_tier'])
         if user.premium_tier != target_slug:
-            # VERIFY THE OUTCOME INSTEAD OF NARRATING THE INTENT, the lesson
-            # `audit_subscription_status._repoint` already encodes. The money has moved by this
+            # VERIFY THE OUTCOME INSTEAD OF NARRATING THE INTENT. The money has moved by this
             # point, so a green line the operator's eye slides past is the worst possible outcome.
             logger.error(
                 'migrate_legacy_tiers: %s expected %s after write, got %r',

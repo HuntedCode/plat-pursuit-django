@@ -395,7 +395,7 @@ stored `None` from a miss and would re-query on every render.
 | Key Pattern | TTL | Purpose |
 |-------------|-----|---------|
 | `paypal_access_token:{PAYPAL_MODE}` | ~8h (`min(expires_in - 300, 28800)`) | PayPal OAuth access token |
-| `paypal_webhook:{transmission_id}` | 604800s (7d) | Webhook idempotency key. Holds a value unique to the delivery that claimed it, so a failed claim can be told from a duplicate |
+| `paypal_webhook:{transmission_id}` | 60s, then 604800s (7d) | Webhook idempotency key. First a value unique to the delivery that claimed it, then `True` once that delivery goes on to be handled. Only `True` means duplicate |
 | `paypal:sub:{PAYPAL_MODE}:{subscription_id}` | 8h (60s failure marker) | Membership-page subscription snapshot (status / next billing / plan id); busted by every PayPal subscription webhook and by the user's own cancel |
 
 **Files**: `users/services/paypal_service.py`, `users/views.py`

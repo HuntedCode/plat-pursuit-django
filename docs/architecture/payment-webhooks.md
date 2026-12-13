@@ -268,7 +268,7 @@ PayPal OAuth2 tokens are cached in Redis for 8 hours (tokens are valid for ~9 ho
 
 PayPal guarantees at-least-once delivery. The `paypal_webhook()` handler deduplicates by caching `transmission_id` in Redis with a 7-day TTL.
 
-**A failed `cache.add` has two meanings.** Our cache ignores connection errors, so with Redis away it looks the same as a duplicate. The handler therefore stores a value of its own and reads the key back: somebody else's value is a duplicate (200), nothing there means the check could not be made (503, and PayPal retries for up to three days).
+**A failed `cache.add` has two meanings.** Our cache ignores connection errors, so with Redis away it looks the same as a duplicate. The handler therefore stores a value of its own and reads the key back: `True` means an earlier delivery went on to be handled, so this is a duplicate (200). Its own value means only Redis's reply was lost, so it carries on. Anything else proves nothing (503, and PayPal retries for up to three days). The value lasts one minute and becomes `True` for seven days just before the event is handled, so a delivery that was refused cannot make its own retry look like a duplicate.
 
 Stripe webhooks rely on djstripe's built-in event deduplication (`DJStripeEvent.process()`).
 
@@ -278,7 +278,7 @@ All Discord API calls (role assignment/removal) are wrapped in `transaction.on_c
 
 ### PayPal CANCELLED 30-Day Fallback
 
-If the `BILLING.SUBSCRIPTION.CANCELLED` event arrives without a `next_billing_time` (which can happen for certain PayPal edge cases), the handler sets a 30-day fallback expiry. Without this safety net, the user would remain premium indefinitely if the `EXPIRED` webhook never arrives.
+If the `BILLING.SUBSCRIPTION.CANCELLED` event arrives without a `next_billing_time` (which can happen for certain PayPal edge cases), the handler sets a 30-day fallback expiry. It is a guess. The membership page and the resubscribe check read it, but it never ends premium: only the `EXPIRED` event does. If that never arrives, the membership report lists the member.
 
 ### Gifted Premium
 
@@ -286,11 +286,13 @@ Premium with no `subscription_provider` was given by us. **No provider event can
 `deactivate_subscription()` refuses, whoever calls it.
 
 - **To give premium:** in the admin, set *Premium tier* and *Gifted tier* to the same tier, and leave the provider
-  empty.
+  empty. Saving updates the profile flag that the pages read.
+- **When repairing a paying member by hand, set the provider too.** Premium without a provider counts as a gift, so
+  the next payment event would record it as one and they would keep premium after they stop paying.
 - **If that member also pays**, the paid tier is used while they pay. When it ends they return to the gifted tier
   and are not told that their membership ended.
 - **An unmarked gift is just as safe.** If its owner starts paying, the gift is recorded at that moment.
-- **To end a gift:** clear *Gifted tier* first. The staff "force deactivate" action refuses until then.
+- **To end a gift:** clear *Gifted tier* and *Premium tier*. The staff "force deactivate" action refuses while the mark is set.
 - **A gift earns no tenure.** It opens no `SubscriptionPeriod`.
 
 ### The Access Rule
@@ -309,8 +311,11 @@ Premium with no `subscription_provider` was given by us. **No provider event can
 
 - It asks Stripe and PayPal directly. The local dj-stripe copy is compared with Stripe, never believed.
 - It names members by internal user id only. No emails, names or provider ids, because it is mailed and logged.
-- **INCOMPLETE** means something could not be read. Those members are counted as not checked, and the command exits
-  with an error. Do not act on an incomplete report.
+- **INCOMPLETE** means something could not be read, and the command exits with an error. Nobody is called unpaid in
+  an incomplete report, because what is missing could be the payment that covers them. Anyone not shown to be paying
+  is counted as not checked. Do not act on it.
+- **Gifts** counts members we gave premium, including gifts recorded automatically. If it is higher than the number
+  you gave, look at who is marked in the admin.
 - PayPal does not document how its subscription list is filtered. The report checks the list against the
   subscriptions we know, and calls itself incomplete if any are missing.
 - A member who joins or cancels during the run can appear as a mismatch. Run it again before acting.

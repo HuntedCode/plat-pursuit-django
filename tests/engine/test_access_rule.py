@@ -99,11 +99,15 @@ def test_invoices_that_were_not_read_never_end_access():
     assert judge_stripe({'status': 'canceled'}, None, NOW) == Verdict(UNKNOWN, 'no_paid_date')
 
 
-@pytest.mark.parametrize('since,reason', [(-5, 'payment_retrying'), (-31, 'retrying_for_long')])
-def test_a_retrying_payment_keeps_access_and_a_long_one_is_pointed_out(since, reason):
-    subscription = {'status': 'past_due', 'items': {'data': [{'current_period_start': int(days(since).timestamp())}]}}
-    verdict = judge_stripe(subscription, None, NOW)
-    assert (verdict.answer, verdict.reason) == (KEEP, reason)
+@pytest.mark.parametrize('paid,reason', [(-5, 'payment_retrying'), (-31, 'retrying_for_long')])
+def test_a_retrying_payment_keeps_access_and_a_long_one_is_pointed_out(paid, reason):
+    """The billing period says nothing here: it moves on with every renewal that fails."""
+    subscription = {'status': 'past_due', 'items': {'data': [{'current_period_start': int(days(-1).timestamp())}]}}
+    assert judge_stripe(subscription, [invoice(line(days(paid)))], NOW) == Verdict(KEEP, reason, days(paid))
+
+
+def test_a_retrying_payment_keeps_access_when_the_invoices_were_not_read():
+    assert judge_stripe({'status': 'past_due'}, None, NOW) == Verdict(KEEP, 'payment_retrying')
 
 
 @pytest.mark.parametrize('subscription', [
@@ -179,7 +183,6 @@ def test_a_stopped_subscription_with_no_date_is_unknown():
 FAILING = [
     {'failed_payments_count': 1},
     {'outstanding_balance': {'value': '3.99'}},
-    {'outstanding_balance': {'value': 'not a number'}},
     {'last_failed_payment': {'time': iso(days(-1))}},
 ]
 
@@ -192,6 +195,12 @@ def test_a_failing_payment_keeps_access_until_the_window_closes(failure):
     assert verdict.until == paypal_paid_through(paypal(paid=paid)) + PAYPAL_RECOVERY_WINDOW
 
     assert judge_paypal(paypal(paid=NOW - timedelta(days=50), **failure), NOW).reason == 'recovery_window_over'
+
+
+@pytest.mark.parametrize('value', ['not a number', [], {}])
+def test_an_amount_that_cannot_be_read_is_no_proof_of_a_failure(value):
+    verdict = judge_paypal(paypal(paid=-50, outstanding_balance={'value': value}), NOW)
+    assert (verdict.answer, verdict.reason) == (UNKNOWN, 'active_but_paid_time_over')
 
 
 def test_another_failure_does_not_restart_the_window():

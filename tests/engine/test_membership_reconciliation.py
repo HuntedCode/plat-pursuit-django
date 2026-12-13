@@ -221,9 +221,9 @@ def test_paid_time_left_on_one_subscription_outweighs_another_that_ran_out(provi
 def test_a_retry_that_has_gone_on_for_long_is_pointed_out(providers):
     user = member('stripe', stripe_customer_id='cus_a')
     copy_of('sub_a', 'cus_a', 'past_due')
-    providers.stripe('sub_a', 'cus_a', 'past_due', period_end=-5)
+    providers.stripe('sub_a', 'cus_a', 'past_due', period_end=20, paid_until=-40)
 
-    assert kinds(report(), user) == ['retrying_for_long']
+    assert kinds(report(), user) == ['retrying_for_long'], 'the billing period alone looks only ten days old'
 
 
 # ── paid for, and does it give premium? ──────────────────────────────────────────────────────────────────
@@ -261,10 +261,24 @@ def test_former_members_are_no_news_and_cost_nothing(providers):
     assert result.findings == [] and providers.invoice_requests == []
 
 
-def test_an_active_payment_we_cannot_date_is_reported_even_without_premium(providers):
+@pytest.mark.parametrize('status,paid,expected', [
+    ('ACTIVE', -10, ['unknown']), ('SUSPENDED', -10, ['unknown']), ('CANCELLED', -300, ['unknown']),
+    ('CANCELLED', -400, []),
+])
+def test_a_payment_we_cannot_date_is_reported_even_without_premium(providers, status, paid, expected):
+    """An unknown plan could be yearly, so a payment stops mattering only when no plan could still cover it."""
     user = member(tier=None, paypal_subscription_id='I-A')
-    providers.paypal_sub('I-A')
+    providers.paypal_sub('I-A', status, paid=paid)
     providers.paypal['I-A']['plan_id'] = 'P-UNHEARD-OF'
+
+    assert kinds(report(), user) == expected
+
+
+def test_an_invoice_that_was_cut_short_is_reported_even_without_premium(providers):
+    user = member(tier=None, stripe_customer_id='cus_a')
+    copy_of('sub_a', 'cus_a', 'canceled')
+    providers.stripe('sub_a', 'cus_a', 'canceled', period_end=9, paid_until=9)
+    providers.invoices['sub_a'][0]['lines']['has_more'] = True
 
     assert kinds(report(), user) == ['unknown']
 
@@ -376,6 +390,16 @@ def test_a_marked_gift_is_counted_and_never_questioned(providers):
     assert result.findings == [] and result.counts['gifts'] == 2
 
 
+def test_a_gifted_member_whose_higher_paid_tier_ran_out_is_reported(providers):
+    user = member('stripe', tier='patron', gifted_tier='backer', stripe_customer_id='cus_a')
+    copy_of('sub_a', 'cus_a', 'canceled')
+    providers.stripe('sub_a', 'cus_a', 'canceled', paid_until=-14)
+
+    result = report()
+
+    assert kinds(result, user) == ['no_longer_paid'] and result.counts['gifts'] == 0
+
+
 def test_an_unmarked_gift_is_unclassified_even_with_an_old_ended_subscription(providers):
     plain = member()
     once_paid = member(stripe_customer_id='cus_a')
@@ -443,6 +467,48 @@ def test_unreadable_invoices_are_incomplete_and_accuse_nobody(providers):
     result = report()
 
     assert not result.complete and result.findings == [] and result.counts['not_checked'] == 1
+
+
+AWAY = requests.ConnectionError('payer@example.com')
+
+
+def paypal_list_is_away(providers):
+    providers.listed = AWAY
+
+
+def paypal_list_is_partial(providers):
+    providers.listed = [{'id': 'I-OTHER', 'status': 'ACTIVE'}]
+
+
+def the_unlinked_one_times_out(providers):
+    providers.paypal_sub('I-NEW', custom_id='1')
+    providers.listed = [{'id': pk, 'status': 'ACTIVE'} for pk in ('I-OTHER', 'I-NEW')]
+    providers.paypal['I-NEW'] = AWAY
+
+
+def stripe_is_away(providers):
+    providers.subscriptions = stripe.APIConnectionError('no')
+
+
+@pytest.mark.parametrize('trouble', [paypal_list_is_away, paypal_list_is_partial, the_unlinked_one_times_out,
+                                     stripe_is_away])
+def test_with_any_part_missing_nobody_is_called_unpaid(providers, trouble):
+    """What could be read says this member's paid time is over. What could not be read may be the payment that
+    covers them, through a link we do not have."""
+    member('paypal', paypal_subscription_id='I-OLD')
+    providers.paypal_sub('I-OLD', 'CANCELLED', paid=-90)
+    member('paypal', paypal_subscription_id='I-OTHER')
+    providers.paypal_sub('I-OTHER')
+    assert kinds(report()) == ['no_longer_paid'], 'with everything read, it is said plainly'
+    if trouble is paypal_list_is_partial:
+        member('paypal', paypal_subscription_id='I-LEFT-OUT')
+        providers.paypal_sub('I-LEFT-OUT')
+
+    trouble(providers)
+    result = report()
+
+    assert not result.complete and result.findings == []
+    assert result.counts['not_checked'] == 1
 
 
 def test_a_paypal_list_that_leaves_out_somebody_we_know_is_incomplete(providers):
@@ -546,9 +612,11 @@ def test_no_mail_when_asked_or_when_there_is_nobody_to_send_it_to(providers, set
     assert mailoutbox == []
 
 
-def test_a_mail_failure_never_hides_the_report(providers):
-    with patch('users.management.commands.audit_subscription_status.send_mail', side_effect=OSError('smtp down')):
+def test_a_mail_failure_never_hides_the_report(providers, caplog):
+    with patch('users.management.commands.audit_subscription_status.send_mail',
+               side_effect=OSError('refused: ops@example.com')):
         out, error = run()
+    assert 'ops@example.com' not in caplog.text
     assert error is None and 'Premium accounts: 0' in out and 'could not be mailed' in out
 
 
