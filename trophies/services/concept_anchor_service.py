@@ -877,7 +877,7 @@ def anchor_concept_to_canonical(source_concept, canonical_igdb_id, *, user=None)
                 flagged_count += 1
                 result['flagged_games'].append((game, flag_reasons))
             else:
-                game.add_concept(target, force=True)
+                game.add_concept(target, force=True, source='admin')
                 moved_count += 1
                 anchored_a_game = True
                 if reference_game is None:
@@ -901,7 +901,7 @@ def anchor_concept_to_canonical(source_concept, canonical_igdb_id, *, user=None)
                 f'survived add_concept cascade with 0 games — running '
                 f'defensive absorb + delete.'
             )
-            target.merge_in(refreshed_source)
+            target.merge_in(refreshed_source, source='admin')
 
         result['moved_count'] = moved_count
         result['flagged_count'] = flagged_count
@@ -1091,7 +1091,7 @@ def anchor_game_to_canonical(game, canonical_igdb_id, *, user=None, raw_data=Non
             result['flagged'] = True
             result['flag_reasons'] = flag_reasons
         else:
-            game.add_concept(target, force=True)
+            game.add_concept(target, force=True, source='admin')
             target.anchor_migration_completed_at = timezone.now()
             target.save(update_fields=['anchor_migration_completed_at'])
             result['moved'] = True
@@ -1111,7 +1111,7 @@ def anchor_game_to_canonical(game, canonical_igdb_id, *, user=None, raw_data=Non
                     f'survived per-game move with 0 games — running defensive '
                     f'absorb + delete.'
                 )
-                target.merge_in(refreshed_source)
+                target.merge_in(refreshed_source, source='admin')
 
         result['ok'] = True
         return result

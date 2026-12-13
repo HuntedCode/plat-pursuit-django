@@ -314,35 +314,6 @@ def test_a_delete_that_matches_nothing_is_not_an_error():
 # --- exemptions --------------------------------------------------------------------------------------------------
 
 
-def test_the_merge_exemption_deletes_an_absorbed_concept():
-    survivor, doomed = ConceptFactory(), ConceptFactory()
-    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
-    assert not Concept.objects.filter(pk=doomed.pk).exists()
-
-
-@pytest.mark.parametrize('reason', [Exemption.MERGE_IN, Exemption.CLEANUP_MERGE])
-def test_the_merge_exemptions_refuse_a_concept_with_games(reason):
-    survivor, doomed = ConceptFactory(), ConceptFactory()
-    GameFactory(concept=doomed)
-
-    with pytest.raises(DeletionRefused) as refused:
-        exempt_delete(doomed, reason, survivor=survivor)
-    assert refused.value.blockers == {'trophies.Game.concept': 1}
-    assert Concept.objects.filter(pk=doomed.pk).exists()
-
-
-@pytest.mark.parametrize('reason', [Exemption.MERGE_IN, Exemption.CLEANUP_MERGE])
-def test_the_merge_exemptions_refuse_without_a_real_survivor(reason):
-    doomed = ConceptFactory()
-    gone = ConceptFactory()
-    guarded_delete(gone)
-
-    for survivor in (None, doomed, gone):
-        with pytest.raises(DeletionRefused):
-            exempt_delete(doomed, reason, survivor=survivor)
-    assert Concept.objects.filter(pk=doomed.pk).exists()
-
-
 def test_the_demo_exemption_takes_only_demo_concepts():
     demo, real = ConceptFactory(concept_id='DEMO_0001'), ConceptFactory()
 
@@ -377,15 +348,19 @@ def _calls(name):
 def test_only_the_named_sites_use_the_exemptions():
     """The exemptions are a closed set, each used by one caller. A new caller is a new decision. (Matched on the
     called name, so an aliased import would get past it; review catches that, this catches the ordinary case.)"""
-    assert _calls('exempt_delete') == {
-        'trophies/models.py',                                          # merge_in (MERGE_IN)
-        'trophies/management/commands/cleanup_empty_concepts.py',     # CLEANUP_MERGE
-        'trophies/management/commands/seed_career_demo.py',           # DEMO
+    assert _calls('exempt_delete') == {'trophies/management/commands/seed_career_demo.py'}
+
+
+def test_only_the_guarded_routes_issue_delete_tokens():
+    """The guarded and exempt deletes, and the merge, which deletes the concept it emptied and checked."""
+    assert _calls('deletion_allowed') == {
+        'trophies/services/concept_merge.py', 'trophies/services/checked_merge.py',
     }
 
 
-def test_only_concept_merge_issues_delete_tokens():
-    assert _calls('deletion_allowed') == {'trophies/services/concept_merge.py'}
+def test_only_the_checked_merge_absorbs():
+    """`absorb` moves rows and trusts its caller to have locked them, resolved collisions and check the result."""
+    assert _calls('absorb') == {'trophies/services/checked_merge.py'}
 
 
 # --- the admin -------------------------------------------------------------------------------------------------
@@ -494,13 +469,13 @@ def test_cleanup_keeps_a_concept_that_gained_a_game_since_the_scan(monkeypatch, 
     target, doomed = ConceptFactory(concept_id='1002'), ConceptFactory(concept_id='PP_10')
     rating = UserConceptRatingFactory(concept=doomed)
     _cleanup_target(monkeypatch, doomed, target)
-    real_select = Concept.objects.select_for_update
+    real_merge = Concept.merge_in
 
-    def attach_then_lock(*args, **kwargs):
+    def attach_then_merge(self, other, **kwargs):
         GameFactory(concept=doomed)
-        return real_select(*args, **kwargs)
+        return real_merge(self, other, **kwargs)
 
-    monkeypatch.setattr(cleanup_empty_concepts.Concept.objects, 'select_for_update', attach_then_lock)
+    monkeypatch.setattr(cleanup_empty_concepts.Concept, 'merge_in', attach_then_merge)
     call_command('cleanup_empty_concepts', '--concept-id', 'PP_10')
 
     assert Concept.objects.filter(pk=doomed.pk).exists()
@@ -510,17 +485,18 @@ def test_cleanup_keeps_a_concept_that_gained_a_game_since_the_scan(monkeypatch, 
     assert 'kept 1' in out and 'errors 0' in out
 
 
-def test_merge_in_of_a_concept_a_concurrent_merge_already_deleted_does_not_raise(monkeypatch):
-    survivor, doomed = ConceptFactory(), ConceptFactory()
-    real_absorb = Concept.absorb
+def test_cleanup_keeps_and_reports_a_concept_whose_content_cannot_be_combined(monkeypatch, capsys):
+    target, doomed = ConceptFactory(concept_id='1003'), ConceptFactory(concept_id='PP_11')
+    profile = ProfileFactory()
+    for concept in (target, doomed):
+        UserConceptRatingFactory(concept=concept, profile=profile, blurb=f'Take on {concept.concept_id}')
+    _cleanup_target(monkeypatch, doomed, target)
 
-    def absorb_then_lose_the_race(self, other):
-        real_absorb(self, other)
-        guarded_delete(Concept.objects.get(pk=other.pk))
+    call_command('cleanup_empty_concepts', '--concept-id', 'PP_11')
 
-    monkeypatch.setattr(Concept, 'absorb', absorb_then_lose_the_race)
-
-    assert survivor.merge_in(doomed) is False
+    assert UserConceptRating.objects.filter(profile=profile).count() == 2
+    out = capsys.readouterr().out
+    assert 'kept 1' in out and 'errors 0' in out and 'trophies.UserConceptRating' in out
 
 
 def test_a_guarded_queryset_refuses_what_django_refuses():
@@ -528,27 +504,6 @@ def test_a_guarded_queryset_refuses_what_django_refuses():
         Concept.objects.values('pk').delete()
     with pytest.raises(TypeError):
         Concept.objects.all()[:1].delete()
-
-
-def _exemption_uses():
-    """`(file, Exemption member)` for every `exempt_delete(..., Exemption.X, ...)` call in app code."""
-    from tests.engine._tree import source_files
-
-    found = set()
-    for path, rel in source_files('*.py', skip_dirs=('tests', 'migrations')):
-        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
-            if isinstance(node, ast.Call) and getattr(node.func, 'id', getattr(node.func, 'attr', None)) \
-                    == 'exempt_delete' and len(node.args) >= 2:
-                found.add((rel, ast.unparse(node.args[1])))
-    return found
-
-
-def test_each_exemption_is_used_by_its_own_caller_only():
-    assert _exemption_uses() == {
-        ('trophies/models.py', 'Exemption.MERGE_IN'),
-        ('trophies/management/commands/cleanup_empty_concepts.py', 'Exemption.CLEANUP_MERGE'),
-        ('trophies/management/commands/seed_career_demo.py', 'Exemption.DEMO'),
-    }
 
 
 def test_nothing_deletes_around_the_guarded_queryset():

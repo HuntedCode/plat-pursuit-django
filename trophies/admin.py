@@ -540,7 +540,7 @@ class GameAdmin(admin.ModelAdmin):
             cache.delete(f"game:imageurls:{obj.np_communication_id}")
             # Absorb orphaned old concept into the new one
             if old_concept and old_concept.games.count() == 0:
-                new_concept.merge_in(old_concept)
+                new_concept.merge_in(old_concept, source='admin')
                 from trophies.services.comment_service import CommentService
                 from trophies.services.rating_service import RatingService
                 CommentService.invalidate_cache(new_concept)
@@ -4182,7 +4182,7 @@ class ConceptJoinReviewAdmin(admin.ModelAdmin):
                 if trophy_flags:
                     raise _TrophyMismatchSkip(trophy_flags)
 
-            review.game.add_concept(target, force=True)
+            review.game.add_concept(target, force=True, source='admin')
 
             target.anchor_migration_completed_at = timezone.now()
             target.save(update_fields=['anchor_migration_completed_at'])
@@ -4378,7 +4378,7 @@ class ConceptJoinReviewAdmin(admin.ModelAdmin):
             target.anchor_migration_completed_at = timezone.now()
             target.save(update_fields=['anchor_migration_completed_at'])
 
-            review.game.add_concept(target, force=True)
+            review.game.add_concept(target, force=True, source='admin')
 
             review.status = 'approved'
             review.resolved_at = timezone.now()
@@ -4406,7 +4406,7 @@ class ConceptJoinReviewAdmin(admin.ModelAdmin):
                     sibling_flags = set(sibling_review.flag_reasons or [])
                     if not (sibling_flags & self._SEPARATE_CONCEPT_TROPHY_FLAGS):
                         continue
-                    sibling_review.game.add_concept(target, force=True)
+                    sibling_review.game.add_concept(target, force=True, source='admin')
                     sibling_review.status = 'approved'
                     sibling_review.resolved_at = timezone.now()
                     sibling_review.resolved_by = user

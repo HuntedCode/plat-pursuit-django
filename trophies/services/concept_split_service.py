@@ -154,7 +154,7 @@ def split_compilation(*, concept, user=None):
             child = Concept.create_default_concept(game)
             child.unified_title = game.title_name or child.unified_title
             child.save(update_fields=['unified_title'])
-            game.add_concept(child)  # moves game FK off parent onto child
+            game.add_concept(child, source='admin')  # moves game FK off parent onto child
             children.append(child)
 
         event = ConceptSplitEvent.objects.create(
@@ -236,7 +236,7 @@ def reverse_split(*, event, user=None):
 
         for child in children:
             for game in list(child.games.all()):
-                game.add_concept(parent)
+                game.add_concept(parent, source='admin')
             # add_concept auto-triggers parent.absorb(child) + child.delete()
             # once the child becomes empty, so no explicit cleanup here.
 

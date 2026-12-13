@@ -1,4 +1,4 @@
-"""Spine tests for Concept.absorb().
+"""Spine tests for what a merge moves (Concept.absorb(), reached through Concept.merge_in()).
 
 absorb() migrates all related data from a doomed concept onto a survivor before
 the doomed one is deleted (called by Game.add_concept on reassignment). It is the
@@ -13,15 +13,14 @@ pointing at the doomed concept's duplicate CTG and rides its cascade-delete into
 oblivion when the doomed concept is removed. That was the historical review/rating
 loss bug (see CLAUDE.md "absorb() CTG-Cascade Trap").
 
-Each test ends by actually deleting the doomed concept, so the cascade really
-fires — a test that only checks the re-point without deleting would pass even if
-the bug regressed.
+Each test merges for real, and a merge ends by deleting the doomed concept, so the
+cascade really fires: a test that only checked the re-point would pass even if the
+bug regressed. The merge's own rules, checks and rollback are in test_checked_merge.py.
 """
 
 import pytest
 
 from trophies.models import Concept, UserConceptRating
-from trophies.services.concept_merge import Exemption, exempt_delete
 from tests.factories import (
     CommentFactory,
     ConceptFactory,
@@ -49,7 +48,7 @@ def test_absorb_migrates_comments():
     doomed = ConceptFactory()
     comment = CommentFactory(concept=doomed)
 
-    survivor.absorb(doomed)
+    survivor.merge_in(doomed, source='command')
 
     comment.refresh_from_db()
     assert comment.concept_id == survivor.id
@@ -59,7 +58,7 @@ def test_absorb_merges_and_dedups_title_ids():
     survivor = ConceptFactory(title_ids=["A", "B"])
     doomed = ConceptFactory(title_ids=["B", "C"])
 
-    survivor.absorb(doomed)
+    survivor.merge_in(doomed, source='command')
 
     survivor.refresh_from_db()
     assert survivor.title_ids == ["A", "B", "C"]
@@ -72,26 +71,24 @@ def test_absorb_repoints_a_unique_ctg():
         concept=doomed, trophy_group_id="001", display_name="DLC 1"
     )
 
-    survivor.absorb(doomed)
+    survivor.merge_in(doomed, source='command')
 
     ctg.refresh_from_db()
     assert ctg.concept_id == survivor.id
 
 
-def test_absorb_leaves_duplicate_ctg_on_doomed_concept():
+def test_a_duplicate_ctg_goes_with_the_doomed_concept():
     # Both concepts have a 'default' CTG. The doomed one is a duplicate
-    # (survivor already has that trophy_group_id), so it is left on the doomed
-    # concept to cascade-delete; the survivor keeps exactly one.
+    # (survivor already has that trophy_group_id), so it goes with the doomed
+    # concept; the survivor keeps its own.
     survivor = ConceptFactory()
     doomed = ConceptFactory()
-    ConceptTrophyGroupFactory(concept=survivor, trophy_group_id="default")
-    doomed_ctg = ConceptTrophyGroupFactory(concept=doomed, trophy_group_id="default")
+    kept = ConceptTrophyGroupFactory(concept=survivor, trophy_group_id="default")
+    ConceptTrophyGroupFactory(concept=doomed, trophy_group_id="default")
 
-    survivor.absorb(doomed)
+    survivor.merge_in(doomed, source='command')
 
-    doomed_ctg.refresh_from_db()
-    assert doomed_ctg.concept_id == doomed.id  # not moved
-    assert survivor.concept_trophy_groups.filter(trophy_group_id="default").count() == 1
+    assert list(survivor.concept_trophy_groups.values_list('pk', flat=True)) == [kept.pk]
 
 
 # --- CTG-cascade regressions (the crown jewel) --------------------------------
@@ -113,8 +110,7 @@ def test_rating_on_duplicate_ctg_survives_cascade():
         profile=profile, concept=doomed, concept_trophy_group=doomed_ctg
     )
 
-    survivor.absorb(doomed)
-    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)  # fires the CASCADE that would kill a mis-pointed rating
+    survivor.merge_in(doomed, source='command')
 
     rating.refresh_from_db()
     assert rating.concept_id == survivor.id
@@ -134,8 +130,7 @@ def test_review_on_duplicate_ctg_survives_cascade():
         profile=profile, concept=doomed, concept_trophy_group=doomed_ctg
     )
 
-    survivor.absorb(doomed)
-    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
+    survivor.merge_in(doomed, source='command')
 
     review.refresh_from_db()
     assert review.concept_id == survivor.id
@@ -152,8 +147,7 @@ def test_base_game_rating_with_null_ctg_repoints_concept_only():
         profile=profile, concept=doomed, concept_trophy_group=None
     )
 
-    survivor.absorb(doomed)
-    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
+    survivor.merge_in(doomed, source='command')
 
     rating.refresh_from_db()
     assert rating.concept_id == survivor.id
@@ -178,8 +172,7 @@ def test_rating_dedups_by_profile_and_group_keeping_survivors():
         profile=profile, concept=doomed, concept_trophy_group=doomed_ctg, difficulty=9
     )
 
-    survivor.absorb(doomed)
-    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
+    survivor.merge_in(doomed, source='command')
 
     survivor_rating.refresh_from_db()
     assert survivor_rating.difficulty == 3  # survivor's rating untouched
@@ -205,21 +198,16 @@ def test_absorb_moves_list_entries_to_the_survivor():
     backlog = GameList.objects.create(owner=profile, name='Backlog', game_count=1)
     entry = GameListItem.objects.create(game_list=backlog, concept=doomed, position=0)
 
-    survivor.absorb(doomed)
-    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
+    survivor.merge_in(doomed, source='command')
 
     entry.refresh_from_db()
     assert entry.concept_id == survivor.pk, 'the merge took a curated entry with it'
 
 
 def test_absorb_drops_a_list_entry_that_would_collide_rather_than_raising():
-    """A list already holding the survivor is the case a bare `.update()` cannot survive.
-
-    `unique(game_list, concept)` would raise mid-merge on the first such list, and absorb() is not
-    transactional -- so the exception lands after several branches have already committed, skips
-    every branch below it, and stops the caller's `other.delete()`. One hunter having both sides of
-    a merge on one list would break an admin's reassignment entirely.
-    """
+    """A list already holding the survivor is the case a bare `.update()` cannot survive:
+    `unique(game_list, concept)` would raise, and one hunter having both sides of a merge on one
+    list would stop that merge for everybody."""
     from gamelists.models import GameList, GameListItem
 
     survivor, doomed = ConceptFactory(), ConceptFactory()
@@ -228,8 +216,7 @@ def test_absorb_drops_a_list_entry_that_would_collide_rather_than_raising():
     kept = GameListItem.objects.create(game_list=backlog, concept=survivor, position=0)
     doomed_entry = GameListItem.objects.create(game_list=backlog, concept=doomed, position=1)
 
-    survivor.absorb(doomed)
-    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
+    survivor.merge_in(doomed, source='command')
 
     assert GameListItem.objects.filter(pk=kept.pk).exists(), 'the survivor entry was dropped'
     assert not GameListItem.objects.filter(pk=doomed_entry.pk).exists()
@@ -252,8 +239,7 @@ def test_absorb_only_drops_the_collision_and_moves_everybody_elses_entry():
     untouched = GameList.objects.create(owner=innocent, name='Only the doomed one', game_count=1)
     moved = GameListItem.objects.create(game_list=untouched, concept=doomed, position=0)
 
-    survivor.absorb(doomed)
-    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
+    survivor.merge_in(doomed, source='command')
 
     moved.refresh_from_db()
     assert moved.concept_id == survivor.pk
@@ -283,8 +269,7 @@ def test_absorb_repairs_the_count_and_the_order_it_disturbs():
     GameListItem.objects.create(game_list=backlog, concept=doomed, position=1)
     tail = GameListItem.objects.create(game_list=backlog, concept=other, position=2)
 
-    survivor.absorb(doomed)
-    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
+    survivor.merge_in(doomed, source='command')
 
     backlog.refresh_from_db()
     assert backlog.game_count == 2, 'the counter is stranded high and nothing can bring it back'
@@ -307,8 +292,7 @@ def test_absorb_fixes_the_count_on_a_list_that_only_had_the_doomed_concept():
     game_list = GameList.objects.create(owner=profile, name='Only doomed', game_count=1)
     entry = GameListItem.objects.create(game_list=game_list, concept=doomed, position=0)
 
-    survivor.absorb(doomed)
-    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
+    survivor.merge_in(doomed, source='command')
 
     entry.refresh_from_db()
     game_list.refresh_from_db()
@@ -347,7 +331,7 @@ def test_the_list_repair_does_not_scale_with_list_length():
             svc.add_concept(game_list, owner, ConceptFactory(unified_title=f'Pad {size}-{n}'))
 
         with CaptureQueriesContext(connection) as captured:
-            keeper.absorb(doomed)
+            keeper.merge_in(doomed, source='command')
         return len(captured.captured_queries), game_list
 
     small, small_list = merge_with_a_list_of(3)

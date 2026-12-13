@@ -12,9 +12,10 @@ delete them:
   and refuses (`DeletionRefused`, naming them) if there are any. This is how cleanup, the admin and the curated
   group service delete.
 - `exempt_delete(concept, reason)`: a closed set of exemptions, each rechecking its own precondition under the lock.
-  The two merge exemptions keep today's merge behaviour until the checked merge replaces them.
 
-Locks follow the catalogue lock order: the concept (`FOR UPDATE`), then its trophy groups in primary-key order. A
+A merge deletes the concept it emptied too, after its own checks (`trophies/services/checked_merge.py`).
+
+Locks follow the catalogue lock order (`catalogue_locks`): the concept, then its trophy groups. A
 writer that commits a row pointing at either before the locks is counted; one that commits after waits on them (its
 foreign-key check runs at commit), and fails once the delete commits. Nothing saved is lost either way.
 """
@@ -24,11 +25,11 @@ from dataclasses import dataclass
 from enum import Enum
 
 from django.apps import apps
-from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
 from django.db.models.fields.reverse_related import ManyToOneRel
 
 from trophies.catalogue_guard import deletion_allowed
+from trophies.services import catalogue_locks
 from trophies.util_modules.constants import DEMO_NP
 
 logger = logging.getLogger(__name__)
@@ -134,9 +135,7 @@ class DeletionRefused(Exception):
 
 
 class Exemption(str, Enum):
-    MERGE_IN = 'merge_in'            # Concept.merge_in, after absorb. Until the checked merge replaces it
-    CLEANUP_MERGE = 'cleanup_merge'  # cleanup_empty_concepts, absorbing into a canonical target. Same
-    DEMO = 'demo'                    # seed_career_demo's own concepts. Permanent, narrow
+    DEMO = 'demo'   # seed_career_demo's own concepts. Narrow
 
 
 def _empty_roadmap():
@@ -223,11 +222,13 @@ def _after_locks(obj):
 
 
 def _lock_concept(pk):
-    """Lock the concept, then its trophy groups in primary-key order. Returns the locked concept."""
+    """Lock the concept, then its trophy groups. Returns the concept as it now is, or raises `DoesNotExist`."""
     from trophies.models import Concept, ConceptTrophyGroup
 
-    concept = Concept.objects.select_for_update().get(pk=pk)
-    list(ConceptTrophyGroup.objects.select_for_update().filter(concept=concept).order_by('pk').values_list('pk'))
+    catalogue_locks.lock(Concept, [pk], rank=(catalogue_locks.CONCEPT,))
+    concept = Concept.objects.get(pk=pk)
+    groups = ConceptTrophyGroup._base_manager.filter(concept=concept).values_list('pk', flat=True)
+    catalogue_locks.lock(ConceptTrophyGroup, groups, rank=(catalogue_locks.TROPHY_GROUP,))
     return concept
 
 
@@ -239,7 +240,7 @@ def guarded_delete(obj):
     """
     from trophies.models import Concept, ConceptTrophyGroup
 
-    with transaction.atomic():
+    with catalogue_locks.operation():
         if isinstance(obj, Concept):
             concept = _lock_concept(obj.pk)
             _after_locks(concept)
@@ -253,8 +254,9 @@ def guarded_delete(obj):
             return
 
         if isinstance(obj, ConceptTrophyGroup):
-            Concept.objects.select_for_update().get(pk=obj.concept_id)
-            group = ConceptTrophyGroup.objects.select_for_update().get(pk=obj.pk)
+            catalogue_locks.lock(Concept, [obj.concept_id], rank=(catalogue_locks.CONCEPT,))
+            catalogue_locks.lock(ConceptTrophyGroup, [obj.pk], rank=(catalogue_locks.TROPHY_GROUP,))
+            group = ConceptTrophyGroup.objects.get(pk=obj.pk)
             if group.concept_id != obj.concept_id:
                 raise DeletionRefused(group, {'moved to another concept': group.concept_id})
             _after_locks(group)
@@ -270,32 +272,17 @@ def guarded_delete(obj):
     raise TypeError(f'guarded_delete takes a Concept or a ConceptTrophyGroup, not {type(obj).__name__}')
 
 
-def exempt_delete(concept, reason, *, survivor=None):
-    """Delete `concept` under one of the closed exemptions, after rechecking that exemption's precondition.
+def exempt_delete(concept, reason):
+    """Delete `concept` without counting its content, under one of the closed exemptions.
 
-    - MERGE_IN and CLEANUP_MERGE: `survivor` is the concept it was absorbed into, which must still exist and be a
-      different concept, and `concept` must have no games.
-    - DEMO: `concept_id` must carry `seed_career_demo`'s prefix.
-
-    Raises `DeletionRefused` when the precondition does not hold.
+    `DEMO` is the only one: `concept_id` must carry `seed_career_demo`'s prefix. Raises `DeletionRefused` otherwise.
     """
-    from trophies.models import Concept, Game
-
     reason = Exemption(reason)
-    with transaction.atomic():
+    with catalogue_locks.operation():
         locked = _lock_concept(concept.pk)
-        problems = {}
-        if reason in (Exemption.MERGE_IN, Exemption.CLEANUP_MERGE):
-            games = Game.objects.filter(concept=locked).count()
-            if games:
-                problems['trophies.Game.concept'] = games
-            if survivor is None or survivor.pk == locked.pk or not Concept.objects.filter(pk=survivor.pk).exists():
-                problems['survivor'] = 'missing'
-        elif reason is Exemption.DEMO and not locked.concept_id.startswith(DEMO_NP):
-            problems['demo prefix'] = f'{locked.concept_id!r} does not start with {DEMO_NP!r}'
-        if problems:
-            raise DeletionRefused(locked, problems)
+        if not locked.concept_id.startswith(DEMO_NP):
+            raise DeletionRefused(locked, {'demo prefix': f'{locked.concept_id!r} does not start with {DEMO_NP!r}'})
         pk = locked.pk
-        with deletion_allowed(Concept, [pk]):
+        with deletion_allowed(type(locked), [pk]):
             locked.delete()
     logger.info('exempt_delete (%s): concept %s (pk=%s) deleted', reason.value, locked.concept_id, pk)

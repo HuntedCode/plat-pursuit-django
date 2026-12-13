@@ -17,7 +17,6 @@ import copy
 import pytest
 
 from trophies.models import Concept, PSNConceptData, PSNRawPayload
-from trophies.services.concept_merge import Exemption, exempt_delete
 from trophies.services.psn_metadata_service import capture_psn_concept_data
 from tests.factories import ConceptFactory
 
@@ -185,7 +184,7 @@ def test_absorb_repoints_every_psn_row_and_loses_none():
     capture_psn_concept_data(doomed, _details(psn_id='2000'))
     capture_psn_concept_data(doomed, _details(psn_id='3000'))
 
-    survivor.absorb(doomed)
+    survivor.merge_in(doomed, source='command')
 
     assert set(survivor.psn_data.values_list('psn_concept_id', flat=True)) == {'1000', '2000', '3000'}
 
@@ -195,11 +194,10 @@ def test_absorb_keeps_the_raw_payloads_with_their_rows():
     doomed = ConceptFactory()
     capture_psn_concept_data(doomed, _details(psn_id='4000'))
 
-    survivor.absorb(doomed)
+    survivor.merge_in(doomed, source='command')
     # absorb() only MIGRATES; every caller deletes afterwards. Without this line the row sits
     # untouched on `doomed` and the assertion below is true whether or not absorb re-pointed
     # anything -- which is what the first version of this test did, pinning nothing.
-    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
 
     assert PSNRawPayload.objects.filter(psn_data__concept=survivor,
                                         psn_data__psn_concept_id='4000').exists(), (

@@ -257,7 +257,7 @@ class Command(BaseCommand):
         # Move every Game from old → target. The last move triggers
         # Concept.absorb + delete via add_concept's cascade.
         for game in list(old_concept.games.all()):
-            game.add_concept(target, force=True)
+            game.add_concept(target, force=True, source='command')
 
         # Defensive: if cascade didn't fire (we've seen this before), do it
         # explicitly. Safe — refresh_from_db raises if old_concept is gone.
@@ -266,7 +266,7 @@ class Command(BaseCommand):
         except Concept.DoesNotExist:
             stale = None
         if stale and stale.games.count() == 0:
-            target.merge_in(stale)
+            target.merge_in(stale, source='command')
 
         return target
 
@@ -341,7 +341,7 @@ class Command(BaseCommand):
                     self.stdout.write(
                         f'    pk={game.pk} → {target.concept_id!r}'
                     )
-                    game.add_concept(target, force=True)
+                    game.add_concept(target, force=True, source='command')
         return 'split'
 
     def _canonical_for_concept(self, concept, by_raw):

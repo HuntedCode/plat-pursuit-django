@@ -24,12 +24,10 @@ Filters:
 """
 from django.core.management.base import BaseCommand
 from django.db.models import Count
-from django.db import transaction
 
 from trophies.models import Concept
-from trophies.services.concept_merge import (
-    DeletionRefused, Exemption, concept_deletion_blockers, exempt_delete, guarded_delete,
-)
+from trophies.services.checked_merge import MergeConflictError
+from trophies.services.concept_merge import DeletionRefused, concept_deletion_blockers, guarded_delete
 from trophies.services.igdb_service import IGDBService
 
 
@@ -129,20 +127,24 @@ class Command(BaseCommand):
             try:
                 if target is None:
                     guarded_delete(c)
-                else:
-                    with transaction.atomic():
-                        # Locked before absorbing, so no Game can attach from here on. One that attached
-                        # since the scan makes `exempt_delete` refuse, and this atomic block then rolls the
-                        # absorb back: the concept keeps its content.
-                        locked = Concept.objects.select_for_update().get(pk=c.pk)
-                        target.absorb(locked)
-                        exempt_delete(locked, Exemption.CLEANUP_MERGE, survivor=target)
+                elif target.merge_in(c, source='command'):
                     absorbed_into += 1
+                else:
+                    skipped += 1
+                    self.stdout.write(self.style.WARNING(
+                        f'    kept {c.concept_id!r}: it gained a game, or is already gone'
+                    ))
+                    continue
                 deleted += 1
             except DeletionRefused as refused:
                 skipped += 1
                 self.stdout.write(self.style.WARNING(
                     f'    kept {c.concept_id!r}: {refused.blockers}'
+                ))
+            except MergeConflictError as refused:
+                skipped += 1
+                self.stdout.write(self.style.WARNING(
+                    f'    kept {c.concept_id!r}, both concepts hold content: {refused.conflicts}'
                 ))
             except Exception as exc:
                 errors += 1

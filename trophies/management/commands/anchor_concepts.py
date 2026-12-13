@@ -492,7 +492,7 @@ class Command(BaseCommand):
                     if not self.dry_run and target is not None:
                         # force=True bypasses concept_lock — migration is a
                         # deliberate staff-initiated move, not automated sync.
-                        game.add_concept(target, force=True)
+                        game.add_concept(target, force=True, source='command')
                     self.games_moved += 1
                     moved_count += 1
                     if target is not None:
