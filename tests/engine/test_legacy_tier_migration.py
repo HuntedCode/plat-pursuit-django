@@ -190,7 +190,8 @@ def test_an_activated_replay_does_not_restore_the_legacy_slug():
     user.save(update_fields=['premium_tier'])
 
     with patch('users.services.subscription_service.send_subscription_notification'), \
-            patch.object(SubscriptionService, '_send_subscription_welcome_email'):
+            patch.object(SubscriptionService, '_send_subscription_welcome_email'), \
+            patch.object(PayPalService, 'get_subscription_details', return_value={'status': 'ACTIVE'}):
         PayPalService.handle_webhook_event(
             'BILLING.SUBSCRIPTION.ACTIVATED',
             {'id': 'I-LEGACYSUB', 'plan_id': LEGACY_YEARLY_PLAN, 'custom_id': str(user.id)},

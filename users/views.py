@@ -1153,7 +1153,7 @@ def stripe_webhook(request):
 def paypal_webhook(request):
     """Handle incoming PayPal webhook events."""
     from django.core.cache import cache
-    from users.services.paypal_service import PayPalService
+    from users.services.paypal_service import ActivationUnconfirmed, PayPalService
 
     raw_body = request.body
     try:
@@ -1165,6 +1165,9 @@ def paypal_webhook(request):
     if not PayPalService.verify_webhook_signature(request.META, raw_body):
         logger.error("PayPal webhook: signature verification failed")
         return HttpResponse(status=400)
+
+    event_type = event_data.get('event_type', '')
+    resource = event_data.get('resource', {})
 
     # Idempotency: skip duplicate webhook deliveries (PayPal guarantees at-least-once)
     transmission_id = request.META.get('HTTP_PAYPAL_TRANSMISSION_ID', '')
@@ -1187,10 +1190,18 @@ def paypal_webhook(request):
             if holder != claim:
                 logger.error("PayPal webhook: duplicate check unavailable, asking PayPal to send it again")
                 return HttpResponse(status=503)
-        cache.set(cache_key, True, timeout=60 * 60 * 24 * 7)
 
-    event_type = event_data.get('event_type', '')
-    resource = event_data.get('resource', {})
+    # Before the event is marked as handled, because this can end in asking PayPal to send it again.
+    activation_confirmed = None
+    if event_type == 'BILLING.SUBSCRIPTION.ACTIVATED':
+        try:
+            activation_confirmed = PayPalService.confirm_activation(resource)
+        except ActivationUnconfirmed as reason:
+            logger.error(f"PayPal webhook: activation not confirmed, asking PayPal to send it again: {reason}")
+            return HttpResponse(status=503)
+
+    if transmission_id:
+        cache.set(cache_key, True, timeout=60 * 60 * 24 * 7)
 
     logger.info(f"PayPal webhook received: {event_type}")
 
@@ -1209,7 +1220,7 @@ def paypal_webhook(request):
         # Fall through to subscription handler if not a donation capture
 
     try:
-        PayPalService.handle_webhook_event(event_type, resource)
+        PayPalService.handle_webhook_event(event_type, resource, activation_confirmed)
     except Exception:
         logger.exception(f"Error processing PayPal webhook event {event_type}")
 

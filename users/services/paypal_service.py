@@ -17,10 +17,16 @@ from django.conf import settings
 from django.core.cache import cache
 from django.utils import timezone
 from users.constants import PAYPAL_PLANS, PAYPAL_PLAN_TO_TIER
+from users.services.access_rule import PAYPAL_STOPPED, STRIPE_LIVE, STRIPE_NEVER_STARTED, moment
 
 logger = logging.getLogger('psn_api')
 
 PAYPAL_TOKEN_CACHE_KEY = f'paypal_access_token:{settings.PAYPAL_MODE}'
+
+
+class ActivationUnconfirmed(Exception):
+    """Whether an "activated" event may give access cannot be settled right now. Nothing has been changed, so
+    PayPal should send it again."""
 
 
 class PayPalService:
@@ -271,7 +277,84 @@ class PayPalService:
         return False
 
     @staticmethod
-    def handle_webhook_event(event_type: str, resource: dict) -> None:
+    def confirm_activation(resource: dict) -> bool:
+        """May this "activated" event give access? READS ONLY.
+
+        The event describes a moment that can be days old: PayPal resends for up to three days, and a repeat can
+        slip past the duplicate check. So it is compared with how things stand now.
+          - PayPal has to say the subscription is active NOW. If it was cancelled, suspended or has expired,
+            the membership is over or ending, and this event must not bring it back.
+          - It may not displace another membership unless it is the newer of the two. Its own status cannot
+            answer that, because an old PayPal subscription can still be active after a move to Stripe.
+
+        Raises ActivationUnconfirmed when the evidence is missing. Never guess: "yes" could overwrite a valid
+        membership, and "no" would drop an event somebody has paid for.
+        """
+        from users.models import CustomUser
+
+        subscription_id = resource.get('id')
+        if not subscription_id:
+            return True   # `handle_webhook_event` has its own answer to this, and to a member who is gone
+        user = CustomUser.objects.filter(paypal_subscription_id=subscription_id).first()
+        if user is None:
+            try:
+                user = CustomUser.objects.filter(pk=int(resource.get('custom_id') or '')).first()
+            except ValueError:
+                pass
+        if user is None:
+            return True
+
+        subscription = PayPalService._read_for_activation(subscription_id)
+        status = (subscription or {}).get('status')
+        if status in PAYPAL_STOPPED:
+            logger.error(f"PayPal activation ignored for user {user.pk}: the subscription is {status} now")
+            return False
+        if status != 'ACTIVE':
+            raise ActivationUnconfirmed(f'PayPal says {status or "it has no such subscription"}')
+
+        if not user.premium_tier or not user.subscription_provider:
+            return True
+        if user.subscription_provider == 'paypal':
+            if not user.paypal_subscription_id or user.paypal_subscription_id == subscription_id:
+                return True
+            current = PayPalService._read_for_activation(user.paypal_subscription_id)
+            if current is None:
+                return True   # PayPal has no such subscription, so there is nothing to displace
+            current_began = moment(current.get('create_time'))
+        else:
+            from djstripe.models import Subscription
+            mirrored = [data or {} for data in Subscription.objects.filter(
+                customer__id=user.stripe_customer_id).values_list('stripe_data', flat=True)]
+            if any(data.get('status') in STRIPE_LIVE for data in mirrored):
+                # Our checkout refuses PayPal while Stripe is live, so this is never a real switch.
+                logger.error(f"PayPal activation ignored for user {user.pk}: their Stripe membership is live, "
+                             f"and the PayPal one is active too")
+                return False
+            began = [moment(data.get('created')) for data in mirrored
+                     if data.get('status') not in STRIPE_NEVER_STARTED]
+            current_began = max(filter(None, began), default=None)
+
+        this_began = moment(subscription.get('create_time'))
+        if this_began is None or current_began is None:
+            raise ActivationUnconfirmed('there is no date to tell which membership is newer')
+        if this_began <= current_began:
+            logger.error(f"PayPal activation ignored for user {user.pk}: their {user.subscription_provider} "
+                         f"membership is newer, and the older PayPal one is active too")
+            return False
+        return True
+
+    @staticmethod
+    def _read_for_activation(subscription_id: str) -> Optional[dict]:
+        """The subscription as PayPal has it now, never our cached copy. None when PayPal has no such one."""
+        try:
+            return PayPalService.get_subscription_details(subscription_id)
+        except (requests.RequestException, ValueError, KeyError) as error:
+            if getattr(getattr(error, 'response', None), 'status_code', None) == 404:
+                return None
+            raise ActivationUnconfirmed(f'PayPal could not be read ({type(error).__name__})') from error
+
+    @staticmethod
+    def handle_webhook_event(event_type: str, resource: dict, activation_confirmed: Optional[bool] = None) -> None:
         """
         Process PayPal webhook events related to subscriptions.
 
@@ -281,9 +364,18 @@ class PayPalService:
         - SUSPENDED: payment failed. Remove premium immediately.
         - EXPIRED: subscription period ended. Remove premium.
         - PAYMENT.SALE.COMPLETED: recurring payment succeeded. Log only.
+
+        `activation_confirmed` is `confirm_activation`'s answer. The webhook asks before it marks the event as
+        handled, so that an event PayPal has to resend is not a duplicate. Anyone else can leave it out.
         """
         from users.models import CustomUser
         from users.services.subscription_service import SubscriptionService
+
+        if event_type == 'BILLING.SUBSCRIPTION.ACTIVATED':
+            if activation_confirmed is None:
+                activation_confirmed = PayPalService.confirm_activation(resource)
+            if not activation_confirmed:
+                return
 
         subscription_id = resource.get('id')
 

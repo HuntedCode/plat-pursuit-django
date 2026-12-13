@@ -125,6 +125,8 @@ This is the most critical architectural detail. Both webhook endpoints use a "do
 1. Parse JSON body, verify signature via PayPal verification endpoint
 2. Idempotency check: skip if transmission_id was seen in last 7 days (Redis)
      -> If Redis cannot answer: RETURN 503, and PayPal sends the event again
+   IF BILLING.SUBSCRIPTION.ACTIVATED: confirm it is not stale (see "A Late PayPal Activation")
+     -> If that cannot be settled: RETURN 503, and PayPal sends the event again
 3. IF CHECKOUT.ORDER.APPROVED:
      -> Log and RETURN 200 (capture happens on redirect, not webhook)
 4. IF PAYMENT.CAPTURE.COMPLETED:
@@ -271,6 +273,27 @@ PayPal guarantees at-least-once delivery. The `paypal_webhook()` handler dedupli
 **A failed `cache.add` has two meanings.** Our cache ignores connection errors, so with Redis away it looks the same as a duplicate. The handler therefore stores a value of its own and reads the key back: `True` means an earlier delivery went on to be handled, so this is a duplicate (200). Its own value means only Redis's reply was lost, so it carries on. Anything else proves nothing (503, and PayPal retries for up to three days). The value lasts one minute and becomes `True` for seven days just before the event is handled, so a delivery that was refused cannot make its own retry look like a duplicate.
 
 Stripe webhooks rely on djstripe's built-in event deduplication (`DJStripeEvent.process()`).
+
+### A Late PayPal Activation
+
+`BILLING.SUBSCRIPTION.ACTIVATED` can arrive days late or twice, so `PayPalService.confirm_activation()` compares it
+with how things stand now before it gives access:
+
+| What it finds | Result |
+|---|---|
+| PayPal says the subscription is cancelled, suspended or expired | Ignored. It cannot bring an ended membership back |
+| The member has a live Stripe membership | Ignored. Checkout refuses PayPal while Stripe is live, so it is never a real switch |
+| The member has another membership that began later | Ignored |
+| The member has another membership that began earlier, or none | Gives access |
+| PayPal cannot be read, the state is an unexpected one, or there is no date to compare | 503, and nothing changes. PayPal sends it again |
+
+- **The subscription's own status is not enough.** An old PayPal subscription can still be active after its owner
+  moved to Stripe.
+- **The check runs before the event is marked as handled.** Otherwise the resend would look like a duplicate.
+- An ignored activation is logged as an error with the user id. If the subscription is still active, that member is
+  paying twice, and the membership report lists them.
+- Somebody who subscribes and cancels before the activation is handled gets no access, although they paid. Look for
+  "activation ignored" in the log.
 
 ### Discord Side Effects Are Deferred
 
