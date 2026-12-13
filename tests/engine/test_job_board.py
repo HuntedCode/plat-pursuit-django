@@ -33,7 +33,7 @@ def test_absorb_migrates_bundle_membership():
     )
     bundle.concepts.add(absorbed)
 
-    survivor.absorb(absorbed)
+    survivor.merge_in(absorbed, source='command')
 
     assert bundle.concepts.filter(pk=survivor.pk).exists()
     assert not bundle.concepts.filter(pk=absorbed.pk).exists()
@@ -47,7 +47,7 @@ def test_absorb_bundle_dedups_when_survivor_already_satisfier():
     )
     bundle.concepts.add(survivor, absorbed)
 
-    survivor.absorb(absorbed)
+    survivor.merge_in(absorbed, source='command')
 
     assert list(bundle.concepts.values_list('pk', flat=True)) == [survivor.pk]
 
@@ -62,7 +62,7 @@ def test_absorb_propagates_anchor_when_inheriting_match():
     absorbed = ConceptFactory(anchor_migration_completed_at=timezone.now())
     IGDBMatchFactory(concept=absorbed, igdb_id=77123)
 
-    survivor.absorb(absorbed)
+    survivor.merge_in(absorbed, source='command')
 
     survivor.refresh_from_db()
     assert survivor.anchor_migration_completed_at is not None   # anchor propagated with the match

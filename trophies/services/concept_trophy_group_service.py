@@ -6,7 +6,10 @@ and checking DLC completion for review/rating access.
 """
 import logging
 
+from django.db import transaction
 from django.db.models import Count
+
+from trophies.services.concept_merge import hold_concept
 
 logger = logging.getLogger('psn_api')
 
@@ -15,16 +18,23 @@ class ConceptTrophyGroupService:
     """Manages ConceptTrophyGroup records and DLC access checks."""
 
     @staticmethod
+    @transaction.atomic
     def sync_for_concept(concept):
         """Discover all unique trophy_group_ids across all games in this concept
         and create/update ConceptTrophyGroup entries.
 
-        Called after trophy groups are synced in token_keeper._job_sync_trophy_groups().
-
         Args:
             concept: Concept instance to sync trophy groups for
+
+        Returns:
+            bool: False when the concept no longer exists (it was merged away), and nothing was done
         """
         from trophies.models import TrophyGroup, ConceptTrophyGroup
+
+        # Before reading: a merge may be moving this concept's groups right now.
+        if not hold_concept(concept.pk):
+            logger.info(f"Concept pk={concept.pk} no longer exists; its trophy groups were not synced")
+            return False
 
         # Get all TrophyGroups for games belonging to this concept
         trophy_groups = (
@@ -64,6 +74,23 @@ class ConceptTrophyGroupService:
             sort_order += 1
 
         logger.debug(f"Synced {len(seen)} ConceptTrophyGroups for concept {concept.id}")
+        return True
+
+    @staticmethod
+    def sync_for_game(game):
+        """`sync_for_concept` for whichever concept `game` is on now, not the one it was on when it was loaded: the
+        sync job asks PSN in between, and a merge may have moved the game meanwhile.
+
+        Returns whether the game has a concept.
+        """
+        for _ in range(2):      # a merge that lands between the read and the hold is found by the second read
+            game.refresh_from_db(fields=['concept'])
+            if game.concept_id is None:
+                return False
+            if ConceptTrophyGroupService.sync_for_concept(game.concept):
+                return True
+        logger.warning(f"Trophy groups of {game.np_communication_id} did not reach a concept: it kept moving")
+        return True
 
     @staticmethod
     def detect_mismatches(concept):
@@ -216,23 +243,30 @@ class ConceptTrophyGroupService:
     def ensure_base_group(concept):
         """Ensure at least a 'default' (Base Game) group exists.
 
-        Used when the hub page loads for a concept that may not have
-        synced trophy groups yet.
+        For a concept whose trophy groups have not synced yet.
 
         Args:
             concept: Concept instance
 
         Returns:
             ConceptTrophyGroup: The base game group
-        """
-        from trophies.models import ConceptTrophyGroup
 
-        ctg, _ = ConceptTrophyGroup.objects.get_or_create(
-            concept=concept,
-            trophy_group_id='default',
-            defaults={'display_name': 'Base Game', 'sort_order': 0},
-        )
-        return ctg
+        Raises:
+            Concept.DoesNotExist: the concept was merged away or deleted meanwhile
+        """
+        from trophies.models import Concept, ConceptTrophyGroup
+
+        groups = ConceptTrophyGroup.objects.filter(concept=concept, trophy_group_id='default')
+        group = groups.first()
+        if group is not None:
+            return group
+        with transaction.atomic():
+            if not hold_concept(concept.pk):
+                raise Concept.DoesNotExist(f'concept pk={concept.pk} no longer exists')
+            return groups.get_or_create(
+                concept=concept, trophy_group_id='default',
+                defaults={'display_name': 'Base Game', 'sort_order': 0},
+            )[0]
 
     @staticmethod
     def can_rate_group(profile, concept, concept_trophy_group):

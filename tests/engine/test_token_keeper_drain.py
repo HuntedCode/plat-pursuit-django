@@ -314,7 +314,7 @@ def test_the_db_error_retry_claims_its_job_back_from_the_drain_before_requeuing_
     """The retry sleeps 2 to 5s; a drain that hit its deadline meanwhile has re-queued the job already."""
     loop = _function('trophies/token_keeper.py', '_run_jobs')
     handler = next(h for n in ast.walk(loop) if isinstance(n, ast.Try) for h in n.handlers
-                   if h.type is not None and ast.unparse(h.type) == 'OperationalError')
+                   if h.type is not None and ast.unparse(h.type) == 'RETRYABLE_CLASSES')
     calls = _attr_calls(handler)
     assert _line_of(calls, 'sleep') < _line_of(calls, 'claim') < _line_of(calls, 'assign_job')
 

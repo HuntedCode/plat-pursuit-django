@@ -2,9 +2,10 @@
 
 A concept or trophy group carries hunters' content (ratings, reviews, roadmaps, list entries, badge stages), and a
 plain `.delete()` cascades all of it away. So both models refuse `delete()`, on an instance, a queryset or a
-related manager, unless the caller holds a token naming exactly the rows being deleted. Only
-`trophies.services.concept_merge` issues tokens: `guarded_delete` after counting what would be lost, and
-`exempt_delete` for its closed set of exemptions. A test pins that nothing else calls `deletion_allowed`.
+related manager, unless the caller holds a token naming exactly the rows being deleted. Two modules issue tokens:
+`trophies.services.concept_merge` (`guarded_delete` after counting what would be lost, `exempt_delete` for its closed
+set of exemptions) and `trophies.services.checked_merge`, for a concept it has emptied and checked. A test pins that
+nothing else calls `deletion_allowed`.
 
 What the guard does not see: Django's cascade collector deletes related rows with raw SQL, not through these
 methods. That is how a guarded concept delete removes its own trophy groups. Nothing cascades INTO Concept (its
@@ -22,7 +23,7 @@ _allowed = ContextVar('catalogue_delete_allowed', default=frozenset())
 
 
 class UnguardedDeleteError(RuntimeError):
-    """A Concept or trophy group was deleted outside `concept_merge`. A bug in the caller, not a user error."""
+    """A Concept or trophy group was deleted without a token. A bug in the caller, not a user error."""
 
 
 def require_delete_token(model, pks):
@@ -38,7 +39,7 @@ def require_delete_token(model, pks):
 
 @contextmanager
 def deletion_allowed(model, pks):
-    """Allow deleting exactly these rows of `model` inside the block. For `concept_merge` only (pinned by test)."""
+    """Allow deleting exactly these rows of `model` inside the block. For `concept_merge` and `checked_merge` only (pinned by test)."""
     label = model._meta.label
     token = _allowed.set(_allowed.get() | {(label, pk) for pk in pks})
     try:

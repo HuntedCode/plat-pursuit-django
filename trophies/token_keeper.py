@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import time
@@ -26,6 +27,9 @@ from trophies.services.npsso_age import (
     is_npsso_rejected_error, npsso_age_days, npsso_age_level, npsso_first_seen, record_npsso_rejected,
     record_npsso_login,
 )
+from trophies.util_modules.db_errors import (
+    RETRYABLE_CLASSES, drop_broken_connection, is_connection_error, is_transient, lock_error,
+)
 from trophies.util_modules.constants import TITLE_ID_BLACKLIST, TITLE_STATS_SUPPORTED_PLATFORMS
 from trophies.util_modules.language import detect_asian_language
 from trophies.services import region_service
@@ -36,6 +40,7 @@ from trophies.services.profile_stats_service import update_profile_games, update
 from trophies.services.badge_apply import evaluate_for_sync
 from trophies.discord_utils.discord_notifications import flush_platinum_announcements
 from trophies.services import sync_backoff
+from trophies.services.checked_merge import look_up_again_next_sync
 from trophies.services.concept_anchor_service import (
     PLACED_STUBBED, place_concept_less_game, place_profile_orphan_games, try_anchor_new_game,
 )
@@ -49,6 +54,9 @@ logger = logging.getLogger("psn_api")
 #: Every job queue, highest priority first (BRPOP serves the first non-empty one).
 JOB_QUEUES = ['orchestrator_jobs', 'high_priority_jobs', 'medium_priority_jobs', 'low_priority_jobs',
               'bulk_priority_jobs']
+
+#: How often one job may lose its database session within an hour before it is given up.
+MAX_SESSION_LOSSES = 5
 
 
 class PSNOutageError(Exception):
@@ -605,23 +613,13 @@ class TokenKeeper:
                     logger.warning(f"[profile {profile_id}] {job_type} SLOW dur={job_duration:.1f}s")
 
                 logger.info(f"[profile {profile_id}] {job_type} DONE dur={job_duration:.1f}s")
-            except OperationalError as db_err:
-                err_msg = str(db_err).lower()
-                is_lock_error = "deadlock detected" in err_msg or "lock timeout" in err_msg
-                is_connection_error = any(phrase in err_msg for phrase in [
-                    "connection failed", "the connection is closed",
-                    "not yet accepting connections", "could not connect",
-                    "server closed the connection", "connection refused",
-                    "connection timed out", "database is locked",
-                ])
+            except RETRYABLE_CLASSES as db_err:
+                lock_kind = lock_error(db_err)
+                lost_connection = is_connection_error(db_err)
 
-                if is_lock_error or is_connection_error:
-                    if is_lock_error:
-                        error_type = "Deadlock" if "deadlock" in err_msg else "Lock timeout"
-                        delay = 2
-                    else:
-                        error_type = "DB connection error"
-                        delay = 5
+                if lock_kind or lost_connection:
+                    error_type = lock_kind or "DB connection error"
+                    delay = 2 if lock_kind else 5
 
                     logger.warning(
                         f"{error_type} in {job_type} for profile {profile_id}, "
@@ -636,6 +634,12 @@ class TokenKeeper:
                     try:
                         if owned is False:
                             requeued = True     # the drain's copy owes the count
+                        elif lost_connection and self._keeps_losing_its_session(job_type, args, profile_id):
+                            # Counted below like any failed job, so the hunter's sync can finish.
+                            logger.error(
+                                f"{job_type} for profile {profile_id} lost its database session "
+                                f"{MAX_SESSION_LOSSES} times within the hour; given up. args={args}"
+                            )
                         elif job_type and args is not None and profile_id and queue_name:
                             PSNManager.assign_job(
                                 job_type, args=args, profile_id=profile_id,
@@ -647,10 +651,13 @@ class TokenKeeper:
                             self._drain.release()
 
                     # Block until DB is back before popping more jobs
-                    if is_connection_error:
+                    if lost_connection:
                         self._wait_for_db()
                 else:
-                    logger.error(f"Database error in job worker: {db_err}")
+                    logger.exception(
+                        "Database error in job worker: job_type=%s queue=%s profile_id=%s",
+                        job_type, queue_name, profile_id,
+                    )
                 self._check_stuck_instances()
             except PSNOutageError:
                 logger.warning(
@@ -695,6 +702,24 @@ class TokenKeeper:
                 # TCP+TLS handshake on the next query, which is expensive at
                 # scale (24 workers = dozens of TLS handshakes/sec on the DB).
                 pass
+
+    @staticmethod
+    def _keeps_losing_its_session(job_type, args, profile_id):
+        """Count one more lost session for this exact job, and say whether it has had its last try.
+
+        The server ends the session of a transaction that runs too long (`transaction_timeout`), and nothing in the
+        error always says so. A job that overruns every time would otherwise be queued again forever, holding its
+        locks each time. A real outage costs a job one or two: the worker waits for the database before it goes on.
+        """
+        digest = hashlib.sha256(json.dumps(args).encode()).hexdigest()[:16]     # some jobs carry long lists
+        key = f"sync_job_session_losses:{profile_id}:{job_type}:{digest}"
+        try:
+            losses = redis_client.incr(key)
+            redis_client.expire(key, 3600)
+        except Exception:
+            logger.exception(f"Could not count the lost session of {job_type} for profile {profile_id}")
+            return False
+        return losses >= MAX_SESSION_LOSSES
 
     @retry(stop=stop_after_attempt(5), wait=wait_fixed(0.2))
     def _complete_job(self, profile_id, queue_name):
@@ -1651,21 +1676,19 @@ class TokenKeeper:
             # Deadlock/lock-timeout errors are transient (our fault, not the user's).
             # Instead of marking 'error', reset to 'synced' with a stale last_synced
             # so the cron picks the profile up for a normal profile_refresh.
-            if isinstance(e, OperationalError):
-                err_msg = str(e).lower()
-                if "deadlock detected" in err_msg or "lock timeout" in err_msg:
-                    logger.warning(
-                        f"Deadlock/lock-timeout in sync_complete for profile {profile_id}, "
-                        f"resetting for cron retry: {e}"
-                    )
-                    try:
-                        profile.refresh_from_db()
-                        profile.last_synced = profile.last_synced - timedelta(days=10)
-                        profile.sync_status = 'synced'
-                        profile.save(update_fields=['last_synced', 'sync_status'])
-                    except Profile.DoesNotExist:
-                        logger.warning(f"Profile {profile_id} no longer exists during deadlock recovery.")
-                    return
+            if lock_error(e):
+                logger.warning(
+                    f"Deadlock/lock-timeout in sync_complete for profile {profile_id}, "
+                    f"resetting for cron retry: {e}"
+                )
+                try:
+                    profile.refresh_from_db()
+                    profile.last_synced = profile.last_synced - timedelta(days=10)
+                    profile.sync_status = 'synced'
+                    profile.save(update_fields=['last_synced', 'sync_status'])
+                except Profile.DoesNotExist:
+                    logger.warning(f"Profile {profile_id} no longer exists during deadlock recovery.")
+                return
 
             logger.exception(f"Error during sync_complete for profile {profile_id}: {e}")
             try:
@@ -1756,10 +1779,8 @@ class TokenKeeper:
             trophy_group, created = PsnApiService.create_or_update_trophy_groups_from_summary(game, group)
 
         # Sync concept-level trophy groups for the Review Hub
-        if game.concept:
-            from trophies.services.concept_trophy_group_service import ConceptTrophyGroupService
-            ConceptTrophyGroupService.sync_for_concept(game.concept)
-        else:
+        from trophies.services.concept_trophy_group_service import ConceptTrophyGroupService
+        if not ConceptTrophyGroupService.sync_for_game(game):
             logger.warning(f"Game {game.title_name} ({game.np_communication_id}) has no concept during trophy group sync.")
 
         profile.increment_sync_progress()
@@ -2061,6 +2082,17 @@ class TokenKeeper:
                 else:
                     concept, concept_created = PsnApiService.create_concept_from_details(details)
 
+                    # IGDB enrichment for newly created PSN concepts (best-effort).
+                    # Deferred to sync_complete so every Game for the concept is
+                    # attached before matching runs: _pick_search_title needs the
+                    # full game set to distinguish single-game concepts from
+                    # multi-game compilations.
+                    #
+                    # Queued at once, before anything below can lose its lock or connection: the
+                    # retried job finds the concept already there and would not queue it.
+                    if concept_created:
+                        self._defer_igdb_enrich(profile_id, concept)
+
                     # Third and last capture site: a PSN-native concept, the one case where our
                     # derived copy DOES keep most of the payload. Captured anyway, because "most" is
                     # not "all" (the raw response holds what we never parsed) and because a row here
@@ -2079,7 +2111,9 @@ class TokenKeeper:
                     # to initialize a NEW concept. It must never overwrite fields on an
                     # existing concept; a later US/en-US sync is allowed to refresh as
                     # usual via the concept_created=False, used_fallback_region=False path.
-                    if concept_created or not used_fallback_region:
+                    # One that has neither yet was never initialized: the run that created it was cut short.
+                    uninitialized = concept_created or (concept.release_date is None and not concept.media)
+                    if uninitialized or not used_fallback_region:
                         # English-path refresh: if we're seeing an existing concept via a
                         # US/en-US response, upgrade its English-facing fields so concepts
                         # originally seeded from an Asian fallback get their canonical
@@ -2099,14 +2133,6 @@ class TokenKeeper:
                         )
                     game.add_concept(concept)
 
-                    # IGDB enrichment for newly created PSN concepts (best-effort).
-                    # Deferred to sync_complete so every Game for the concept is
-                    # attached before matching runs — _pick_search_title needs the
-                    # full game set to distinguish single-game concepts from
-                    # multi-game compilations.
-                    if concept_created:
-                        self._defer_igdb_enrich(profile_id, concept)
-
                 concept.add_title_id(title_id.title_id)
                 # Regions come from WHICH stores sell this title ID, never from `details`: that answer
                 # describes the store asked (US), so its product prefix read as NA for EU and JP lists.
@@ -2119,7 +2145,6 @@ class TokenKeeper:
             else:
                 # PSN returned no usable metadata (empty, sparse, or errorCode). Fall
                 # back to a default concept so the Game still has something to group.
-                profile.increment_sync_progress()
                 error_code = details.get('errorCode') if details else None
                 if error_code is not None:
                     logger.warning(f"Concept for {title_id.title_id} returned errorCode: {error_code}")
@@ -2140,11 +2165,18 @@ class TokenKeeper:
                             logger.info(f"Created default concept for {game.title_name}")
                         else:
                             logger.info(f"Placed {game.title_name} ({outcome})")
-                    except Exception:
+                    except Exception as e:
+                        if is_transient(e):
+                            raise
                         logger.exception(f"Failed to place concept-less Game {game.title_name} (Title ID {title_id.title_id})")
+                profile.increment_sync_progress()
         except PSNOutageError:
             raise  # Let the worker loop handle outage recovery
         except Exception as e:
+            if is_transient(e):
+                # Lost a lock or the connection. The worker loop queues this job again, and that run counts it, so
+                # it is not counted here.
+                raise
             profile.increment_sync_progress()
             logger.exception(f"Error while syncing Title ID {title_id.title_id}: {e}")
             # Last-resort: ensure the game has a concept even if sync failed
@@ -2155,6 +2187,8 @@ class TokenKeeper:
                     game.add_concept(default_concept)
                     self._defer_igdb_enrich(profile_id, default_concept)
                     logger.info(f"Exception recovery: created default concept for {game.title_name} (Title ID {title_id.title_id})")
+                else:
+                    look_up_again_next_sync(game, e)
             except Exception as recovery_err:
                 logger.exception(f"Exception recovery also failed for {game.title_name} (Title ID {title_id.title_id}): {recovery_err}")
 
@@ -2170,8 +2204,8 @@ class TokenKeeper:
         per-game `match_game` (the canonical signal per the title-name-
         poisoning rule) -> `anchor_game_to_canonical` routes each Game to its
         per-version `str(raw_igdb_id)` slot, exactly like `anchor_concepts`
-        does. The now-empty PSN concept absorbs into the survivor(s) via
-        add_concept's cascade.
+        does. A PSN concept left without games is merged into the one its last
+        game went to, in the same transaction.
 
         Skips the older concept-level `enrich_concept` call. It used
         `match_concept` (PSN's `unified_title`, which the title-name-poisoning
@@ -2183,6 +2217,10 @@ class TokenKeeper:
 
         When no game in the concept matches, record a no_match marker on the
         PSN concept so the weekly retry cron picks it up later.
+
+        Any failure is logged, except a lost lock or connection, which is
+        raised: run again, it can succeed (`_enrich_or_keep_queued`). Games
+        already anchored by then are simply not on the concept any more.
         """
         from trophies.services.igdb_service import IGDBService
         from trophies.services.concept_anchor_service import anchor_game_to_canonical
@@ -2204,7 +2242,9 @@ class TokenKeeper:
         for game in list(concept.games.all()):
             try:
                 game_match = IGDBService.match_game(game)
-            except Exception:
+            except Exception as e:
+                if is_transient(e):
+                    raise
                 logger.exception(
                     f"sync_complete auto-anchor: match_game failed for game pk={game.pk}"
                 )
@@ -2218,8 +2258,11 @@ class TokenKeeper:
                     game_match['raw_igdb_id'],
                     user=None,
                     raw_data=game_match['igdb_data'],
+                    source='sync',
                 )
-            except Exception:
+            except Exception as e:
+                if is_transient(e):
+                    raise
                 logger.exception(
                     f"sync_complete auto-anchor: anchor_game_to_canonical failed "
                     f"for game pk={game.pk}"
@@ -2235,7 +2278,9 @@ class TokenKeeper:
             # IGDBMatch without waiting for the weekly retry cron.
             try:
                 fallback = IGDBService.enrich_concept(concept)
-            except Exception:
+            except Exception as e:
+                if is_transient(e):
+                    raise
                 logger.exception(
                     f"sync_complete auto-anchor: enrich_concept fallback "
                     f"failed for concept {concept.concept_id}"
@@ -2244,10 +2289,29 @@ class TokenKeeper:
             if fallback is None:
                 try:
                     IGDBService.record_no_match(concept)
-                except Exception:
+                except Exception as e:
+                    if is_transient(e):
+                        raise
                     logger.exception(
                         f"Failed to record no_match marker for concept {concept.concept_id}"
                     )
+
+    def _enrich_or_keep_queued(self, profile_id, concept) -> bool:
+        """`_try_igdb_enrich`, leaving the concept queued for this profile's next sync when a lock or the
+        connection was lost. Returns whether it is done with. The queue lasts six hours; past that the weekly
+        `enrich_from_igdb --missing-or-no-match` finds the concept."""
+        try:
+            self._try_igdb_enrich(concept)
+            return True
+        except Exception as e:
+            if not is_transient(e):
+                raise
+            logger.warning(f"[profile {profile_id}] IGDB enrichment of concept {concept.concept_id} kept for later: {e}")
+            drop_broken_connection()
+            key = self._pending_igdb_enrich_key(profile_id)
+            redis_client.sadd(key, concept.id)
+            redis_client.expire(key, 21600)
+            return False
 
     @staticmethod
     def _pending_igdb_enrich_key(profile_id) -> str:
@@ -2306,10 +2370,10 @@ class TokenKeeper:
         logger.info(
             f"[profile {profile_id}] IGDB drain concepts={len(concepts)}"
         )
-        for concept in concepts:
-            self._try_igdb_enrich(concept)
-
-        redis_client.delete(key)
+        kept = {concept.id for concept in concepts if not self._enrich_or_keep_queued(profile_id, concept)}
+        done = [pk for pk in concept_ids if pk not in kept]
+        if done:
+            redis_client.srem(key, *done)
 
     def _extract_media(self, details: dict) -> list[dict]:
         """Extract and combine unique media (images/videos) from JSON, deduped by URL per type."""
@@ -2638,7 +2702,7 @@ class TokenKeeper:
                         # skip the PP_* stub.
                         outcome, placed_concept = place_concept_less_game(game)
                         if outcome == PLACED_STUBBED:
-                            self._try_igdb_enrich(placed_concept)
+                            self._enrich_or_keep_queued(profile_id, placed_concept)
                         logger.debug(
                             f"placed legacy game={game.np_communication_id}"
                         )

@@ -5,12 +5,16 @@ Concurrency (a guarded delete racing a writer on another connection) is in `test
 
 import ast
 import re
+from io import StringIO
 from pathlib import Path
 
 import pytest
 from django.contrib.admin.sites import AdminSite
-from django.core.management import call_command
+from django.contrib.messages import get_messages
+from django.core.management import CommandError, call_command
+from django.db import OperationalError
 from django.db.models.fields.reverse_related import ForeignObjectRel
+from django.urls import reverse
 
 from gamelists.models import GameList
 from gamelists.services import game_list_service
@@ -18,16 +22,20 @@ from tests.factories import (
     CommentFactory, ConceptBundleFactory, ConceptFactory, ConceptTrophyGroupFactory, GameFactory,
     IGDBMatchFactory, ProfileFactory, ReviewFactory, StageFactory, UserConceptRatingFactory,
 )
+from trophies.admin import GameAdmin
 from trophies.catalogue_guard import UnguardedDeleteError, deletion_allowed
+from trophies.management.commands import seed_career_demo
 from trophies.models import (
-    Checklist, Concept, ConceptTrophyGroup, Contract, ContractBundle, FeaturedGuide, GameFamily, IGDBMatch,
+    Checklist, Concept, ConceptTrophyGroup, Contract, ContractBundle, FeaturedGuide, Game, GameFamily, IGDBMatch,
     Roadmap, RoadmapStep, UserConceptRating,
 )
-from trophies.services import concept_merge
+from trophies.services import checked_merge, concept_merge
+from trophies.services.checked_merge import MergeConflictError
 from trophies.services.concept_merge import (
     REGISTRY, DeletionRefused, Exemption, concept_deletion_blockers, exempt_delete, guarded_delete,
     trophy_group_deletion_blockers,
 )
+from trophies.util_modules.constants import DEMO_NP
 
 pytestmark = pytest.mark.django_db
 
@@ -314,35 +322,6 @@ def test_a_delete_that_matches_nothing_is_not_an_error():
 # --- exemptions --------------------------------------------------------------------------------------------------
 
 
-def test_the_merge_exemption_deletes_an_absorbed_concept():
-    survivor, doomed = ConceptFactory(), ConceptFactory()
-    exempt_delete(doomed, Exemption.MERGE_IN, survivor=survivor)
-    assert not Concept.objects.filter(pk=doomed.pk).exists()
-
-
-@pytest.mark.parametrize('reason', [Exemption.MERGE_IN, Exemption.CLEANUP_MERGE])
-def test_the_merge_exemptions_refuse_a_concept_with_games(reason):
-    survivor, doomed = ConceptFactory(), ConceptFactory()
-    GameFactory(concept=doomed)
-
-    with pytest.raises(DeletionRefused) as refused:
-        exempt_delete(doomed, reason, survivor=survivor)
-    assert refused.value.blockers == {'trophies.Game.concept': 1}
-    assert Concept.objects.filter(pk=doomed.pk).exists()
-
-
-@pytest.mark.parametrize('reason', [Exemption.MERGE_IN, Exemption.CLEANUP_MERGE])
-def test_the_merge_exemptions_refuse_without_a_real_survivor(reason):
-    doomed = ConceptFactory()
-    gone = ConceptFactory()
-    guarded_delete(gone)
-
-    for survivor in (None, doomed, gone):
-        with pytest.raises(DeletionRefused):
-            exempt_delete(doomed, reason, survivor=survivor)
-    assert Concept.objects.filter(pk=doomed.pk).exists()
-
-
 def test_the_demo_exemption_takes_only_demo_concepts():
     demo, real = ConceptFactory(concept_id='DEMO_0001'), ConceptFactory()
 
@@ -377,15 +356,19 @@ def _calls(name):
 def test_only_the_named_sites_use_the_exemptions():
     """The exemptions are a closed set, each used by one caller. A new caller is a new decision. (Matched on the
     called name, so an aliased import would get past it; review catches that, this catches the ordinary case.)"""
-    assert _calls('exempt_delete') == {
-        'trophies/models.py',                                          # merge_in (MERGE_IN)
-        'trophies/management/commands/cleanup_empty_concepts.py',     # CLEANUP_MERGE
-        'trophies/management/commands/seed_career_demo.py',           # DEMO
+    assert _calls('exempt_delete') == {'trophies/management/commands/seed_career_demo.py'}
+
+
+def test_only_the_guarded_routes_issue_delete_tokens():
+    """The guarded and exempt deletes, and the merge, which deletes the concept it emptied and checked."""
+    assert _calls('deletion_allowed') == {
+        'trophies/services/concept_merge.py', 'trophies/services/checked_merge.py',
     }
 
 
-def test_only_concept_merge_issues_delete_tokens():
-    assert _calls('deletion_allowed') == {'trophies/services/concept_merge.py'}
+def test_only_the_checked_merge_absorbs():
+    """`absorb` moves rows and trusts its caller to have locked them, resolved collisions and check the result."""
+    assert _calls('absorb') == {'trophies/services/checked_merge.py'}
 
 
 # --- the admin -------------------------------------------------------------------------------------------------
@@ -427,7 +410,6 @@ def test_the_admin_offers_no_plain_delete_for_either_model():
 
 
 def test_the_admin_deletes_only_the_empty_concepts():
-    from django.contrib.messages import get_messages
 
     from trophies.admin import ConceptAdmin
 
@@ -494,13 +476,13 @@ def test_cleanup_keeps_a_concept_that_gained_a_game_since_the_scan(monkeypatch, 
     target, doomed = ConceptFactory(concept_id='1002'), ConceptFactory(concept_id='PP_10')
     rating = UserConceptRatingFactory(concept=doomed)
     _cleanup_target(monkeypatch, doomed, target)
-    real_select = Concept.objects.select_for_update
+    real_merge = Concept.merge_in
 
-    def attach_then_lock(*args, **kwargs):
+    def attach_then_merge(self, other, **kwargs):
         GameFactory(concept=doomed)
-        return real_select(*args, **kwargs)
+        return real_merge(self, other, **kwargs)
 
-    monkeypatch.setattr(cleanup_empty_concepts.Concept.objects, 'select_for_update', attach_then_lock)
+    monkeypatch.setattr(cleanup_empty_concepts.Concept, 'merge_in', attach_then_merge)
     call_command('cleanup_empty_concepts', '--concept-id', 'PP_10')
 
     assert Concept.objects.filter(pk=doomed.pk).exists()
@@ -510,17 +492,18 @@ def test_cleanup_keeps_a_concept_that_gained_a_game_since_the_scan(monkeypatch, 
     assert 'kept 1' in out and 'errors 0' in out
 
 
-def test_merge_in_of_a_concept_a_concurrent_merge_already_deleted_does_not_raise(monkeypatch):
-    survivor, doomed = ConceptFactory(), ConceptFactory()
-    real_absorb = Concept.absorb
+def test_cleanup_keeps_and_reports_a_concept_whose_content_cannot_be_combined(monkeypatch, capsys):
+    target, doomed = ConceptFactory(concept_id='1003'), ConceptFactory(concept_id='PP_11')
+    profile = ProfileFactory()
+    for concept in (target, doomed):
+        UserConceptRatingFactory(concept=concept, profile=profile, blurb=f'Take on {concept.concept_id}')
+    _cleanup_target(monkeypatch, doomed, target)
 
-    def absorb_then_lose_the_race(self, other):
-        real_absorb(self, other)
-        guarded_delete(Concept.objects.get(pk=other.pk))
+    call_command('cleanup_empty_concepts', '--concept-id', 'PP_11')
 
-    monkeypatch.setattr(Concept, 'absorb', absorb_then_lose_the_race)
-
-    assert survivor.merge_in(doomed) is False
+    assert UserConceptRating.objects.filter(profile=profile).count() == 2
+    out = capsys.readouterr().out
+    assert 'kept 1' in out and 'errors 0' in out and 'trophies.UserConceptRating' in out
 
 
 def test_a_guarded_queryset_refuses_what_django_refuses():
@@ -528,27 +511,6 @@ def test_a_guarded_queryset_refuses_what_django_refuses():
         Concept.objects.values('pk').delete()
     with pytest.raises(TypeError):
         Concept.objects.all()[:1].delete()
-
-
-def _exemption_uses():
-    """`(file, Exemption member)` for every `exempt_delete(..., Exemption.X, ...)` call in app code."""
-    from tests.engine._tree import source_files
-
-    found = set()
-    for path, rel in source_files('*.py', skip_dirs=('tests', 'migrations')):
-        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
-            if isinstance(node, ast.Call) and getattr(node.func, 'id', getattr(node.func, 'attr', None)) \
-                    == 'exempt_delete' and len(node.args) >= 2:
-                found.add((rel, ast.unparse(node.args[1])))
-    return found
-
-
-def test_each_exemption_is_used_by_its_own_caller_only():
-    assert _exemption_uses() == {
-        ('trophies/models.py', 'Exemption.MERGE_IN'),
-        ('trophies/management/commands/cleanup_empty_concepts.py', 'Exemption.CLEANUP_MERGE'),
-        ('trophies/management/commands/seed_career_demo.py', 'Exemption.DEMO'),
-    }
 
 
 def test_nothing_deletes_around_the_guarded_queryset():
@@ -569,3 +531,198 @@ def test_nothing_deletes_around_the_guarded_queryset():
             if re.search(r'\b(Concept|ConceptTrophyGroup)\._base_manager\b', receiver):
                 offenders.append(f'{rel}:{node.lineno}')
     assert offenders == []
+
+
+def test_cleanup_reports_a_failure_to_whoever_started_it(monkeypatch, capsys):
+    """One concept failing leaves the others done, and the command ends in an error, not a success."""
+    from trophies.management.commands import cleanup_empty_concepts
+
+    broken, fine = ConceptFactory(concept_id='PP_20'), ConceptFactory(concept_id='PP_21')
+    real = cleanup_empty_concepts.guarded_delete
+
+    def fail_on_one(concept):
+        if concept.pk == broken.pk:
+            raise RuntimeError('the database said no')
+        real(concept)
+
+    monkeypatch.setattr(cleanup_empty_concepts, 'guarded_delete', fail_on_one)
+    with pytest.raises(CommandError, match='1 concept'):
+        call_command('cleanup_empty_concepts', '--pp-only')
+    assert Concept.objects.filter(pk=broken.pk).exists()
+    assert not Concept.objects.filter(pk=fine.pk).exists()
+
+
+# --- backfill_default_concepts -----------------------------------------------------------------------------------
+
+
+def test_backfill_gives_each_game_without_a_concept_its_own_stub():
+    placed, home = GameFactory(), ConceptFactory()
+    without = [GameFactory(), GameFactory()]
+    Game.objects.filter(pk=placed.pk).update(concept=home)
+    Game.objects.filter(pk__in=[g.pk for g in without]).update(concept=None)
+
+    call_command('backfill_default_concepts', stdout=StringIO())
+
+    stubs = {Game.objects.get(pk=g.pk).concept for g in without}
+    assert len(stubs) == 2 and all(stub.concept_id.startswith('PP_') for stub in stubs)
+    assert Game.objects.get(pk=placed.pk).concept == home
+
+
+def test_backfill_leaves_a_game_that_sync_placed_meanwhile_where_it_is(monkeypatch):
+    """The list of games is read once. Placing one on a stub after sync gave it a real concept would orphan that."""
+    from trophies.management.commands import backfill_default_concepts
+
+    game, home = GameFactory(), ConceptFactory()
+    Game.objects.filter(pk=game.pk).update(concept=None)
+    real = backfill_default_concepts.lock
+
+    def placed_first(model, pks, **kwargs):
+        Game.objects.filter(pk=game.pk).update(concept=home)
+        return real(model, pks, **kwargs)
+
+    monkeypatch.setattr(backfill_default_concepts, 'lock', placed_first)
+    call_command('backfill_default_concepts', stdout=StringIO())
+    assert Game.objects.get(pk=game.pk).concept == home
+
+
+def test_backfill_carries_on_past_a_failure_and_ends_in_an_error(monkeypatch):
+    first, second = GameFactory(), GameFactory()
+    Game.objects.filter(pk__in=[first.pk, second.pk]).update(concept=None)
+    real = Concept.create_default_concept
+
+    def fail_on_first(game, **kwargs):
+        if game.pk == first.pk:
+            raise RuntimeError('no')
+        return real(game, **kwargs)
+
+    monkeypatch.setattr(Concept, 'create_default_concept', staticmethod(fail_on_first))
+    with pytest.raises(CommandError, match='1 game'):
+        call_command('backfill_default_concepts', stdout=StringIO(), stderr=StringIO())
+    assert Game.objects.get(pk=first.pk).concept is None
+    assert Game.objects.get(pk=second.pk).concept is not None
+
+
+# --- the admin's game form ---------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def game_form(admin_client):
+    """Post a game's admin form with some fields changed, every other field as it stands. Returns the messages."""
+    def post(game, **changes):
+        url = reverse('admin:trophies_game_change', args=[game.pk])
+        fields = admin_client.get(url).context['adminform'].form
+        data = {}
+        for bound in fields:
+            value = bound.field.prepare_value(bound.value())
+            if value is False or value is None:
+                continue
+            data[bound.html_name] = 'on' if value is True else value
+        data.update(changes)
+        response = admin_client.post(url, data)
+        if response.status_code == 200:
+            raise AssertionError(response.context['adminform'].form.errors)
+        return [str(message) for message in get_messages(response.wsgi_request)]
+    return post
+
+
+def test_moving_a_game_in_the_admin_merges_the_concept_it_leaves(game_form):
+    old, new = ConceptFactory(), ConceptFactory()
+    game, rating = GameFactory(concept=old), UserConceptRatingFactory(concept=old)
+
+    game_form(game, concept=new.pk, title_name='Renamed too')
+
+    game.refresh_from_db()
+    rating.refresh_from_db()
+    assert (game.concept_id, game.title_name, rating.concept_id) == (new.pk, 'Renamed too', new.pk)
+    assert not Concept.objects.filter(pk=old.pk).exists()
+
+
+def test_moving_a_locked_game_in_the_admin_still_works(game_form):
+    """The lock stops sync. A staff member naming a concept is the thing it protects."""
+    game, new = GameFactory(concept=ConceptFactory(), concept_lock=True), ConceptFactory()
+    game_form(game, concept=new.pk)
+    game.refresh_from_db()
+    assert (game.concept_id, game.concept_lock) == (new.pk, True)
+
+
+def test_a_move_the_merge_refuses_saves_nothing_and_says_why(game_form):
+    old, new, profile = ConceptFactory(), ConceptFactory(), ProfileFactory()
+    game = GameFactory(concept=old, title_name='As it was')
+    for concept in (old, new):
+        UserConceptRatingFactory(concept=concept, profile=profile, blurb=f'Take on {concept.concept_id}')
+
+    messages = game_form(game, concept=new.pk, title_name='Renamed too')
+
+    game.refresh_from_db()
+    assert (game.concept_id, game.title_name) == (old.pk, 'As it was')
+    assert any('Nothing was saved' in message and 'trophies.UserConceptRating' in message for message in messages)
+
+
+def test_clearing_a_games_concept_in_the_admin_gives_it_a_stub(game_form):
+    old = ConceptFactory()
+    game, rating = GameFactory(concept=old), UserConceptRatingFactory(concept=old)
+    game_form(game, concept='')
+    game.refresh_from_db()
+    rating.refresh_from_db()
+    assert game.concept.concept_id.startswith('PP_')
+    assert rating.concept_id == game.concept_id
+
+
+def test_the_admin_asks_for_a_stub_id_before_it_writes_the_game(game_form, monkeypatch):
+    """Asking waits on Redis, and a written row keeps sync out of the game until the form is done."""
+    game = GameFactory(concept=ConceptFactory(), title_name='As it was')
+    real, titles = Concept.next_stub_id, []
+
+    def asked():
+        titles.append(Game.objects.get(pk=game.pk).title_name)
+        return real()
+
+    monkeypatch.setattr(Concept, 'next_stub_id', staticmethod(asked))
+    game_form(game, concept='', title_name='Renamed')
+    game.refresh_from_db()
+    assert titles == ['As it was'] and game.title_name == 'Renamed' and game.concept.concept_id.startswith('PP_')
+
+
+def test_a_stub_is_only_announced_once_the_game_is_on_it(game_form, monkeypatch):
+    old = ConceptFactory()
+    game = GameFactory(concept=old)
+    monkeypatch.setattr(checked_merge, '_judge', lambda survivor, doomed, _: (_ for _ in ()).throw(
+        MergeConflictError(survivor, doomed, {'trophies.Review': [1]})))
+    (message,) = game_form(game, concept='')
+    assert 'Nothing was saved' in message
+    assert not Concept.objects.filter(concept_id__startswith='PP_').exists()
+
+
+def test_a_save_that_lost_a_race_says_to_try_again(game_form, monkeypatch):
+    game = GameFactory(concept=ConceptFactory(), title_name='As it was')
+    monkeypatch.setattr(Game, 'add_concept', lambda *args, **kwargs: (_ for _ in ()).throw(
+        OperationalError('deadlock detected')))
+    (message,) = game_form(game, concept=ConceptFactory().pk, title_name='Renamed too')
+    assert 'Nothing was saved' in message and 'Try again' in message
+    game.refresh_from_db()
+    assert game.title_name == 'As it was'
+
+
+def test_a_page_that_fails_to_load_is_not_sent_back_to_itself(admin_client, monkeypatch):
+    game = GameFactory(concept=ConceptFactory())
+    monkeypatch.setattr(GameAdmin, 'get_object', lambda *args, **kwargs: (_ for _ in ()).throw(
+        OperationalError('deadlock detected')))
+    with pytest.raises(OperationalError):
+        admin_client.get(reverse('admin:trophies_game_change', args=[game.pk]))
+
+
+def test_the_admin_form_saves_a_game_whose_concept_is_not_touched(game_form):
+    game = GameFactory(concept=ConceptFactory())
+    home = game.concept_id
+    game_form(game, title_name='Renamed')
+    game.refresh_from_db()
+    assert (game.title_name, game.concept_id) == ('Renamed', home)
+
+
+def test_the_demo_seed_can_clear_several_concepts_with_trophy_groups():
+    """All in one transaction, so the second concept may not be locked after the first one's trophy groups."""
+    demos = [ConceptFactory(concept_id=f'{DEMO_NP}{n}') for n in range(3)]
+    for demo in demos:
+        ConceptTrophyGroupFactory(concept=demo)
+    seed_career_demo.Command()._reset(ProfileFactory())
+    assert not Concept.objects.filter(pk__in=[demo.pk for demo in demos]).exists()

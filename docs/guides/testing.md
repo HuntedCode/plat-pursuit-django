@@ -213,6 +213,11 @@ gate is wired after the first spine tests exist — a gate over zero tests is mo
   waits on what Postgres reports (`pg_blocking_pids`), never a sleep; `finish()` joins with a deadline and
   terminates a hung backend. `tests/engine/test_concept_merge_races.py` is the pattern: pause the code under test at
   a seam once it holds its locks, start the writer, wait until it is blocked, release.
+- **Never import `trophies.token_keeper` in a test.** Importing it starts a live worker in the test process, with
+  whatever PSN credentials the environment holds. Two management commands import it at the top, so a test can reach it
+  by accident. `tests/worker_import_guard.py`, installed by the root `conftest.py`, refuses the import and fails the
+  test that tried, even if the code swallowed the error. To test a worker method, compile it from source with
+  `tests/worker_source.py`: it runs for real, with fakes for what it reaches.
 - **PostgreSQL 18, matching production.** CI's service image and `docker-compose.test.yml` are both `postgres:18`
   (a test pins the major version), because lock, timeout and deferred-constraint behaviour is what the committed
   tests check. From 18 the image keeps its data under `/var/lib/postgresql/18/docker`, so the compose tmpfs is

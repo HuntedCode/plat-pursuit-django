@@ -9,7 +9,7 @@ from django.core.serializers.json import DjangoJSONEncoder
 from django.core.validators import RegexValidator, MinValueValidator, MaxValueValidator
 from django.db import transaction
 from django.db.models import Count, F, IntegerField, Max, Min, OuterRef, Q, Subquery
-from django.db.models.functions import Cast, Coalesce, Substr
+from django.db.models.functions import Cast, Substr
 from django.utils.text import slugify
 import logging
 
@@ -730,9 +730,11 @@ class Game(models.Model):
             self.title_name = clean_game_title(self.title_name)
         super().save(*args, **kwargs)
 
-    def add_concept(self, concept, force=False):
-        """Assign this Game to a Concept (the migration-friendly version of
-        the FK assignment).
+    def add_concept(self, concept, force=False, source='sync'):
+        """Assign this Game to a Concept, merging the concept it leaves into it if that one is now empty.
+
+        All or nothing (`trophies/services/checked_merge.py`): if the merge is refused or fails, the
+        exception reaches the caller and the Game is still on its old concept.
 
         `concept_lock` is the admin's "don't let automated sync reassign this
         Game's concept" override. Live sync respects it by passing the
@@ -742,53 +744,25 @@ class Game(models.Model):
         automation out, not to block deliberate migration moves.
 
         The lock guards an EXISTING assignment only. A locked Game with no
-        concept (its concept was deleted out from under it: `Game.concept` is
-        SET_NULL) must still accept one, or every placement path no-ops on it
+        concept must still accept one, or every placement path no-ops on it
         forever: sync_complete mints a stub per sync that never attaches, and
         the profile is forced onto the slow path on every sync.
+
+        `source` (`sync`, `admin`, `command`) names the kind of operation in the merge log.
         """
         if not concept:
             return
-        if self.concept_lock and self.concept_id is not None and not force:
-            return
-        if self.concept == concept:
-            if self.concept_stale:
-                self.concept_stale = False
-                self.save(update_fields=['concept_stale'])
-            return
-        old_concept = self.concept
-        self.concept = concept
-        self.concept_stale = False
-        self.save(update_fields=['concept', 'concept_stale'])
-        # Invalidate game page caches since concept data changed
-        from django.core.cache import cache
-        cache.delete(f"game:imageurls:{self.np_communication_id}")
-        # Self-heal CTGs: if trophy groups were synced before the concept was
-        # assigned (common for modern-platform games where sync_title_id runs
-        # after sync_trophy_groups), back-fill ConceptTrophyGroups now so the
-        # community section renders.
-        if self.trophy_groups.exists() and not concept.concept_trophy_groups.exists():
-            from trophies.services.concept_trophy_group_service import ConceptTrophyGroupService
-            ConceptTrophyGroupService.sync_for_concept(concept)
-        # Invalidate the target concept's title review: a new sibling game
-        # might bring a PSN title variant that needs merging. Don't touch
-        # title_lock — the admin's lock decision stands.
-        if concept.title_reviewed_at is not None:
-            concept.title_reviewed_at = None
-            concept.save(update_fields=['title_reviewed_at'])
-        if old_concept and old_concept.games.count() == 0:
-            concept.merge_in(old_concept)
-            from trophies.services.comment_service import CommentService
-            from trophies.services.rating_service import RatingService
-            CommentService.invalidate_cache(concept)
-            RatingService.invalidate_cache(concept)
-    
-    @retry(stop=stop_after_attempt(3), wait=wait_fixed(0.5), retry=retry_if_exception_type(OperationalError))
+        from trophies.services import checked_merge
+
+        checked_merge.reassign(self, concept, force=force, source=source)
+
+    @retry(stop=stop_after_attempt(2), wait=wait_fixed(0.5), retry=retry_if_exception_type(OperationalError),
+           reraise=True)
     def add_title_id(self, title_id: str):
         if not title_id:
             return
         with transaction.atomic():
-            game = Game.objects.select_for_update(nowait=True).get(pk=self.pk)
+            game = Game.objects.select_for_update().get(pk=self.pk)
             if title_id not in game.title_ids:
                 game.title_ids.append(title_id)
                 game.save(update_fields=['title_ids'])
@@ -1371,11 +1345,10 @@ class Concept(models.Model):
         return f"{game.title_name} ({platforms})"
 
     @classmethod
-    def create_default_concept(cls, game):
-        """Create a stub Concept for games that couldn't be looked up via PSN API.
+    def next_stub_id(cls):
+        """The next free `PP_` id, from an atomic Redis counter (started at the DB's highest if it isn't there).
 
-        Uses a Redis atomic counter for unique ID generation. Falls back to
-        DB-based max+1 with retries if the counter isn't initialized.
+        Waits on Redis, so ask before taking any catalogue lock.
         """
         from trophies.util_modules.cache import redis_client
 
@@ -1391,52 +1364,47 @@ class Concept(models.Model):
             )['max_val'] or 0
             # SET NX to avoid overwriting if another worker initialized it first
             redis_client.set(counter_key, max_counter, nx=True)
+        return f"PP_{redis_client.incr(counter_key)}"
 
+    @classmethod
+    def create_default_concept(cls, game, *, concept_id=None):
+        """Create a stub Concept for games that couldn't be looked up via PSN API.
+
+        Takes the next free id, and another if someone has it already. A caller that holds catalogue locks passes the
+        `concept_id` it got from `next_stub_id()` before taking them.
+        """
         for attempt in range(5):
-            next_id = redis_client.incr(counter_key)
+            new_id = concept_id or cls.next_stub_id()
             try:
-                return cls.objects.create(
-                    concept_id=f"PP_{next_id}",
-                    unified_title=cls.default_stub_title(game),
-                    concept_icon_url=game.title_icon_url or None,
-                )
+                # A savepoint per attempt, or a clash inside a caller's transaction would end that transaction.
+                with transaction.atomic():
+                    return cls.objects.create(
+                        concept_id=new_id,
+                        unified_title=cls.default_stub_title(game),
+                        concept_icon_url=game.title_icon_url or None,
+                    )
             except IntegrityError:
-                if attempt == 4:
+                if concept_id or attempt == 4:
                     raise
 
-    def merge_in(self, other):
-        """Absorb `other` into this Concept, then delete it. Returns whether it was deleted.
+    def merge_in(self, other, *, source):
+        """Merge `other` into this Concept and delete it. Returns whether it was deleted.
 
-        Callers check `other` is empty first, but nothing locks it between that check and the absorb,
-        so a Game can attach in between. The delete is the merge exemption of the catalogue delete guard
-        (`concept_merge.exempt_delete`), which locks `other` and rechecks that it has no games: if one
-        attached, `other` is no longer orphaned and is kept, logged, rather than raising into a sync job
-        whose own reassignment has already saved. absorb() is not transactional (and swallows an error
-        inside without a savepoint), so it cannot be wrapped in an atomic block to roll the merge back; the
-        absorbed social data stays on this Concept, where nothing is lost.
+        Locked, checked and all or nothing: see `trophies/services/checked_merge.py` for what it refuses, what it
+        raises, and when it returns False. `source` (`sync`, `admin`, `command`) is for the log.
         """
-        from trophies.services.concept_merge import DeletionRefused, Exemption, exempt_delete
+        from trophies.services import checked_merge
 
-        self.absorb(other)
-        try:
-            exempt_delete(other, Exemption.MERGE_IN, survivor=self)
-        except Concept.DoesNotExist:
-            # Two syncs emptied the same concept and both merged it; the other one deleted it first.
-            logger.info(f"Concept {other.concept_id} was already deleted by a concurrent merge")
-            return False
-        except DeletionRefused as refused:
-            logger.warning(
-                f"Concept {other.concept_id} was not deleted after merging into {self.concept_id}; kept it "
-                f"({refused.blockers})"
-            )
-            return False
-        return True
+        return checked_merge.merge(self, other, source=source)
 
     def absorb(self, other):
-        """Migrate all related data from another concept to this one before deletion.
+        """Move everything that belongs to `other` onto this concept. Only `checked_merge` calls this.
 
-        IMPORTANT: When adding new models with FK/M2M to Concept, update this method.
-        See CLAUDE.md for the full list of currently handled relationships.
+        It moves rows and nothing more: the locks, the rules for rows both concepts hold (resolved before this
+        runs, so nothing here can collide), the checks afterwards and the delete are all `checked_merge`'s.
+
+        IMPORTANT: When adding new models with FK/M2M to Concept, update this method and classify them in
+        `concept_merge.REGISTRY`. A relationship classified but not moved here fails the merge's own check.
         """
         if other == self:
             return
@@ -1446,123 +1414,26 @@ class Concept(models.Model):
         # CTG FK) so a bulk concept re-point is safe.
         other.comments.update(concept=self)
 
-        # ConceptTrophyGroups: merge by trophy_group_id, re-point unique ones.
-        # MUST run before ratings, roadmaps, and reviews so all three can
-        # re-point onto the surviving CTG. Duplicate CTGs (a trophy_group_id
-        # self already has) are LEFT on 'other' and cascade-delete when
-        # 'other' is removed — so anything still FK'd to them (ratings,
-        # reviews; both on_delete=CASCADE) MUST be moved onto self's
-        # equivalent CTG first, or it gets silently cascade-deleted.
-        existing_ctg_ids = set(
-            self.concept_trophy_groups.values_list('trophy_group_id', flat=True)
-        )
-        for ctg in other.concept_trophy_groups.all():
-            if ctg.trophy_group_id not in existing_ctg_ids:
+        # ConceptTrophyGroups: merge by trophy_group_id, re-pointing the ones this concept lacks. A duplicate stays
+        # on `other` and goes with it, so everything hanging off one (ratings, reviews and roadmaps, all CASCADE, and
+        # badge stage membership) moves onto this concept's own group FIRST, or it would be deleted along with it.
+        groups = {ctg.trophy_group_id: ctg for ctg in self.concept_trophy_groups.all()}
+        for ctg in other.concept_trophy_groups.prefetch_related('stages'):
+            target_ctg = groups.get(ctg.trophy_group_id)
+            if target_ctg is None:
                 ctg.concept = self
                 ctg.save(update_fields=['concept'])
-
-        # Surviving CTG per trophy_group_id on self (post-merge). Ratings and
-        # reviews re-point their concept_trophy_group onto these. Without this
-        # they keep pointing at other's doomed duplicate CTG and ride its
-        # cascade-delete into oblivion (the historical review/rating loss
-        # bug). Also note: dedup below keys on trophy_group_id, NOT the CTG
-        # primary key — self and other each have their own CTG row per
-        # trophy_group_id, so a PK-based key never matched across concepts
-        # and every cross-concept duplicate slipped through (then died on
-        # the cascade anyway).
-        surviving_ctg_by_group_id = {
-            ctg.trophy_group_id: ctg
-            for ctg in self.concept_trophy_groups.all()
-        }
-
-        # Stage trophy-group members (Stage.trophy_groups M2M). A CTG that moved above carries its
-        # stages with it; the ones still on 'other' are the doomed duplicates, and their stage rows
-        # would ride the cascade, silently dropping the group from its badge stage. Move each onto
-        # the surviving CTG for the same trophy_group_id (add() skips a stage that already has it).
-        for ctg in other.concept_trophy_groups.prefetch_related('stages'):
-            target_ctg = surviving_ctg_by_group_id[ctg.trophy_group_id]
+                continue
             for stage in ctg.stages.all():
-                stage.trophy_groups.add(target_ctg)
+                stage.trophy_groups.add(target_ctg)     # skips a stage that already has it
                 stage.trophy_groups.remove(ctg)
+            for rows in (other.user_ratings, other.roadmaps, other.reviews):
+                rows.filter(concept_trophy_group=ctg).update(concept=self, concept_trophy_group=target_ctg)
 
-        # Ratings: re-point onto the surviving concept + equivalent CTG,
-        # deduped by (profile, trophy_group_id). concept_trophy_group is
-        # nullable here (null = base-game rating); null-CTG rows move safely
-        # with a concept-only re-point since no CTG cascade touches them.
-        existing_rating_keys = set(
-            self.user_ratings.values_list(
-                'profile_id', 'concept_trophy_group__trophy_group_id'
-            )
-        )
-        for rating in other.user_ratings.select_related('concept_trophy_group').all():
-            group_id = (
-                rating.concept_trophy_group.trophy_group_id
-                if rating.concept_trophy_group_id else None
-            )
-            key = (rating.profile_id, group_id)
-            if key in existing_rating_keys:
-                continue  # self already has this user's rating for this group
-            if group_id is None:
-                rating.concept = self
-                rating.save(update_fields=['concept'])
-            else:
-                target_ctg = surviving_ctg_by_group_id.get(group_id)
-                if target_ctg is None:
-                    continue
-                rating.concept = self
-                rating.concept_trophy_group = target_ctg
-                rating.save(update_fields=['concept', 'concept_trophy_group'])
-            existing_rating_keys.add(key)
-
-        # Roadmaps: per-CTG. For each source roadmap, re-point its CTG to the
-        # equivalent surviving CTG on self (matched by trophy_group_id) and
-        # move the roadmap to self. If self already has a roadmap for that
-        # CTG the source one is left in place to cascade-delete with `other`.
-        target_ctgs_by_group_id = {
-            ctg.trophy_group_id: ctg
-            for ctg in self.concept_trophy_groups.all()
-        }
-        existing_roadmap_ctg_ids = set(
-            self.roadmaps.values_list('concept_trophy_group_id', flat=True)
-        )
-        for source_roadmap in other.roadmaps.select_related('concept_trophy_group').all():
-            target_ctg = target_ctgs_by_group_id.get(
-                source_roadmap.concept_trophy_group.trophy_group_id
-            )
-            if target_ctg is None:
-                # No equivalent CTG on self — let the source roadmap cascade
-                # away with `other`.
-                continue
-            if target_ctg.id in existing_roadmap_ctg_ids:
-                # Self already covers this CTG — keep self's, drop source's
-                # via cascade.
-                continue
-            source_roadmap.concept = self
-            source_roadmap.concept_trophy_group = target_ctg
-            source_roadmap.save(update_fields=['concept', 'concept_trophy_group'])
-            existing_roadmap_ctg_ids.add(target_ctg.id)
-
-        # Reviews: re-point onto the surviving concept + equivalent CTG,
-        # deduped by (profile, trophy_group_id). concept_trophy_group is
-        # non-null and on_delete=CASCADE, so it MUST be moved off other's
-        # doomed duplicate CTG or the review cascade-deletes with 'other'.
-        existing_review_keys = set(
-            self.reviews.values_list(
-                'profile_id', 'concept_trophy_group__trophy_group_id'
-            )
-        )
-        for review in other.reviews.select_related('concept_trophy_group').all():
-            group_id = review.concept_trophy_group.trophy_group_id
-            key = (review.profile_id, group_id)
-            if key in existing_review_keys:
-                continue  # self already has this user's review for this group
-            target_ctg = surviving_ctg_by_group_id.get(group_id)
-            if target_ctg is None:
-                continue
-            review.concept = self
-            review.concept_trophy_group = target_ctg
-            review.save(update_fields=['concept', 'concept_trophy_group'])
-            existing_review_keys.add(key)
+        # The rest of them sit on a group that moved, or (a base-game rating) on none.
+        other.user_ratings.update(concept=self)
+        other.roadmaps.update(concept=self)
+        other.reviews.update(concept=self)
 
         # Checklists
         other.checklists.update(concept=self)
@@ -1599,22 +1470,7 @@ class Concept(models.Model):
         # of that key, so re-pointing cannot collide.
         #
         # Dropping one here would be the exact data loss these tables were added to stop.
-        #
-        # GUARDED, unlike its neighbours, for one specific reason: absorb() is NOT wrapped in a
-        # transaction and neither is its caller (`add_concept` -> absorb -> delete; see
-        # docs/architecture/concept-model.md). Everything above this line has already COMMITTED by the
-        # time we get here. If this raised -- the realistic trigger being a worker booting new code
-        # before `migrate` has created the table during a rolling deploy -- the branches below would
-        # be skipped and `other.delete()` would never run, leaving half-migrated relations and an
-        # orphan Concept, silently. A capture table that nothing reads must not be able to do that to
-        # a merge, so a failure here costs the association and nothing else.
-        try:
-            other.psn_data.update(concept=self)
-        except Exception:
-            logger.exception(
-                "Failed to re-point PSN concept data from %s to %s; the merge continues",
-                other.concept_id, self.concept_id,
-            )
+        other.psn_data.update(concept=self)
 
         # ContractBundle satisfier membership (per-bundle M2M): move other's links to self.
         for cbundle in other.contract_bundles.all():
@@ -1765,83 +1621,17 @@ class Concept(models.Model):
         if other.title_ids:
             self.save(update_fields=['title_ids'])
 
-        # Game list entries (gamelists.GameListItem -> Concept, added 2026-09 when the rebuilt lists
-        # moved from Game keying to Concept keying).
-        #
-        # DELIBERATELY LAST. absorb() is not transactional, so a branch that raises commits
-        # everything above it, skips everything below it, and stops the caller's `other.delete()` --
-        # leaving a half-migrated orphan Concept. That risk is real here and not theoretical:
-        # `gamelists` is a new app, so during a rolling deploy a worker running new code before
-        # `migrate` has created the table raises `ProgrammingError` on the first query below. The
-        # PSN branch above answers the same risk by swallowing, which is right for a capture table
-        # nothing reads and wrong for hand-curated user content -- so this one is positioned instead
-        # of silenced. A raise here costs only the list re-point.
-        #
-        # Re-pointed rather than left to cascade, because a cascade deletes a hunter's curation: they
-        # added a game to their backlog and a catalogue merge they never saw would remove it.
-        #
-        # The dedup cannot be a bare `.update()`: a list may already hold the SURVIVOR, and
-        # `unique(game_list, concept)` would then raise mid-merge. A subquery rather than a
-        # materialized set of ids, both to keep it one statement and to narrow the window in which a
-        # hunter adding the survivor between the read and the write reintroduces that collision.
-        from gamelists.models import GameList, GameListItem
+        # Game list entries. Lists that held both concepts already lost their duplicate (and had their order and
+        # count repaired) in `checked_merge._drop`, so every entry left moves without touching anything else.
+        other.list_entries.update(concept=self)
 
-        # ONLY the lists that actually lose a row. A list holding just `other` has its entry
-        # re-pointed and nothing deleted, so its positions stay dense and its count is unchanged --
-        # walking it would be pure work. Collecting every list holding EITHER concept meant a popular
-        # concept dragged thousands of untouched lists through a full re-walk.
-        #
-        # `unique(game_list, concept)` bounds this to exactly ONE deletion per colliding list, which
-        # is what makes the repair below a single shift rather than a renumber.
-        collisions = list(
-            GameListItem.objects
-            .filter(concept=other,
-                    game_list_id__in=GameListItem.objects.filter(concept=self).values('game_list_id'))
-            .values_list('game_list_id', 'position')
-        )
-        GameListItem.objects.filter(
-            pk__in=GameListItem.objects.filter(
-                concept=other,
-                game_list_id__in=GameListItem.objects.filter(concept=self).values('game_list_id'),
-            ).values('pk')
-        ).delete()
-        GameListItem.objects.filter(concept=other).update(concept=self)
-
-        # Both denormalized invariants have to be restored, and neither is optional. `game_count` is
-        # what the browse grid shows and sorts on, and a drop above leaves it high FOREVER (nothing
-        # recomputes it, and the service's own decrements can never bring an inflated counter back
-        # down past zero). Positions are consumed as dense by the cover prefetch, so the hole a drop
-        # leaves shows three covers on a four-game list.
-        #
-        # SET-BASED, because this runs inside `Game.add_concept()` and therefore inside SYNC. The
-        # first version materialized every row of every touched list and issued one `save()` per
-        # shifted item: removing position 0 of a 50,000-item list was ~50,000 UPDATE statements in
-        # the sync path, and a list can hold up to `gamelists.MAX_ITEMS_PER_LIST` rows. Exactly the shape
-        # CLAUDE.md's whale rule forbids, in the worst place to put it.
-        #
-        # One shift per colliding list -- the same single-decrement `remove_concept` already uses --
-        # and one COUNT-driven statement for every count, rather than a query per list.
-        for game_list_id, gap in collisions:
-            GameListItem.objects.filter(game_list_id=game_list_id, position__gt=gap).update(
-                position=F('position') - 1)
-
-        if collisions:
-            GameList.objects.filter(pk__in={lid for lid, _ in collisions}).update(
-                game_count=Coalesce(
-                    Subquery(
-                        GameListItem.objects.filter(game_list=OuterRef('pk'))
-                        .values('game_list').annotate(c=Count('pk')).values('c')[:1]
-                    ),
-                    0,
-                )
-            )
-
-    @retry(stop=stop_after_attempt(3), wait=wait_fixed(0.5), retry=retry_if_exception_type(OperationalError))
+    @retry(stop=stop_after_attempt(2), wait=wait_fixed(0.5), retry=retry_if_exception_type(OperationalError),
+           reraise=True)
     def add_title_id(self, title_id: str):
         if not title_id:
             return
         with transaction.atomic():
-            concept = Concept.objects.select_for_update(nowait=True).get(pk=self.pk)
+            concept = Concept.objects.select_for_update().get(pk=self.pk)
             if title_id not in concept.title_ids:
                 concept.title_ids.append(title_id)
                 concept.save(update_fields=['title_ids'])

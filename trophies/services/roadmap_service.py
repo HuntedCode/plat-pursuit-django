@@ -25,6 +25,8 @@ import re
 from django.db import transaction
 from django.db.models import Count, Prefetch
 
+from trophies.services.concept_merge import hold_concept
+
 logger = logging.getLogger('psn_api')
 
 
@@ -162,18 +164,22 @@ class RoadmapService:
         Each CTG gets its own Roadmap. When a writer opens the editor for a
         CTG that doesn't have one yet, we seed an empty draft on the spot
         so the editor view always has a target to attach the lock to.
+        None when the concept has no such group, or is itself gone.
         """
         from trophies.models import Roadmap, ConceptTrophyGroup
 
-        try:
-            ctg = concept.concept_trophy_groups.get(trophy_group_id=trophy_group_id)
-        except ConceptTrophyGroup.DoesNotExist:
-            return None
+        with transaction.atomic():
+            if not hold_concept(concept.pk):
+                return None
+            try:
+                ctg = concept.concept_trophy_groups.get(trophy_group_id=trophy_group_id)
+            except ConceptTrophyGroup.DoesNotExist:
+                return None
 
-        roadmap, _ = Roadmap.objects.get_or_create(
-            concept=concept,
-            concept_trophy_group=ctg,
-        )
+            roadmap, _ = Roadmap.objects.get_or_create(
+                concept=concept,
+                concept_trophy_group=ctg,
+            )
 
         return (
             Roadmap.objects

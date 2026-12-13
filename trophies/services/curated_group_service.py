@@ -31,14 +31,15 @@ from dataclasses import dataclass, field
 
 from dataclasses import replace
 
-from django.db import connection, transaction
+from django.db import transaction
 from django.db.models import Count, Exists, OuterRef, Q
 
 from core.models import AdminAction
 from core.services import audit
 from trophies.models import (
-    ConceptTrophyGroup, Game, ProfileGame, ProfileTrophyGroup, Trophy, TrophyGroup, clean_title_field,
+    Concept, ConceptTrophyGroup, Game, ProfileGame, ProfileTrophyGroup, Trophy, TrophyGroup, clean_title_field,
 )
+from trophies.services.catalogue_locks import CONCEPT, GAME, lock, lock_advisory, operation
 from trophies.services.concept_merge import DeletionRefused, guarded_delete, trophy_group_deletion_blockers
 from trophies.util_modules.curated_groups import (
     BASE_GROUP, CURATED_PREFIX, MAX_CURATED_GROUPS, curated_group_id, curated_q, is_curated_group_id,
@@ -90,9 +91,8 @@ def apply_split(game, packs, *, actor, reason):
     """
     reason = audit.require_reason(reason, CuratedGroupError)
     packs = _cleaned(packs)
-    with transaction.atomic():
-        _lock_splits()
-        game = Game.objects.select_for_update().get(pk=game.pk)
+    with operation():
+        game = _lock_for_split(game)
         result = _apply(game, packs)
         _record(game, packs, result, actor, reason)
     # After the commit: a failure here leaves the split in place with stale standings, and re-running
@@ -129,9 +129,8 @@ def _list_shape(game):
 def preview_split(game, packs):
     """What apply_split would do, without keeping any of it: the same validation and the same moves inside
     a transaction that is rolled back. No audit entry, no standings rebuild."""
-    with transaction.atomic():
-        _lock_splits()
-        game = Game.objects.select_for_update().get(pk=game.pk)
+    with operation():
+        game = _lock_for_split(game)
         result = _apply(game, _cleaned(packs))
         transaction.set_rollback(True)
     return result
@@ -144,9 +143,18 @@ def _cleaned(packs):
     return [replace(p, name=clean_title_field(p.name.strip())) for p in packs]
 
 
-def _lock_splits():
-    with connection.cursor() as cursor:
-        cursor.execute('SELECT pg_advisory_xact_lock(%s)', [SPLIT_LOCK_KEY])
+def _lock_for_split(game):
+    """Everything a split locks, in the catalogue order: other splits, the list, its concept. Returns the list as it
+    now is. The concept is held so that no merge moves it, and no rating or roadmap reaches one of its groups, between
+    this split's checks and its commit. A badge stage still can: it names the group, not the concept. Removing a group
+    therefore goes through the guarded delete, which looks again under the group's own lock."""
+    lock_advisory(SPLIT_LOCK_KEY)
+    if not lock(Game, [game.pk], rank=(GAME,)):
+        raise CuratedGroupError('This list no longer exists.')
+    game = Game.objects.get(pk=game.pk)
+    if game.concept_id:
+        lock(Concept, [game.concept_id], rank=(CONCEPT,))
+    return game
 
 
 def _apply(game, packs):

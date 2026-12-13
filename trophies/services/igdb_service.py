@@ -13,6 +13,7 @@ from django.db import IntegrityError
 from django.utils.text import slugify
 
 from trophies.models import Company, ConceptCompany, IGDBMatch
+from trophies.services.catalogue_locks import LockOrderError, locks_held
 from trophies.util_modules.cache import redis_client
 
 logger = logging.getLogger('psn_api')
@@ -349,6 +350,11 @@ class IGDBService:
         Returns:
             list: Parsed JSON response (list of results)
         """
+        if locks_held():
+            # Other workers are waiting on this transaction, and one request can take over a minute.
+            logger.error('IGDB /%s requested while holding catalogue locks', endpoint, stack_info=True)
+            if getattr(settings, 'CATALOGUE_REFUSE_NETWORK_UNDER_LOCKS', False):
+                raise LockOrderError(f'IGDB /{endpoint} requested while holding catalogue locks')
         if cls._debug_scoring:
             # Print the outgoing Apicalypse query so users can paste it into
             # IGDB's API explorer or curl to reproduce against the vendor.

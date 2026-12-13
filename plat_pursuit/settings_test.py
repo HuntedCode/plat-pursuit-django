@@ -104,6 +104,9 @@ STORAGES = {
 # Fast password hashing so creating users in tests isn't bcrypt-slow.
 PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
 
+# An IGDB call made while a catalogue lock is held fails the test. Production only logs it.
+CATALOGUE_REFUSE_NETWORK_UNDER_LOCKS = True
+
 # Dummy Stripe key so any module-level / runtime use doesn't need a real secret.
 import stripe  # noqa: E402
 
