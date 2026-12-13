@@ -1,6 +1,5 @@
 # users/views.py
 import json
-import uuid
 import pytz
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
@@ -1153,7 +1152,7 @@ def stripe_webhook(request):
 def paypal_webhook(request):
     """Handle incoming PayPal webhook events."""
     from django.core.cache import cache
-    from users.services.paypal_service import ActivationUnconfirmed, PayPalService
+    from users.services.paypal_service import PayPalService
 
     raw_body = request.body
     try:
@@ -1166,42 +1165,18 @@ def paypal_webhook(request):
         logger.error("PayPal webhook: signature verification failed")
         return HttpResponse(status=400)
 
-    event_type = event_data.get('event_type', '')
-    resource = event_data.get('resource', {})
-
     # Idempotency: skip duplicate webhook deliveries (PayPal guarantees at-least-once)
     transmission_id = request.META.get('HTTP_PAYPAL_TRANSMISSION_ID', '')
     if transmission_id:
         cache_key = f'paypal_webhook:{transmission_id}'
         # cache.add is an atomic set-if-absent, so two concurrent redeliveries cannot both pass
-        # the way the old get-then-set pair could.
-        claim = uuid.uuid4().hex
-        if not cache.add(cache_key, claim, timeout=60):
-            # A failed add has TWO meanings. Our cache swallows connection errors, so with Redis away it looks
-            # exactly like a duplicate, and answering 200 would tell PayPal never to send the event again.
-            # So read the key back. True: a delivery went on to be handled, and this is a duplicate. Our own
-            # claim: Redis took it but the reply was lost, so carry on. Anything else proves nothing, so ask
-            # PayPal to retry, which it does for up to three days. The claim is short for that reason: one
-            # that was refused here is gone before long, and the retry is not taken for a duplicate of it.
-            holder = cache.get(cache_key)
-            if holder is True:
-                logger.info(f"PayPal webhook duplicate skipped: {transmission_id}")
-                return HttpResponse(status=200)
-            if holder != claim:
-                logger.error("PayPal webhook: duplicate check unavailable, asking PayPal to send it again")
-                return HttpResponse(status=503)
+        # the way the old get-then-set pair could. 7 day TTL.
+        if not cache.add(cache_key, True, timeout=60 * 60 * 24 * 7):
+            logger.info(f"PayPal webhook duplicate skipped: {transmission_id}")
+            return HttpResponse(status=200)
 
-    # Before the event is marked as handled, because this can end in asking PayPal to send it again.
-    activation_confirmed = None
-    if event_type == 'BILLING.SUBSCRIPTION.ACTIVATED':
-        try:
-            activation_confirmed = PayPalService.confirm_activation(resource)
-        except ActivationUnconfirmed as reason:
-            logger.error(f"PayPal webhook: activation not confirmed, asking PayPal to send it again: {reason}")
-            return HttpResponse(status=503)
-
-    if transmission_id:
-        cache.set(cache_key, True, timeout=60 * 60 * 24 * 7)
+    event_type = event_data.get('event_type', '')
+    resource = event_data.get('resource', {})
 
     logger.info(f"PayPal webhook received: {event_type}")
 
@@ -1220,7 +1195,7 @@ def paypal_webhook(request):
         # Fall through to subscription handler if not a donation capture
 
     try:
-        PayPalService.handle_webhook_event(event_type, resource, activation_confirmed)
+        PayPalService.handle_webhook_event(event_type, resource)
     except Exception:
         logger.exception(f"Error processing PayPal webhook event {event_type}")
 
