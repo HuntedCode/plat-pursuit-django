@@ -115,6 +115,8 @@ PlatPursuit has custom management commands in 8 Django apps: `trophies` (most of
 |---------|---------|-----------|---------------|
 | `backfill_subscription_periods` | Create SubscriptionPeriod records for existing premium subscribers who don't have one, using a specified start date. | `--start` (required, format: YYYY-MM-DD), `--dry-run` | `python manage.py backfill_subscription_periods --start 2026-01-20 --dry-run` |
 | `audit_subscription_status` | Report where premium and payment disagree, by asking Stripe and PayPal. Read only: it has no option that changes anything. Refuses to run outside live mode. | `--no-email` | `python manage.py audit_subscription_status` |
+| `end_expired_memberships` | The nightly membership check: the report above, and who would lose access because their paid time is over. Ends nobody unless `MEMBERSHIP_ENDINGS_ENABLED` is set. A step of `nightly`. | none | `python manage.py end_expired_memberships` |
+| `correct_membership` | Look at one member, end a membership whose paid time is over, or give back one that ended. Changes nothing without `--apply`. See [Put One Member Right](../architecture/payment-webhooks.md#put-one-member-right). | `--end`, `--give-back`, `--until`, `--reason`, `--apply` | `python manage.py correct_membership 123 --give-back --until 2027-01-31 --reason "Jo: ..."` |
 | `bootstrap_support_skus` | Idempotently create the supporter ladder's Stripe products/prices and PayPal products/plans, then print the constants blocks to paste. Never edits source. | `--provider`, `--dry-run`, `--live-ok` | `python manage.py bootstrap_support_skus --dry-run` |
 | `migrate_legacy_tiers` | Move grandfathered tier holders onto the supporter ladder. Stripe gets a real price swap; PayPal is adopted in place (its plan keeps billing). One-time, but safe to re-run: a matching price still re-derives the tier, which is how an interrupted run is repaired. | `--fix`, `--provider`, `--live-ok` | `python manage.py migrate_legacy_tiers` (report), then `--fix --provider paypal` |
 
@@ -178,6 +180,7 @@ Commands for staff to run manually as needed.
 | `backfill_shovelware` | One-shot wipe + rebuild of shovelware state (use after migrations / major data corrections) |
 | `lock_admin_concepts` | Lock concepts with admin-duplicate suffixes |
 | `audit_subscription_status` | Verify premium users against payment provider status |
+| `correct_membership` | End or give back the membership of one member (preview first) |
 | `sync_all_discord_roles` | Re-push Discord roles for all verified users |
 | `clean_titles` | Strip symbols and normalize titles across all models |
 | `test_email_system` | Send preview emails for any template |

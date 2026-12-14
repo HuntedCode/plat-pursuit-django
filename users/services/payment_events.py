@@ -15,7 +15,7 @@ import logging
 from typing import NamedTuple, Optional
 
 from django.db import transaction
-from django.db.models import F
+from django.db.models import Exists, F, OuterRef
 from django.utils import timezone
 from djstripe.models import Event as StripeMirrorEvent, Subscription
 
@@ -168,10 +168,20 @@ def process(event) -> bool:
         return record is not None and _completed_after_all(record.pk, error)
 
 
+def unfinished_events():
+    """Events that are still open, unless a later one of the same kind for that subscription was finished. One that
+    staff closed says nothing about the others."""
+    finished_later = PaymentEvent.objects.filter(
+        provider=OuterRef('provider'), event_type=OuterRef('event_type'),
+        subscription_id=OuterRef('subscription_id'), received_at__gt=OuterRef('received_at'),
+        completed_at__isnull=False).exclude(subscription_id='').exclude(result=PaymentEvent.CLOSED)
+    return PaymentEvent.objects.filter(~Exists(finished_later), completed_at__isnull=True)
+
+
 def _handle(event, record_id: int) -> bool:
     """One attempt. False when another delivery of the same event has finished it."""
     member = event.member()
-    before = _membership(member)
+    before = membership_state(member)
     if member is not None:
         PaymentEvent.objects.filter(pk=record_id).update(user=member)   # so a failure can be traced to them
     prepared = event.prepare(member)
@@ -182,7 +192,7 @@ def _handle(event, record_id: int) -> bool:
         member = event.member()
         if member is not None:
             SubscriptionService.lock_member(member)
-        if _membership(member) != before:
+        if membership_state(member) != before:
             raise MembershipChanged('the membership kept changing at the same moment')
         linked = member.paypal_subscription_id if member else None
         handled = event.apply(prepared)
@@ -195,7 +205,7 @@ def _handle(event, record_id: int) -> bool:
     return True
 
 
-def _membership(member: Optional[CustomUser]) -> Optional[tuple]:
+def membership_state(member: Optional[CustomUser]) -> Optional[tuple]:
     """Everything a decision about this member rests on. The count notices an event that changed no field."""
     if member is None:
         return None

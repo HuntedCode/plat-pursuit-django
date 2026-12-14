@@ -362,6 +362,10 @@ class MembershipEnding(models.Model):
     event_type = models.CharField(max_length=100, blank=True, default='')
     ended_at = models.DateTimeField(auto_now_add=True)
     farewell = models.CharField(max_length=10, default=NOT_NEEDED, choices=FAREWELLS)
+    given_back_until = models.DateTimeField(
+        null=True, blank=True,
+        help_text="Staff gave access back until this date although it was not paid for. Nothing automatic ends it "
+                  "earlier, and it earns no tenure.")
 
     class Meta:
         ordering = ['-ended_at']

@@ -122,11 +122,41 @@ def test_access_ends_once_with_a_record_and_one_email(stopping):
     assert MembershipEnding.objects.count() == 1 and len(told(member.user)) == 1
 
 
+def the_date_passes(member, days=1):
+    field = 'paypal_cancel_at' if member.name == 'paypal' else 'stripe_access_until'
+    CustomUser.objects.filter(pk=member.user.pk).update(**{field: timezone.now() - timedelta(days=days)})
+
+
+def test_nobody_loses_access_before_the_date_they_were_shown(ended_by):
+    """What the provider says can change afterwards, or staff saved a later date on the account page."""
+    member, status = ended_by
+    member.stop(status, paid_days_ago=5, event_id='evt-1')
+    shown = date_shown(member.user)
+
+    assert member.stop(status, paid_days_ago=20, event_id='evt-2') == 200
+    assert date_shown(member.user) == shown, 'nor is the date brought forward'
+    assert member.stop(status, paid_days_ago=40, event_id='evt-3') == 200
+    assert member.membership() == ('backer', member.name, True) and date_shown(member.user) == shown
+    assert not MembershipEnding.objects.exists() and told(member.user) == []
+
+
+@pytest.mark.parametrize('days, kept', [(1, False), (3, True)])
+def test_the_provider_can_end_it_up_to_two_days_before_the_date_shown(paypal, days, kept):
+    """Our date and PayPal's can differ by that much, and then PayPal's word counts."""
+    paypal.start('evt-0')
+    CustomUser.objects.filter(pk=paypal.user.pk).update(paypal_cancel_at=timezone.now() + timedelta(days=days))
+    paypal.paid = timezone.now() - timedelta(days=30)       # so the paid time is over now, or tomorrow
+    paypal.status = 'expired'
+    assert paypal.send('BILLING.SUBSCRIPTION.EXPIRED', 'evt-1') == 200
+    assert (paypal.membership()[0] == 'backer') is kept
+
+
 def test_the_end_date_goes_with_the_membership(ended_by):
     """Left behind, it would be read as the end of whatever premium they get next."""
     member, status = ended_by
     member.stop(status, paid_days_ago=10, event_id='evt-1')
     assert date_shown(member.user)
+    the_date_passes(member)
     member.stop(status, paid_days_ago=40, event_id='evt-2')
     assert member.membership() == (None, None, False)
     assert member.user.paypal_cancel_at is None and member.user.stripe_access_until is None
@@ -599,6 +629,7 @@ def test_a_subscription_under_another_customer_of_the_same_member_counts(via_str
     assert via_stripe.stop('canceled', paid_days_ago=40, event_id='evt-1') == 200
     assert via_stripe.membership() == ('backer', 'stripe', True)
     assert days_left(via_stripe.user) == 24
+    the_date_passes(via_stripe)
 
     via_stripe.others = [({'id': 'sub_b', 'customer': 'cus_b', 'status': 'active'}, [])]
     assert via_stripe.send('customer.subscription.updated', 'evt-2') == 503
@@ -1237,6 +1268,43 @@ def test_a_live_stripe_subscription_comes_before_a_stopped_one_at_paypal(paypal,
     with patch.object(PayPalService, 'get_subscription_details', side_effect=answers):
         assert paypal.send('BILLING.SUBSCRIPTION.SUSPENDED', 'evt-b', other) == 200
     assert paypal.membership() == ('backer', 'stripe', True) and paypal.user.stripe_access_until is None
+
+
+@pytest.mark.parametrize('status', ['active', 'trialing', 'past_due'])
+def test_an_event_about_a_cancelled_subscription_does_not_hide_the_one_that_goes_on(via_stripe, status):
+    """The cancelled one has the later date. It must not become the end of their access. While our copy does not
+    know the other one, the event stays open."""
+    via_stripe.start('evt-0')
+    via_stripe.others = [({'id': 'sub_b', 'customer': 'cus_a', 'status': status}, month(20))]
+    assert via_stripe.stop('canceled', paid_days_ago=1, event_id='evt-1') == 503
+    assert via_stripe.membership() == ('backer', 'stripe', True) and date_shown(via_stripe.user) is None
+
+    Subscription.objects.create(id='sub_b', customer_id='cus_a', livemode=False, stripe_data={'status': status})
+    assert via_stripe.stop('canceled', paid_days_ago=1, event_id='evt-1') == 200
+    assert via_stripe.membership() == ('backer', 'stripe', True) and date_shown(via_stripe.user) is None
+
+
+@pytest.mark.parametrize('status', ['active', 'trialing', 'past_due'])
+def test_with_two_subscriptions_at_each_provider_the_live_one_takes_over(paypal, via_stripe, status):
+    """Their PayPal one ends. Left are another at PayPal that stopped with paid time, one like that at Stripe, and
+    one at Stripe that goes on."""
+    both_of_one_member(paypal, via_stripe)
+    via_stripe.status, via_stripe.paid = 'canceled', timezone.now() - timedelta(days=1)
+    via_stripe.others = [({'id': 'sub_b', 'customer': 'cus_a', 'status': status}, month(20))]
+    paypal.paid = timezone.now()
+    assert pay(paypal) == 200
+    CustomUser.objects.filter(pk=paypal.user.pk).update(subscription_provider='paypal', paypal_subscription_id='I-B')
+    read = paypal.read
+
+    def answers(sub_id):
+        paid = timezone.now() - timedelta(days=40)
+        return read(sub_id) | ({'billing_info': {'last_payment': {'time': paid.isoformat()}}} if sub_id == 'I-B' else {})
+    paypal.status = 'suspended'
+    with patch.object(PayPalService, 'get_subscription_details', side_effect=answers):
+        assert paypal.send('BILLING.SUBSCRIPTION.SUSPENDED', 'evt-b',
+                           {'id': 'I-B', 'custom_id': str(paypal.user.pk)}) == 200
+    assert paypal.membership() == ('backer', 'stripe', True)
+    assert paypal.user.stripe_access_until is None and not MembershipEnding.objects.exists()
 
 
 @pytest.mark.parametrize('stripe_status, customer, paid, outcome', [

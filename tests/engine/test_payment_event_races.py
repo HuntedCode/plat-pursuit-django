@@ -4,6 +4,7 @@ The staging: one delivery has made its change and is held just before it is save
 test waits until PostgreSQL itself reports it blocked. Then the first is let go and both run to the end.
 """
 import threading
+from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
@@ -17,6 +18,7 @@ from tests import concurrency
 from tests.factories import ProfileFactory
 from users.constants import PAYPAL_LADDER_PLANS
 from users.models import MembershipEnding, PaymentEvent, SubscriptionPeriod
+from users.services import membership_expiry, membership_recovery
 from users.services.payment_events import PayPalEvent, process
 from users.services.paypal_service import PayPalService
 from users.services.subscription_service import SubscriptionService
@@ -258,3 +260,91 @@ def test_one_message_that_fails_does_not_stop_the_next(paypal):
     with patch('users.services.subscription_service.send_subscription_notification', side_effect=RuntimeError):
         assert process(event(user, 'ACTIVATED', 'I-A', 'evt-1')) is True
     assert EmailLog.objects.filter(user=user, email_type='subscription_welcome').exists()
+
+
+# ── the nightly check ────────────────────────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def expired(paypal, hold_ending):
+    """A member whose PayPal subscription was cancelled without our hearing of it, and has run out."""
+    user = ProfileFactory().user
+    paypal['I-OLD'] = ('ACTIVE', 1)
+    assert process(event(user, 'ACTIVATED', 'I-OLD', 'evt-old'))
+    paypal['I-OLD'] = ('CANCELLED', 1)
+    return user
+
+
+@pytest.fixture
+def hold_ending(monkeypatch):
+    """Start an ending by the nightly check, and hold it once its change is made and not yet saved."""
+    reached, release = threading.Event(), threading.Event()
+    real = SubscriptionService.deactivate_subscription
+
+    def deactivate(*args, **kwargs):
+        real(*args, **kwargs)
+        if threading.current_thread().name == 'held night':
+            reached.set()
+            assert release.wait(concurrency.JOIN_SECONDS), 'the test never let it go'
+
+    monkeypatch.setattr(SubscriptionService, 'deactivate_subscription', staticmethod(deactivate))
+
+    def start(user):
+        worker = concurrency.start(lambda: membership_expiry.end(user.pk, 'nightly check'), 'held night')
+        assert reached.wait(concurrency.JOIN_SECONDS), 'it never got as far as its change'
+        return worker, release
+
+    return start
+
+
+def test_two_nights_at_once_end_a_membership_once(expired, hold_ending):
+    """Render starts a second run, or staff run the command by hand while the night is at it."""
+    held, release = hold_ending(expired)
+    other = concurrency.start(lambda: membership_expiry.end(expired.pk, 'staff command'), 'other')
+    other.wait_until_blocked()
+    release.set()
+
+    assert held.finish().result == 'ended'
+    second = other.finish()
+    assert (second.result, second.detail) == ('held', 'the membership is already over')
+    assert membership(expired) == (None, None) and MembershipEnding.objects.get().event_type == 'nightly check'
+    assert EmailLog.objects.filter(user=expired, email_type='subscription_cancelled').count() == 1
+
+
+def test_a_new_membership_waits_for_the_night_and_then_stands(paypal, expired, hold_ending):
+    paypal['I-NEW'] = ('ACTIVE', 10)
+    held, release = hold_ending(expired)
+    other = concurrency.start(lambda: process(event(expired, 'ACTIVATED', 'I-NEW', 'evt-new', 'patron')), 'other')
+    other.wait_until_blocked()
+    release.set()
+
+    assert (held.finish().result, other.finish()) == ('ended', True)
+    assert membership(expired) == ('patron', 'I-NEW')
+    assert SubscriptionPeriod.objects.filter(user=expired, ended_at=None).count() == 1
+
+
+def test_the_night_ends_nobody_whose_new_membership_is_just_starting(paypal, expired, hold):
+    """It does not even wait: the event is already written down, and is not finished."""
+    paypal['I-NEW'] = ('ACTIVE', 10)
+    held, release = hold(event(expired, 'ACTIVATED', 'I-NEW', 'evt-new', 'patron'))
+    outcome = membership_expiry.end(expired.pk, 'nightly check')
+    release.set()
+
+    assert outcome.result == 'held' and outcome.detail.endswith('is still open') and held.finish() is True
+    assert membership(expired) == ('patron', 'I-NEW') and not MembershipEnding.objects.exists()
+
+
+def test_giving_back_during_an_event_is_refused_and_works_after_it(paypal, expired, hold):
+    """The old subscription sends another event at that moment."""
+    assert membership_expiry.end(expired.pk, 'nightly check').result == 'ended'
+    until = timezone.now() + timedelta(days=30)
+    held, release = hold(event(expired, 'CANCELLED', 'I-OLD', 'evt-late'))
+    staff = concurrency.start(
+        lambda: membership_recovery.give_back(type(expired).objects.get(pk=expired.pk), until, 'Jo: tested'), 'staff')
+    staff.wait_until_blocked()
+    release.set()
+    assert held.finish() is True
+    with pytest.raises(membership_recovery.NotPossible, match='changed at the same moment'):
+        staff.finish()
+    assert membership(expired) == (None, None), 'they look again and do it once more'
+    membership_recovery.give_back(type(expired).objects.get(pk=expired.pk), until, 'Jo: tested')
+    assert membership(expired) == ('backer', 'I-OLD') and SubscriptionService.given_until(expired) == until

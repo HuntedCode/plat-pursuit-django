@@ -25,6 +25,9 @@ The payment architecture has four key design decisions:
 | `users/services/access_rule.py` | The access rule: does what a member paid for still cover them? Pure decisions, no database or network |
 | `users/services/stripe_evidence.py` | `stripe_standing()`: asks Stripe what a member has paid for, over all their subscriptions |
 | `users/services/membership_reconciliation.py` | Compares premium with payments by asking both providers. Read only. Behind `audit_subscription_status` |
+| `users/services/membership_expiry.py` | Who loses access because their paid time is over, when no event said so. Behind `end_expired_memberships`, off by default |
+| `users/services/membership_recovery.py` | Gives back a membership that ended. Behind `correct_membership` |
+| `users/services/membership_report.py` | The report as text and as a mail |
 | `users/views.py` | `stripe_webhook()` and `paypal_webhook()` HTTP handlers, `subscribe()` checkout view, `subscribe_success()` return handler, `SubscriptionManagementView`, `paypal_cancel_subscription()` |
 | `fundraiser/services/donation_service.py` | One-time payment checkout creation (Stripe `mode='payment'`, PayPal Orders API v2), donation completion, badge claiming, receipt/notification emails |
 | `fundraiser/models.py` | `Fundraiser`, `Donation`, and `DonationBadgeClaim` models |
@@ -59,7 +62,7 @@ One row per webhook event, unique on provider and event id. `completed_at` is em
 
 ### MembershipEnding (users/models.py)
 
-One row per ending: what the member had, what was paid for, what the provider said, and whether the farewell email went out. Unique on provider, subscription and paid-through date, so one episode is recorded and announced once, and somebody who pays again and stops again gets a second one. It is kept when the account is deleted. Read only in the admin, except for sending a farewell that did not go out.
+One row per ending: what the member had, what was paid for, what the provider said, and whether the farewell email went out. Unique on provider, subscription and paid-through date, so one episode is recorded and announced once, and somebody who pays again and stops again gets a second one. It is kept when the account is deleted. `given_back_until` is set when staff gave the access back without a payment behind it, see [Put One Member Right](#put-one-member-right). Read only in the admin, except for sending a farewell that did not go out.
 
 ### Donation (fundraiser/models.py)
 
@@ -240,7 +243,8 @@ During `past_due` status, premium features remain active but the `SubscriptionPe
 
 1. Before anything is locked, the provider is asked: Stripe for the member's subscriptions and, for stopped ones, the
    paid invoices. PayPal for the subscription as it is now. A Stripe member who is paying costs no extra request.
-2. [The access rule](#the-access-rule) answers. With several Stripe subscriptions, the best answer wins.
+2. [The access rule](#the-access-rule) answers. With several Stripe subscriptions, the best answer wins. One that goes
+   on always comes before one that has stopped with paid time left, whatever the dates are.
 3. Under the lock:
 
 | Answer | What happens |
@@ -251,8 +255,12 @@ During `past_due` status, premium features remain active but the `SubscriptionPe
 | Unknown, or the provider cannot be read | Nothing changes, 503, and the event stays visible. Somebody without a Stripe membership has nothing to lose, so for them only `invoice.paid` is kept open |
 
 - **`deactivate_subscription()` refuses to work without evidence** (`Ending`), unless staff end the membership.
-- **No date ends anybody by itself.** Somebody who is kept until a date keeps premium after it until an event ends it. The
-  membership report lists them.
+- **Nobody loses access before the date they were shown**, or the date staff gave them, unless staff end it. A saved date
+  that is still to come is never brought forward either. One exception: our date and the provider's can differ by a day or two,
+  so when the provider's own answer says that the paid time is over, up to two days before our date, it ends. That never
+  applies to the date staff gave with `--give-back`, which is exact. A date typed on the account page is a saved date.
+- **No date ends anybody by itself.** Somebody who is kept until a date keeps premium after it until an event or
+  [the nightly check](#the-nightly-check) ends it. The nightly check is report only for now, so it lists them.
 - **`invoice.paid`, `checkout.session.completed` and `customer.subscription.created` never end a membership.** They can give one:
   a stopped subscription with paid time left gives access until that time is over. An old invoice paid late gives nothing.
 - **Memberships whose paid time was over before 2026-12-01 are settled by staff.** No event ends one
@@ -486,6 +494,64 @@ Premium with no `subscription_provider` was given by us. **No provider event can
 - PayPal does not document how its subscription list is filtered. The report checks the list against the
   subscriptions we know, and calls itself incomplete if any are missing.
 - A member who joins or cancels during the run can appear as a mismatch. Run it again before acting.
+
+### The Nightly Check
+
+`end_expired_memberships` is a step of `nightly`. It mails the membership report with a section about endings on top: who
+would lose access because their paid time is over, and who is held, with the reason.
+
+**It is report only.** It ends somebody only with `MEMBERSHIP_ENDINGS_ENABLED=True` in the environment of the service it
+runs on. Leave that unset unless the founder has decided otherwise.
+
+When it is switched on, **nobody at all** is ended if:
+- the run is incomplete, for the report or for the second look at any member on the list;
+- more than three members are on the list. Held members count too. Each member counts once;
+- somebody pays for a live subscription that belongs to no member we know, because it could be theirs. The
+  report lists it. Put the customer on the right account, or cancel the subscription at the provider;
+- `AUDIT_REPORT_EMAIL` is not set, because then nobody would hear of it.
+
+**A member on the list is held if:**
+
+| Reason | Why |
+|---|---|
+| A payment event of theirs is open | It may be the payment that covers them |
+| Their page shows a date that is still to come, or staff gave them one | We promised it |
+| PayPal still calls a subscription of theirs active, also one we had no link to | PayPal is still trying to collect. However long that takes, this check ends nobody for it |
+| We heard of a later payment than PayPal shows | One of the two is wrong |
+| Our copy says that Stripe still collects | The checkout believes the copy, so they could not subscribe again. Renew the copy: in the admin, under dj-stripe *Subscriptions*, select that one subscription and use "Re-Sync Selected Instances" (never "Sync All") |
+| The paid time was over before 2026-12-01 | Staff settle those, also when a date that staff gave them has passed |
+
+The ending goes the same way as one by an event: ask the provider again, lock the member, check that nothing changed
+since, end. One member's trouble is undone for that member alone, and makes the night incomplete.
+
+**A night that does not count:** the command exits with an error if the run was incomplete or the report was not mailed,
+so `nightly` goes red. The mail's subject starts with **ACT TODAY** if somebody is paying and has no access. Put that
+member right the same day.
+
+### Put One Member Right
+
+`correct_membership <user id>` shows how things stand. With `--end` or `--give-back` it shows what would happen, and only
+`--apply` does it. `--reason` is required then, and goes to the staff log together with what was changed. Start it with
+your name, because the log cannot know who ran a command.
+
+| To do this | Use |
+|---|---|
+| End a membership whose paid time is over | `--end`. The same checks as every night and the same farewell email. Works while the nightly check is report only |
+| End one without telling the member, or one that `--end` refuses | "Force deactivate" on the staff subscriptions page |
+| Give back one that ended by mistake | `--give-back`. The provider is asked. If it confirms that a subscription covers them, that one is linked again, and it earns tenure from then on |
+| Give access that was not paid for | `--give-back --until 2027-01-31`. At most 366 days. It earns no tenure |
+| Change which Stripe customer an account belongs to | The account page in the admin. The next event for that customer reaches them |
+
+**Access that staff give until a date is not paid time**, and the two dates are kept apart. The account page goes on
+showing the end of the paid time. The given date is on the `MembershipEnding`, and the member sees the later of the two.
+No event and no nightly check ends it sooner, not even when a new subscription starts and stops in between. After that
+date it ends like any other, without a second farewell email. Two kinds do not end by themselves, not even with the
+nightly check switched on: members whose paid time was over before 2026-12-01, and members for whom the provider shows
+nothing at all. The report then names the date and says to use "force deactivate".
+
+**To change the date**, use "force deactivate" and then `--give-back` with the new one.
+
+No email goes out when something is given back.
 
 ## Subscription Tier Reference
 

@@ -24,7 +24,9 @@ from users.services.access_rule import (
     moment,
 )
 from users.services.stripe_evidence import stripe_standing
-from users.services.subscription_service import Ending, Replacement, SubscriptionService, Unsettled, after_commit
+from users.services.subscription_service import (
+    Ending, Replacement, SubscriptionService, Unreadable, Unsettled, after_commit,
+)
 
 logger = logging.getLogger('psn_api')
 
@@ -306,7 +308,7 @@ class PayPalService:
     def member_for(event_type: str, resource: dict):
         """The member this event is about, or None. Until an activation is handled, only the id we stamped on the
         subscription (`custom_id`) links the two. The other events use it too: one that comes in while the
-        activation is being worked on has to be noticed there (`payment_events._membership`).
+        activation is being worked on has to be noticed there (`payment_events.membership_state`).
 
         A payment carries no such id. When its subscription is no longer linked, because the membership ended or
         moved on, its earlier events say whose it is."""
@@ -379,6 +381,22 @@ class PayPalService:
         return Facts(
             ending=Ending(subscription_id, verdict.until, f'PayPal says {status}, last payment {paid_at:%Y-%m-%d}'),
             replacement=PayPalService._any_replacement(user, besides=subscription_id))
+
+    @staticmethod
+    def look_for_ending(user) -> Facts:
+        """What `_facts_for_stop` would say about the linked subscription if PayPal told us now that it has stopped.
+        For a check that no event asked for."""
+        from users.models import PaymentEvent
+        subscription_id = user.paypal_subscription_id
+        if not subscription_id:
+            raise Unsettled('no PayPal subscription is linked')
+        facts = PayPalService._facts_for_stop(user, 'check', subscription_id)
+        if facts.ending and PaymentEvent.objects.filter(
+                provider='paypal', event_type=PAID, subscription_id=subscription_id,
+                received_at__gte=facts.ending.paid_through - PAYPAL_RENEWAL_MARGIN,
+        ).exclude(result=PaymentEvent.CLOSED).exists():
+            raise Unsettled('we heard of a later payment than PayPal shows')
+        return facts
 
     @staticmethod
     def _any_replacement(user, besides: str) -> Optional[Replacement]:
@@ -574,6 +592,21 @@ class PayPalService:
         return True
 
     @staticmethod
+    def covering(subscription_id: str) -> Optional[Replacement]:
+        """This subscription, if PayPal says that it covers the member now. For giving back what ended."""
+        subscription = PayPalService._read_now(subscription_id) if subscription_id else None
+        verdict = judge_paypal(subscription or {}, timezone.now())
+        if verdict.answer != KEEP:
+            return None
+        stopped = subscription['status'] in PAYPAL_STOPPED
+        if stopped and not PayPalService._was_paid_while_it_went_on(subscription_id, subscription):
+            return None   # the payment may be for an old debt, so it confirms nothing
+        tier = PayPalService.get_tier_from_plan_id(subscription.get('plan_id'))
+        if not tier:
+            raise Unsettled('the plan is not one of ours')
+        return Replacement(subscription_id, tier, verdict.until if stopped else None)
+
+    @staticmethod
     def find_replacement(user, besides: str = '') -> Optional[Replacement]:
         """A PayPal subscription this member has lost the link to and that still covers them.
 
@@ -622,7 +655,7 @@ class PayPalService:
         except (requests.RequestException, ValueError, KeyError) as error:
             if getattr(getattr(error, 'response', None), 'status_code', None) == 404:
                 return None
-            raise Unsettled(f'PayPal could not be read ({type(error).__name__})') from error
+            raise Unreadable(f'PayPal could not be read ({type(error).__name__})') from error
 
     @staticmethod
     @transaction.atomic

@@ -112,6 +112,7 @@ class CustomUserAdmin(UserAdmin):
                 setattr(obj, name, value)
             if 'premium_tier' in typed and not obj.premium_tier:
                 obj.gifted_tier = None   # left behind, the mark could bring the gift back later
+                SubscriptionService.take_back_given_time(obj)
         super().save_model(request, obj, form, change)
         if 'premium_tier' in form.changed_data:
             SubscriptionService.reconcile_premium(obj)
@@ -197,7 +198,8 @@ class PaymentEventAdmin(admin.ModelAdmin):
 @admin.register(MembershipEnding)
 class MembershipEndingAdmin(admin.ModelAdmin):
     """Read only, except for sending a farewell email that did not go out."""
-    list_display = ('id', 'user', 'provider', 'tier', 'paid_through', 'ended_at', 'evidence', 'farewell')
+    list_display = ('id', 'user', 'provider', 'tier', 'paid_through', 'ended_at', 'evidence', 'farewell',
+                    'given_back_until')
     list_select_related = ('user',)
     list_filter = ('farewell', 'provider')
     search_fields = ('=id', 'subscription_id', 'user__email')

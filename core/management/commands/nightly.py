@@ -103,6 +103,9 @@ STEPS = [
     # Django's own command: deletes sessions that have already expired, which nothing else does. Signs nobody
     # out. Independent of every step above.
     ('expired sessions', 'clearsessions', {}),
+    # Who pays and who has premium, by asking Stripe and PayPal, and who loses access because their paid time is
+    # over. REPORT ONLY unless MEMBERSHIP_ENDINGS_ENABLED is set. Independent of every step above.
+    ('membership check', 'end_expired_memberships', {}),
     ('badge coverage audit', 'audit_badge_coverage', {}),
 ]
 

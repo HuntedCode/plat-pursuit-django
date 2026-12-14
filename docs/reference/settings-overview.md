@@ -34,6 +34,10 @@ Key Django settings, third-party integrations, and constants files used across P
 
 Stripe and PayPal each have test/live modes controlled by `STRIPE_MODE` and `PAYPAL_MODE` env vars. Each mode has its own set of keys, secrets, and webhook IDs. The settings file selects the correct set based on the mode value.
 
+### Nightly Membership Check
+
+`AUDIT_REPORT_EMAIL` is who gets the membership report. `MEMBERSHIP_ENDINGS_ENABLED` (default off) lets the check end memberships whose paid time is over, see [Payment & Webhooks](../architecture/payment-webhooks.md#the-nightly-check). Both are read by the service that runs `nightly`.
+
 ### Per-process DB timeouts
 
 `DB_STATEMENT_TIMEOUT_MS` / `DB_LOCK_TIMEOUT_MS` feed Postgres `statement_timeout` / `lock_timeout` through the connection `OPTIONS`. They are env vars rather than constants because the correct ceiling genuinely differs per process:
