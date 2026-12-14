@@ -273,5 +273,12 @@ def test_the_furthest_date_is_the_one_reported():
     assert best_verdict([near, far]) == far == best_verdict([far, near])
 
 
+@pytest.mark.parametrize('reason', ['paying', 'payment_retrying', 'retrying_for_long'])
+def test_one_that_goes_on_comes_before_one_that_has_stopped(reason):
+    """Whatever the dates say, the one that stopped is not what their access rests on."""
+    goes_on, stopped = Verdict(KEEP, reason, days(1)), Verdict(KEEP, 'paid_time_left', days(300))
+    assert best_verdict([stopped, goes_on]) is goes_on is best_verdict([goes_on, stopped])
+
+
 def test_no_subscription_at_all_is_unknown_not_over():
     assert best_verdict([]) == Verdict(UNKNOWN, 'no_subscription_found')

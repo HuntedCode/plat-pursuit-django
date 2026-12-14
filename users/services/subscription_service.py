@@ -16,7 +16,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.conf import settings
 from django.db import IntegrityError, transaction
-from django.db.models import F, Q, Value
+from django.db.models import F, Max, Q, Value
 from django.db.models.functions import Greatest
 from djstripe.models import Subscription, Customer, Price
 from users.constants import (
@@ -29,7 +29,8 @@ from users.constants import (
     PREMIUM_PERKS,
 )
 from users.services.access_rule import (
-    END, KEEP, SETTLED_BY_STAFF_BEFORE, STRIPE_LIVE, STRIPE_RETRY_LONG, STRIPE_STOPPED, TENURE_RULE_FROM, UNKNOWN,
+    END, KEEP, PAYPAL_RENEWAL_MARGIN, SETTLED_BY_STAFF_BEFORE, STRIPE_LIVE, STRIPE_RETRY_LONG, STRIPE_STOPPED,
+    TENURE_RULE_FROM, UNKNOWN,
 )
 from trophies.discord_utils.discord_notifications import send_subscription_notification
 from trophies.services.discord_roles import notify_bot_role_earned
@@ -47,6 +48,7 @@ class MembershipStatus(NamedTuple):
     provider: Optional[str] = None
     grace_until: Optional[datetime] = None   # set when state == 'grace'
     cancels_at: Optional[datetime] = None    # set when active but a cancel is scheduled
+    given: bool = False                      # state == 'grace', and staff gave that time: it was not paid for
     stripe_sub: Optional[Subscription] = None  # the djstripe row the state was read from
 
 
@@ -78,6 +80,22 @@ class Unsettled(Exception):
 
     The message is stored with the event for staff to read, so it never names a person or a provider's id.
     """
+
+
+class Unreadable(Unsettled):
+    """The provider did not answer, so nothing is known. Not a reason that staff can look into."""
+
+
+def stripe_ending(standing) -> Ending:
+    """The evidence for an ending, from a `StripeStanding` that says END."""
+    verdict, subscription = standing
+    return Ending(subscription['id'], verdict.until,
+                  f"Stripe says {subscription['status']}, and no paid invoice goes further")
+
+
+def settled_by_staff(paid_through: datetime) -> bool:
+    """Whether this membership was over before the rule began. Nothing automatic ends one of those."""
+    return paid_through < SETTLED_BY_STAFF_BEFORE
 
 
 def decides_membership(event_type: str) -> bool:
@@ -351,15 +369,22 @@ class SubscriptionService:
         return min(timezone.now(), max(paid_through, TENURE_RULE_FROM)) if paid_through else timezone.now()
 
     @staticmethod
-    def _saved_end(user) -> Optional[datetime]:
+    def shown_until(user) -> Optional[datetime]:
         """The end of the paid time that we saved when the provider stopped, or None while it goes on."""
         return user.paypal_cancel_at if user.subscription_provider == 'paypal' else user.stripe_access_until
+
+    @staticmethod
+    def given_until(user) -> Optional[datetime]:
+        """Until when staff gave this member access that was not paid for, or None when that is over."""
+        from users.models import MembershipEnding
+        return MembershipEnding.objects.filter(
+            user=user, given_back_until__gt=timezone.now()).aggregate(last=Max('given_back_until'))['last']
 
     @staticmethod
     def _unpaid_since(user) -> Optional[datetime]:
         """The saved date, once it has passed without anything ending the membership. What comes after it was not paid
         for. None for a membership that staff settle, because its tenure stays as it is."""
-        saved_end = SubscriptionService._saved_end(user)
+        saved_end = SubscriptionService.shown_until(user)
         return saved_end if saved_end and SETTLED_BY_STAFF_BEFORE <= saved_end < timezone.now() else None
 
     @staticmethod
@@ -411,7 +436,7 @@ class SubscriptionService:
             logger.warning(f"User {user.pk} held premium with no provider; kept it as a gift before activating")
 
         never_ended = bool(user.premium_tier) and user.subscription_provider == provider
-        saved_end = SubscriptionService._saved_end(user)
+        saved_end = SubscriptionService.shown_until(user)
         if saved_end and saved_end < timezone.now():
             # Nothing ended it when the paid time ran out. What starts now is a new membership, and the time in
             # between was not paid for.
@@ -452,13 +477,8 @@ class SubscriptionService:
         if hasattr(user, 'profile') and event_type in activation_events and is_premium:
             after_commit(lambda: send_subscription_notification(user))
 
-        # Idempotent role assignment: re-apply on every activation (including renewals)
-        # so roles self-heal if the user rejoined the server or the bot had an outage.
-        if hasattr(user, 'profile') and is_premium and user.profile.is_discord_verified and user.profile.discord_id:
-            profile = user.profile
-            role_id = SubscriptionService._discord_role_for_tier(user.premium_tier)
-            if role_id:
-                after_commit(lambda p=profile, r=role_id: notify_bot_role_earned(p, r))
+        if is_premium:
+            SubscriptionService._give_discord_role(user)
 
         # Welcome email for new subscriptions (not upgrades/recoveries)
         if hasattr(user, 'profile') and event_type in activation_events and is_premium:
@@ -470,6 +490,40 @@ class SubscriptionService:
         # retired with the legacy engine.)
 
         return is_premium
+
+    @staticmethod
+    def _give_discord_role(user) -> None:
+        """Re-applied on every activation (including renewals), so roles self-heal if the user rejoined the server
+        or the bot had an outage."""
+        if hasattr(user, 'profile') and user.profile.is_discord_verified and user.profile.discord_id:
+            role_id = SubscriptionService._discord_role_for_tier(user.premium_tier)
+            if role_id:
+                after_commit(lambda p=user.profile, r=role_id: notify_bot_role_earned(p, r))
+
+    @staticmethod
+    @transaction.atomic
+    def give_access(user, ending, until: datetime) -> None:
+        """Give a member back what ended, until a date, although it was not paid for (`MembershipEnding`).
+
+        The date is kept apart from the paid-until date, which stays where the payments put it. So this time earns no
+        tenure and opens no period, and a subscription that starts meanwhile is a new one. The caller has locked the
+        member and checked that they have no premium.
+        """
+        user.premium_tier = ending.tier
+        user.subscription_provider = ending.provider
+        paid_until = ending.paid_through or ending.ended_at
+        fields = ['premium_tier', 'subscription_provider']
+        if ending.provider == 'paypal':
+            user.paypal_subscription_id, user.paypal_cancel_at = ending.subscription_id or None, paid_until
+            fields += ['paypal_subscription_id', 'paypal_cancel_at']
+        else:
+            user.stripe_access_until = paid_until
+            fields.append('stripe_access_until')
+        user.save(update_fields=fields)
+        ending.given_back_until = until
+        ending.save(update_fields=['given_back_until'])
+        SubscriptionService.reconcile_premium(user)
+        SubscriptionService._give_discord_role(user)
 
     @staticmethod
     def _discord_role_for_tier(tier: Optional[str]) -> Optional[int]:
@@ -495,6 +549,8 @@ class SubscriptionService:
 
         SO DOES A MEMBER WHO IS STILL PAYING. With a `replacement` they move to that subscription instead.
 
+        AND NOBODY LOSES ACCESS BEFORE THE DATE THEY WERE SHOWN, or were given by staff. Only staff can do that.
+
         Args:
             user: CustomUser instance
             provider: 'stripe' or 'paypal'
@@ -512,6 +568,10 @@ class SubscriptionService:
         if original_tier and not user.subscription_provider and not by_staff:
             logger.warning(f"{provider} event {event_type} ignored for user {user.pk}: their premium was a gift")
             return
+        if original_tier and not by_staff and SubscriptionService._kept_past(user, ending, replacement):
+            logger.warning(f"{provider} event {event_type} ended nothing for user {user.pk}: they have access until "
+                           f"a later date")
+            return
         if replacement:
             logger.error(f"User {user.pk}'s {provider} membership ended, but another subscription still "
                          f"covers them, so that one is linked now")
@@ -519,7 +579,7 @@ class SubscriptionService:
                 user, replacement.tier, replacement.provider, cancel_at=replacement.cancel_at,
                 paypal_subscription_id=replacement.subscription_id if replacement.provider == 'paypal' else None)
             return
-        if not by_staff and ending.paid_through < SETTLED_BY_STAFF_BEFORE:
+        if not by_staff and settled_by_staff(ending.paid_through):
             logger.warning(f"{provider} event {event_type} ended nothing for user {user.pk}: staff settle that one")
             return
         # Only somebody who HAS premium can return to a gift. With none, a mark left behind grants nothing.
@@ -561,6 +621,10 @@ class SubscriptionService:
 
         if not original_tier:
             return
+        if by_staff:
+            # What they gave back they can take away, and then the date must not protect a later membership.
+            MembershipEnding.objects.filter(user=user, given_back_until__gt=timezone.now()).update(
+                given_back_until=timezone.now())
         farewell = MembershipEnding.NOT_NEEDED if by_staff or gifted_tier else MembershipEnding.DUE
         details = dict(user=user, tier=original_tier, event_type=event_type or '', farewell=farewell)
         if ending is None:
@@ -576,6 +640,22 @@ class SubscriptionService:
         if is_new and farewell == MembershipEnding.DUE:
             after_commit(lambda: SubscriptionService.say_farewell(record))
             after_commit(lambda: SubscriptionService._send_ended_notification(user, original_tier))
+
+    @staticmethod
+    def _kept_past(user, ending: Ending, replacement: Optional[Replacement]) -> bool:
+        """Whether this member has access until a date that is later than what was paid for. If staff gave it, the end
+        of the paid time is saved, so that what follows earns no tenure."""
+        now = timezone.now()
+        given, shown = SubscriptionService.given_until(user), SubscriptionService.shown_until(user)
+        # Our date and PayPal's can differ by a day or two, and that little is no promise of more.
+        if shown and shown <= max(now, ending.paid_through + PAYPAL_RENEWAL_MARGIN):
+            shown = None
+        until = max(filter(None, (given, shown)), default=None)
+        if until is None or replacement and not (replacement.cancel_at and replacement.cancel_at < until):
+            return False
+        if given and not SubscriptionService.shown_until(user):
+            SubscriptionService.keep_until(user, user.subscription_provider, ending.paid_through)
+        return True
 
     @staticmethod
     def say_farewell(ending) -> bool:
@@ -613,10 +693,12 @@ class SubscriptionService:
     def keep_until(user, provider: str, until: datetime) -> None:
         """The subscription has stopped, and there is paid time left. Access stays, and the page shows the date.
 
-        Nothing here ends it on that date. The caller has locked the member.
+        A date that is still to come is never brought forward, because the member has seen it. Nothing here ends the
+        membership on that date. The caller has locked the member.
         """
         field = 'paypal_cancel_at' if provider == 'paypal' else 'stripe_access_until'
-        setattr(user, field, until)
+        shown = getattr(user, field)
+        setattr(user, field, max(until, shown) if shown and shown > timezone.now() else until)
         user.save(update_fields=[field])
 
     @staticmethod
@@ -687,9 +769,7 @@ class SubscriptionService:
         # (checked above) outranks the PayPal read.
         if user.paypal_subscription_id and user.premium_tier and user.subscription_provider == 'paypal':
             if user.paypal_cancel_at:
-                if user.paypal_cancel_at > timezone.now():
-                    return MembershipStatus('grace', 'paypal', grace_until=user.paypal_cancel_at)
-                return MembershipStatus('none')
+                return SubscriptionService._grace(user) or MembershipStatus('none')
             return MembershipStatus('active', 'paypal')
 
         if user.stripe_customer_id:
@@ -699,15 +779,24 @@ class SubscriptionService:
             if past_due:
                 return MembershipStatus('past_due', 'stripe', stripe_sub=past_due)
 
-            if (user.premium_tier and user.subscription_provider == 'stripe'
-                    and user.stripe_access_until and user.stripe_access_until > timezone.now()):
-                stopped = Subscription.objects.filter(
-                    customer__id=user.stripe_customer_id, stripe_data__status__in=STRIPE_STOPPED
-                ).order_by(F('created').desc(nulls_last=True), '-id').first()
-                return MembershipStatus('grace', 'stripe', grace_until=user.stripe_access_until,
-                                        stripe_sub=stopped)
+            if user.premium_tier and user.subscription_provider == 'stripe' and user.stripe_access_until:
+                grace = SubscriptionService._grace(user)
+                if grace:
+                    return grace._replace(stripe_sub=Subscription.objects.filter(
+                        customer__id=user.stripe_customer_id, stripe_data__status__in=STRIPE_STOPPED
+                    ).order_by(F('created').desc(nulls_last=True), '-id').first())
 
         return MembershipStatus('none')
+
+    @staticmethod
+    def _grace(user) -> Optional[MembershipStatus]:
+        """The state of a member whose subscription has stopped: until when they keep what they have, or None when
+        that is over. Time that staff gave comes on top of the time that was paid for."""
+        shown, given = SubscriptionService.shown_until(user), SubscriptionService.given_until(user)
+        until = max(shown, given or shown)
+        if until <= timezone.now():
+            return None
+        return MembershipStatus('grace', user.subscription_provider, grace_until=until, given=until > shown)
 
     @staticmethod
     def premium_tenure(user) -> Dict:
@@ -875,8 +964,7 @@ class SubscriptionService:
                 SubscriptionService.activate_subscription(user, tier, 'stripe', event_type, cancel_at=verdict.until)
         elif verdict.answer == END and pays_here and event_type not in STRIPE_STARTS:
             SubscriptionService.deactivate_subscription(
-                user, 'stripe', event_type, replacement,
-                Ending(subscription['id'], verdict.until, f'Stripe says {status}, and no paid invoice goes further'))
+                user, 'stripe', event_type, replacement, stripe_ending(standing))
 
     @staticmethod
     def resolve_tier_from_ladder_price(price_id):

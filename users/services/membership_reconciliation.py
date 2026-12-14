@@ -25,15 +25,16 @@ from typing import Optional
 
 import stripe
 from django.conf import settings
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Q
 from django.utils import timezone
 from djstripe.models import Customer, Subscription
 
-from users.models import CustomUser, MembershipEnding, PaymentEvent
+from users.models import CustomUser, MembershipEnding
 from users.services.access_rule import (
     END, KEEP, PAYPAL_STOPPED, STRIPE_LIVE, STRIPE_NEVER_STARTED, STRIPE_STOPPED, UNKNOWN, Verdict,
     best_verdict, judge_paypal, judge_stripe, moment, paypal_paid_through,
 )
+from users.services.payment_events import unfinished_events
 from users.services.paypal_service import PayPalService
 from users.services.stripe_evidence import stripe_list
 from users.services.subscription_service import SubscriptionService
@@ -165,15 +166,7 @@ def _report_flag_differences(report):
 # ── What the providers say ───────────────────────────────────────────────────────────────────────────────
 
 def _report_open_events(report, now):
-    """Events we did not finish, unless a later one of the same kind for that subscription was. One that staff
-    closed says nothing about the others."""
-    finished_later = PaymentEvent.objects.filter(
-        provider=OuterRef('provider'), event_type=OuterRef('event_type'),
-        subscription_id=OuterRef('subscription_id'), received_at__gt=OuterRef('received_at'),
-        completed_at__isnull=False).exclude(subscription_id='').exclude(result=PaymentEvent.CLOSED)
-    for event in PaymentEvent.objects.filter(
-            ~Exists(finished_later), completed_at__isnull=True, received_at__lt=now - EVENT_SETTLING_TIME,
-    ).order_by('received_at'):
+    for event in unfinished_events().filter(received_at__lt=now - EVENT_SETTLING_TIME).order_by('received_at'):
         resent = 'may still be sent again' if event.received_at > now - PROVIDER_RETRIES else 'not sent again'
         report.add('event_not_handled', event.user_id, (
             f'event {event.pk}, {event.provider} {event.event_type}, received {event.received_at:%Y-%m-%d}, '

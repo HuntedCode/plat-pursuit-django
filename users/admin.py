@@ -197,7 +197,8 @@ class PaymentEventAdmin(admin.ModelAdmin):
 @admin.register(MembershipEnding)
 class MembershipEndingAdmin(admin.ModelAdmin):
     """Read only, except for sending a farewell email that did not go out."""
-    list_display = ('id', 'user', 'provider', 'tier', 'paid_through', 'ended_at', 'evidence', 'farewell')
+    list_display = ('id', 'user', 'provider', 'tier', 'paid_through', 'ended_at', 'evidence', 'farewell',
+                    'given_back_until')
     list_select_related = ('user',)
     list_filter = ('farewell', 'provider')
     search_fields = ('=id', 'subscription_id', 'user__email')

@@ -180,12 +180,16 @@ def _paypal_is_failing(subscription: dict) -> bool:
 
 
 def best_verdict(verdicts: Iterable[Verdict]) -> Verdict:
-    """The answer for a member with several subscriptions: END only when every one of them says END."""
+    """The answer for a member with several subscriptions: END only when every one of them says END.
+
+    One that goes on comes before one that has stopped with paid time left, because only the first has no end. After
+    that the furthest date counts.
+    """
     verdicts = list(verdicts)
     if not verdicts:
         return Verdict(UNKNOWN, 'no_subscription_found')
     for answer in (KEEP, UNKNOWN, END):
         matching = [v for v in verdicts if v.answer == answer]
         if matching:
-            return max(matching, key=lambda v: v.until.timestamp() if v.until else 0)
+            return max(matching, key=lambda v: (v.reason != 'paid_time_left', v.until.timestamp() if v.until else 0))
     raise ValueError(f'Unexpected verdicts: {verdicts}')

@@ -541,6 +541,10 @@ LAUNCH_ANNOUNCEMENT_SEND_ENABLED = os.getenv('LAUNCH_ANNOUNCEMENT_SEND_ENABLED',
 # NOTE: IS_BETA forces the dummy email backend, so a beta run with this set still sends nothing.
 AUDIT_REPORT_EMAIL = os.getenv('AUDIT_REPORT_EMAIL', '')
 
+# Whether the nightly membership check (`end_expired_memberships`) really ends memberships whose paid time is over.
+# DEFAULT OFF: then it only reports who would end. Switching it on is the founder's decision, on the cron service.
+MEMBERSHIP_ENDINGS_ENABLED = os.getenv('MEMBERSHIP_ENDINGS_ENABLED', 'False') == 'True'
+
 # The webhook self-heal (cancel an orphaned subscription at the processor when its activation
 # resolves to a deleted user) is DEFAULT OFF, house pattern for side-effecting background
 # behaviour: any environment receiving real webhooks against an incomplete users table (a
