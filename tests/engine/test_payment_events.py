@@ -13,7 +13,6 @@ from unittest.mock import Mock, patch
 import pytest
 import stripe
 from django.contrib import admin
-from django.contrib.auth.models import Permission
 from django.core.cache import cache
 from django.db import OperationalError
 from django.urls import reverse
@@ -321,6 +320,15 @@ def test_two_deliveries_of_one_event_do_not_leave_an_old_copy_behind(via_stripe)
     assert Subscription.objects.get(id='sub_a').stripe_data['status'] == 'canceled'
 
 
+@pytest.mark.parametrize('kind', ['paused', 'resumed', 'trial_will_end', 'pending_update_applied'])
+def test_every_kind_of_subscription_event_brings_the_membership_in_line(via_stripe, kind):
+    """Each of them refreshes our copy. One that did not look at the membership could leave the two different."""
+    via_stripe.start()
+    via_stripe.status = 'canceled'
+    assert via_stripe.send(f'customer.subscription.{kind}', 'evt-other') == 200
+    assert via_stripe.membership() == (None, None, False)
+
+
 def test_a_product_we_do_not_know_keeps_access_and_stays_visible(via_stripe):
     """They are paying for something. It used to end their membership."""
     via_stripe.start()
@@ -385,22 +393,26 @@ def test_a_paypal_subscription_left_behind_takes_over_when_stripe_ends(paypal, v
     assert emails(paypal.user, 'subscription_cancelled') == 0
 
 
-def test_an_ending_seen_by_another_event_still_looks_for_the_other_subscription(paypal, via_stripe):
-    """An ordinary update reads "active", so it does not ask PayPal about anything. Before it takes the lock, the
+@pytest.mark.parametrize('owner, step', [
+    (payment_events.StripeEvent, 'prepare'),            # just before the lock
+    (SubscriptionService, 'lock_member'),               # and while it is held
+])
+def test_an_ending_seen_by_another_event_still_looks_for_the_other_subscription(paypal, via_stripe, owner, step):
+    """An ordinary update reads "active", so it does not ask PayPal about anything. Before it changes anything, the
     ending has refreshed our copy. It must not end the membership on that, with nobody having asked PayPal."""
     CustomUser.objects.filter(pk=via_stripe.user.pk).update(stripe_customer_id=None)
     CustomUser.objects.filter(pk=paypal.user.pk).update(stripe_customer_id='cus_a')
     paypal.start('evt-p')
     via_stripe.start('evt-s')
-    real = payment_events.StripeEvent.prepare
+    real = getattr(owner, step)
 
-    def the_ending_refreshes_meanwhile(event, member):
-        facts = real(event, member)
+    def the_ending_refreshes_meanwhile(*args):
+        answer = real(*args)
         via_stripe.status = 'canceled'
         via_stripe.refresh_the_copy()
-        return facts
+        return answer
 
-    with patch.object(payment_events.StripeEvent, 'prepare', the_ending_refreshes_meanwhile):
+    with patch.object(owner, step, the_ending_refreshes_meanwhile):
         assert via_stripe.send('customer.subscription.updated', 'evt-u') == 200
     assert paypal.membership() == ('backer', 'paypal', True)
     assert paypal.user.paypal_subscription_id == 'I-A'
@@ -443,8 +455,17 @@ def test_a_donation_is_completed_once_and_kept_when_it_fails(provider, donation)
 
 def test_a_donation_that_was_completed_already_is_nothing_to_do(provider, donation):
     Donation.objects.update(status='completed')
-    assert donate(provider, donation) == 200
+    with patch('fundraiser.services.donation_service.logger') as log:
+        assert donate(provider, donation) == 200
     assert PaymentEvent.objects.get().result == 'ignored'
+    assert not log.error.called
+
+
+@pytest.mark.parametrize('donation_id', ['999999', 'abc'])
+def test_money_for_a_donation_we_do_not_have_is_logged(paypal, donation_id):
+    with patch('fundraiser.services.donation_service.logger') as log:
+        assert paypal.send('PAYMENT.CAPTURE.COMPLETED', 'evt-d', {'id': 'CAP-1', 'custom_id': donation_id}) == 200
+    assert log.error.called
 
 
 # ── the report ───────────────────────────────────────────────────────────────────────────────────────────

@@ -227,6 +227,9 @@ class DonationService:
                 id=int(custom_id), status='pending',
             )
         except (Donation.DoesNotExist, ValueError):
+            # Normally the success page has completed it already. Money for a donation we do not have is worth a look.
+            if not (str(custom_id).isdigit() and Donation.objects.filter(id=int(custom_id)).exists()):
+                logger.error("A PayPal payment came in for a donation that does not exist")
             return False
 
         DonationService.complete_donation(donation)

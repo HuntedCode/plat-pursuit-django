@@ -1518,9 +1518,7 @@ class SubscriptionService:
 
         Handles:
         - checkout.session.completed
-        - customer.subscription.created
-        - customer.subscription.updated
-        - customer.subscription.deleted
+        - customer.subscription.* (every kind)
         - invoice.paid
         - invoice.payment_failed
         - invoice.payment_action_required
@@ -1536,12 +1534,9 @@ class SubscriptionService:
         Returns:
             bool: False when there was nothing to do, because it is another kind of event or names no member
         """
-        changes_membership = event_type in (
-            'checkout.session.completed',
-            'customer.subscription.created',
-            'customer.subscription.updated',
-            'customer.subscription.deleted',
-        )
+        # Every kind of subscription event refreshes our copy, so every kind has to bring the membership in line.
+        changes_membership = (event_type == 'checkout.session.completed'
+                              or event_type.startswith('customer.subscription.'))
         notices = {
             'invoice.paid': SubscriptionService.handle_payment_succeeded,
             'invoice.payment_failed': SubscriptionService.handle_payment_failed,

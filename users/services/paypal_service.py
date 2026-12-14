@@ -454,7 +454,7 @@ class PayPalService:
         from users.models import PaymentEvent
         unlinked = PaymentEvent.objects.filter(user=user).exclude(
             unlinked_subscription_id__in=['', besides]).values_list('unlinked_subscription_id', flat=True)
-        found = []
+        found, unknown_plan = [], False
         for subscription_id in set(unlinked):
             subscription = PayPalService._read_now(subscription_id) or {}
             status = subscription.get('status')
@@ -465,8 +465,11 @@ class PayPalService:
                 continue
             tier = PayPalService.get_tier_from_plan_id(subscription.get('plan_id'))
             if not tier:
-                raise Unsettled('another subscription of this member has a plan we do not know')
+                unknown_plan = True
+                continue
             found.append(Replacement(subscription_id, tier, cancel_at))
+        if unknown_plan and not found:
+            raise Unsettled('another subscription of this member has a plan we do not know')
         # One that goes on (no end date) before one that was cancelled, and then the one that lasts longest.
         return max(found, default=None, key=lambda one: (one.cancel_at is None, one.cancel_at or timezone.now()))
 
@@ -554,14 +557,13 @@ class PayPalService:
                     cancel_at = datetime.fromisoformat(next_billing.replace('Z', '+00:00'))
                 except (ValueError, AttributeError):
                     logger.warning(f"Failed to parse next_billing_time '{next_billing}' for user {user.email}")
-            elif user.paypal_cancel_at:
-                cancel_at = user.paypal_cancel_at   # known already, and better than the guess below
-            else:
+            cancel_at = cancel_at or user.paypal_cancel_at   # known already, and better than the guess below
+            if not cancel_at:
                 # No expiry date from PayPal, so show a guess of 30 days. It never ends premium: only the
                 # EXPIRED event does, and the membership report lists the member if that never arrives.
                 cancel_at = timezone.now() + timedelta(days=30)
                 logger.warning(
-                    f"PayPal CANCELLED event for user {user.email} has no next_billing_time, "
+                    f"PayPal CANCELLED event for user {user.email} has no usable next_billing_time, "
                     f"using 30-day fallback expiry: {cancel_at}"
                 )
             SubscriptionService.mark_subscription_cancelling(user, cancel_at)
@@ -587,13 +589,13 @@ class PayPalService:
         elif event_type == 'PAYMENT.SALE.COMPLETED':
             # Send payment succeeded email for renewals (skip if just activated).
             # PayPal fires ACTIVATED then SALE.COMPLETED in quick succession on the first payment, and the
-            # activation sends a welcome email.
+            # activation sends a welcome email, but only to a member with a profile.
             from users.models import PaymentEvent
-            just_activated = PaymentEvent.objects.filter(
+            just_welcomed = hasattr(user, 'profile') and PaymentEvent.objects.filter(
                 provider='paypal', event_type=ACTIVATED, subscription_id=subscription_id,
                 result=PaymentEvent.HANDLED, completed_at__gte=timezone.now() - timedelta(minutes=5),
             ).exists()
-            if not just_activated:
+            if not just_welcomed:
                 tier_name = SubscriptionService.get_tier_display_name(user.premium_tier) if user.premium_tier else 'Premium'
                 after_commit(lambda: SubscriptionService._send_payment_succeeded_email(user, tier_name))
             logger.info(f"PayPal renewal payment for user {user.email}")

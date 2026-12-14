@@ -19,7 +19,7 @@ from django.utils import timezone
 from djstripe.models import Customer, Subscription
 
 from core.models import EmailLog
-from tests.factories import ProfileFactory
+from tests.factories import ProfileFactory, UserFactory
 from users.constants import PAYPAL_LADDER_PLANS
 from users.models import PaymentEvent, SubscriptionPeriod
 from users.services.paypal_service import Facts, PayPalService
@@ -520,7 +520,8 @@ def test_a_cancellation_that_comes_in_while_the_activation_is_worked_on_is_not_l
     assert user.paypal_cancel_at, 'it looks like a membership that goes on'
 
 
-def test_a_cancellation_without_a_date_keeps_the_date_we_know(client, settings, paypal):
+@pytest.mark.parametrize('date', [None, 'soon'])
+def test_a_cancellation_without_a_usable_date_keeps_the_date_we_know(client, settings, paypal, date):
     user = ProfileFactory().user
     cancelled(paypal, 'I-A', paid=-3)
     deliver(client, settings, user, 'I-A')
@@ -528,9 +529,17 @@ def test_a_cancellation_without_a_date_keeps_the_date_we_know(client, settings, 
     known = user.paypal_cancel_at
     assert known
 
-    assert deliver(client, settings, user, 'I-A', 'BILLING.SUBSCRIPTION.CANCELLED', 'evt-c') == 200
-    user.refresh_from_db()
-    assert user.paypal_cancel_at == known
+    def cancel(event_id):
+        answer = client.post(reverse('paypal_webhook'), content_type='application/json', data=json.dumps({
+            'id': event_id, 'event_type': 'BILLING.SUBSCRIPTION.CANCELLED',
+            'resource': {'id': 'I-A', 'billing_info': {'next_billing_time': date}}}))
+        assert answer.status_code == 200
+        user.refresh_from_db()
+        return user.paypal_cancel_at
+
+    assert cancel('evt-c') == known
+    type(user).objects.filter(pk=user.pk).update(paypal_cancel_at=None)
+    assert cancel('evt-c2'), 'without any date they look like a member who goes on, and cannot subscribe again'
 
 
 def test_a_paid_then_cancelled_subscription_does_not_replace_a_live_one(client, settings, paypal):
@@ -642,6 +651,16 @@ def test_the_first_payment_sends_no_second_email_and_a_renewal_does(client, sett
     assert pay('evt-sale-2') == 1
 
 
+def test_a_member_without_a_profile_is_told_about_the_first_payment(client, settings, paypal):
+    """They get no welcome email, so this is the only one."""
+    user = UserFactory()
+    paypal.has('I-A')
+    deliver(client, settings, user, 'I-A')
+    client.post(reverse('paypal_webhook'), content_type='application/json', data=json.dumps({
+        'id': 'evt-sale', 'event_type': 'PAYMENT.SALE.COMPLETED', 'resource': {'billing_agreement_id': 'I-A'}}))
+    assert list(EmailLog.objects.filter(user=user).values_list('email_type', flat=True)) == ['payment_succeeded']
+
+
 def test_another_kind_of_event_is_not_called_handled(client, settings, paypal):
     user = ProfileFactory().user
     paypal.has('I-A')
@@ -699,6 +718,10 @@ def test_the_subscription_that_goes_on_is_chosen_over_one_that_was_cancelled(cli
 
     paypal.has('I-3', 'EXPIRED')
     assert PayPalService.find_replacement(user, besides='I-4').subscription_id == 'I-1', 'the one that lasts longest'
+
+    paypal.has('I-3')
+    paypal.subscriptions['I-3']['plan_id'] = 'P-UNKNOWN'
+    assert PayPalService.find_replacement(user, besides='I-4').subscription_id == 'I-1', 'one we do know is there'
 
 
 @pytest.mark.parametrize('other', ['EXPIRED', 'SUSPENDED', 'gone', 'cancelled and over'])

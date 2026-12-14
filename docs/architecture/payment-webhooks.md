@@ -125,7 +125,7 @@ report cannot list it: a lasting 400 shows only in the provider's dashboard and 
 3. ELSE:
      -> SubscriptionService.handle_webhook_event() handles all of:
         - checkout.session.completed (subscription)
-        - customer.subscription.created/updated/deleted
+        - customer.subscription.* (every kind refreshes our copy, so every kind updates the membership)
         - invoice.paid
         - invoice.payment_failed
         - invoice.payment_action_required
@@ -159,7 +159,7 @@ report cannot list it: a lasting 400 shows only in the provider's dashboard and 
 
 - **A resend of a completed event does nothing.** The row is the only duplicate check. Redis is not involved.
 - **Two deliveries at once:** the second waits for the first, then finds the event completed.
-- **If the membership changed between step 2 and step 3**, what the provider said may no longer fit, so it starts
+- **If the membership, or our copy of the Stripe subscription, changed between step 2 and step 3**, what the provider said may no longer fit, so it starts
   over (three times, then 503).
 - **Killed halfway:** the row stays open with an empty reason, which the report calls "interrupted". Killed after the
   commit but before the answer: the provider sends it again and nothing happens twice. The email can be lost.
@@ -200,7 +200,7 @@ itself**. The [membership report](#the-membership-report) lists the event by our
 4. If it is too late for that, or it no longer matters, put the member right by hand, then use the admin action
    **Close the selected events**. It changes no membership.
 
-A failed event leaves the report on its own once a later event of the same type for the same subscription was handled.
+A failed event leaves the report on its own once a later event of the same type for the same subscription was completed.
 Closing that later one by hand does not count.
 
 ### Subscription Renewal
@@ -293,7 +293,7 @@ nothing overrides it). Webhook payloads come at the version set on the Stripe ac
 
 ### PayPal Double-Email Guard
 
-PayPal fires `BILLING.SUBSCRIPTION.ACTIVATED` and `PAYMENT.SALE.COMPLETED` in rapid succession on initial subscription. The ACTIVATED handler sends a welcome email; the SALE.COMPLETED handler sends a payment-succeeded email. Without a guard, the user would receive both within seconds. The fix: `PAYMENT.SALE.COMPLETED` skips its email when a `PaymentEvent` shows that this subscription's activation was handled within the last 5 minutes. It does not look at `EmailLog`, because the welcome email is sent after the commit and may not be recorded yet.
+PayPal fires `BILLING.SUBSCRIPTION.ACTIVATED` and `PAYMENT.SALE.COMPLETED` in rapid succession on initial subscription. The ACTIVATED handler sends a welcome email; the SALE.COMPLETED handler sends a payment-succeeded email. Without a guard, the user would receive both within seconds. The fix: `PAYMENT.SALE.COMPLETED` skips its email when a `PaymentEvent` shows that this subscription's activation was handled within the last 5 minutes and the member has a profile (only they get the welcome email). It does not look at `EmailLog`, because the welcome email is sent after the commit and may not be recorded yet.
 
 ### Webhook Routing Order Is Load-Bearing
 

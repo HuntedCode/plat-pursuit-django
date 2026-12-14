@@ -88,10 +88,12 @@ class StripeEvent:
         if self.is_donation:
             from fundraiser.services.donation_service import DonationService
             return DonationService.handle_stripe_payment_completed(self.resource)
+        handled = SubscriptionService.handle_webhook_event(self.type, self.resource, facts.replacement)
         if self._goes_on() != facts.goes_on:
-            # Another event refreshed the copy. If the membership ends by it, nobody has looked for a replacement.
+            # Another event refreshed the copy, and the change may already rest on that. If the membership ended by
+            # it, nobody has looked for a replacement. Compared last, and raising undoes the change.
             raise MembershipChanged("our copy of Stripe's data kept changing at the same moment")
-        return SubscriptionService.handle_webhook_event(self.type, self.resource, facts.replacement)
+        return handled
 
 
 class PayPalEvent:
