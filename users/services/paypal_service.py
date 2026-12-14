@@ -35,6 +35,8 @@ PAID = 'PAYMENT.SALE.COMPLETED'
 #: PayPal has stopped collecting. Access ends only when the time that was paid for is over too.
 STOPS = frozenset({'BILLING.SUBSCRIPTION.CANCELLED', 'BILLING.SUBSCRIPTION.SUSPENDED',
                    'BILLING.SUBSCRIPTION.EXPIRED'})
+#: Why staff have to look at it. PayPal does not say which time such a payment is for.
+PAID_AFTER_THE_STOP = 'a payment for a subscription that PayPal has stopped'
 
 
 class Facts(NamedTuple):
@@ -366,6 +368,9 @@ class PayPalService:
         # little is no contradiction.
         expired = event_type == 'BILLING.SUBSCRIPTION.EXPIRED' and verdict.until <= now + PAYPAL_RENEWAL_MARGIN
         if verdict.answer == KEEP and not expired:
+            shown = user.paypal_cancel_at
+            if shown and verdict.until > shown + PAYPAL_RENEWAL_MARGIN:
+                raise Unsettled(PAID_AFTER_THE_STOP)   # cancelling does not make clear what that payment was for
             return Facts(cancel_at=verdict.until)
         paid_at = moment(subscription['billing_info']['last_payment']['time'])
         return Facts(
@@ -411,27 +416,27 @@ class PayPalService:
         until = judge_paypal(subscription, timezone.now()).until
         if shown and until and until <= shown + PAYPAL_RENEWAL_MARGIN:
             return Facts()   # the payment that the date we already show rests on
-        raise Unsettled('a payment for a subscription that PayPal has stopped')
+        raise Unsettled(PAID_AFTER_THE_STOP)
 
     @staticmethod
     def _facts_for_activation(user, subscription_id: str, by_payment: bool = False) -> Facts:
         """May this "activated" event, or this payment, give access?
           - PayPal has to say the subscription is active NOW, or stopped with paid time left that we never
             gave. Otherwise the membership is over or ending, and this event must not bring it back.
+          - A payment for a stopped one can settle an old debt, also if it was cancelled since. So it proves no
+            time that is still to come, and staff decide.
           - It may not displace another membership that is still valid, unless it is the newer of the two. Its
             own status cannot answer that, because an old PayPal subscription can still be active after a move
             to Stripe.
         """
         subscription = PayPalService._read_now(subscription_id)
         status = (subscription or {}).get('status')
+        if by_payment and status in PAYPAL_STOPPED:
+            raise Unsettled(PAID_AFTER_THE_STOP)
         cancel_at = None
-        # A payment can settle an old debt on a suspended subscription, so it proves no time that is still to come.
-        datable = status == 'CANCELLED' if by_payment else status in PAYPAL_STOPPED
-        if datable and not PayPalService._was_given(user, subscription_id, subscription):
+        if status in PAYPAL_STOPPED and not PayPalService._was_given(user, subscription_id, subscription):
             cancel_at = PayPalService._paid_time_left(subscription)
         if status in PAYPAL_STOPPED and not cancel_at:
-            if by_payment:
-                raise Unsettled('a payment for a subscription that PayPal has stopped')
             logger.error(f"PayPal activation ignored for user {user.pk}: the subscription is {status} now")
             return Facts(out_of_date=True)
         if status != 'ACTIVE' and not cancel_at:

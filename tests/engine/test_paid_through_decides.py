@@ -778,7 +778,7 @@ def test_a_payment_after_the_ending_finds_the_member_and_gives_access_if_it_goes
     assert SubscriptionPeriod.objects.count() == 2
 
 
-@pytest.mark.parametrize('status', ['suspended', 'expired'])
+@pytest.mark.parametrize('status', ['suspended', 'expired', 'cancelled'])
 def test_a_payment_on_a_subscription_paypal_has_stopped_is_left_to_staff(suspended, status):
     PaymentEvent.objects.update(completed_at=timezone.now() - timedelta(days=40))
     suspended.status, suspended.paid = status, timezone.now()
@@ -788,12 +788,38 @@ def test_a_payment_on_a_subscription_paypal_has_stopped_is_left_to_staff(suspend
     assert PaymentEvent.objects.get(event_id='evt-pay').user == suspended.user
 
 
-def test_a_payment_that_was_followed_by_a_cancellation_gives_its_time(suspended):
+def test_a_debt_paid_after_the_stop_gives_nothing_when_they_cancel_next(suspended):
+    """PayPal sends the payment again, and by then the subscription is cancelled. That proves no more than before."""
     PaymentEvent.objects.update(completed_at=timezone.now() - timedelta(days=40))
-    suspended.status, suspended.paid = 'cancelled', timezone.now() - timedelta(days=1)
-    assert pay(suspended) == 200
-    assert suspended.membership() == ('backer', 'paypal', True)
-    assert days_left(suspended.user) >= 26
+    suspended.paid = timezone.now()
+    assert pay(suspended) == 503
+    suspended.status = 'cancelled'
+    assert pay(suspended) == 503
+    assert suspended.membership() == (None, None, False) and told(suspended.user) == ['subscription_cancelled']
+
+
+def test_cancelling_does_not_settle_a_payment_that_staff_have_to_look_at(paypal):
+    """The date they were promised stays, until staff have decided what the payment after it was for."""
+    paypal.start('evt-0')
+    paypal.stop('suspended', paid_days_ago=10)
+    shown = date_shown(paypal.user)
+    paypal.paid = timezone.now()
+    assert pay(paypal) == 503
+
+    paypal.status = 'cancelled'
+    assert paypal.send('BILLING.SUBSCRIPTION.CANCELLED', 'evt-cancelled') == 503
+
+    assert paypal.membership() == ('backer', 'paypal', True) and date_shown(paypal.user) == shown
+    assert open_reason('evt-cancelled') == open_reason('evt-pay') == 'a payment for a subscription that PayPal has stopped'
+
+
+def test_cancelling_after_a_suspension_changes_nothing(paypal):
+    paypal.start('evt-0')
+    paypal.stop('suspended', paid_days_ago=10)
+    shown = date_shown(paypal.user)
+    paypal.status = 'cancelled'
+    assert paypal.send('BILLING.SUBSCRIPTION.CANCELLED', 'evt-cancelled') == 200
+    assert paypal.membership() == ('backer', 'paypal', True) and date_shown(paypal.user) == shown
 
 
 def test_a_payment_for_a_plan_we_do_not_know_stays_visible(suspended):

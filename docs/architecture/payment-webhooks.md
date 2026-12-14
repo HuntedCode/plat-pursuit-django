@@ -399,6 +399,7 @@ An event describes a moment that can be days old, so it is only the reason to lo
 | What PayPal says now | Result |
 |---|---|
 | Stopped, with paid time left | Access stays, and the date is saved. For `EXPIRED`, up to 2 days left still counts as over, because our date and PayPal's can differ by that much |
+| Stopped, but paid again after the date we already show | 503, for staff. See the payments below. The shown date stays |
 | Stopped, and the paid time is over | The membership ends |
 | Active | Ignored, the event is out of date. **An active subscription never ends here**, however long its payment has been failing. After a `CANCELLED` it contradicts the event: 503 |
 | Anything else, no such subscription, no payment date, or no answer | 503, and access is kept |
@@ -411,8 +412,7 @@ An event describes a moment that can be days old, so it is only the reason to lo
 | A member whose end date is shown, and it is the payment that this date rests on | Nothing |
 | A member whose end date is shown, and PayPal says active | The date is taken away |
 | Somebody whose membership ended (found through the subscription's earlier events), and PayPal says active | Gives access again |
-| The same, cancelled since, with a new payment | Gives the time that payment covers |
-| A subscription PayPal has stopped in any other way | 503, and it stays in the report for staff. PayPal does not say which time a late payment is for. Access stays as it is |
+| A subscription PayPal has stopped, in whichever way | 503, and it stays in the report for staff. PayPal does not say which time a late payment is for. Access stays as it is |
 
 **Two subscriptions at once.** A member can only be linked to one, and the other may still be charging. When an event
 leaves a PayPal subscription without a link, the event's row remembers it (`unlinked_subscription_id`). Before a
