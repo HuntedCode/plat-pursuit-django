@@ -17,7 +17,7 @@ from tests.factories import ProfileFactory
 from users.services.paypal_service import PayPalService
 from users.services.subscription_service import SubscriptionService
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now')]
 
 
 def _mk_sub(sub_id, customer_id, status, subscriber=None):
@@ -186,6 +186,7 @@ def test_an_activated_event_for_a_living_user_activates_and_heals_nothing(settin
     with patch.object(PayPalService, 'cancel_subscription') as cancel, \
          patch.object(PayPalService, 'bust_subscription_snapshot'), \
          patch.object(PayPalService, 'get_tier_from_plan_id', return_value='backer'), \
+         patch.object(PayPalService, 'get_subscription_details', return_value={'status': 'ACTIVE'}), \
          patch.object(SubscriptionService, 'activate_subscription') as activate:
         _paypal_event('BILLING.SUBSCRIPTION.ACTIVATED',
                       {'id': 'I-ALIVE789', 'custom_id': str(profile.user.id),

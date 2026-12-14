@@ -3,6 +3,9 @@
 It looks in both directions: premium nobody pays for, and payments that give nobody premium. It writes nothing,
 messages no member and cancels nothing. What to do about a finding is a person's decision.
 
+It also lists the payment events that were never handled, because nothing else asks for those again once the
+provider has stopped sending them (`payment_events`).
+
 Two rules shape it:
   - AN INCOMPLETE ANSWER IS NEVER A CLEAN ONE. Whatever could not be read is named in `Report.problems`. If a
     list or a subscription is missing, nobody is called unpaid: it could be the very payment that covers them,
@@ -22,11 +25,11 @@ from typing import Optional
 
 import stripe
 from django.conf import settings
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 from djstripe.models import Customer, Subscription
 
-from users.models import CustomUser
+from users.models import CustomUser, PaymentEvent
 from users.services.access_rule import (
     END, KEEP, PAYPAL_STOPPED, STRIPE_LIVE, STRIPE_NEVER_STARTED, STRIPE_STOPPED, UNKNOWN, Verdict,
     best_verdict, judge_paypal, judge_stripe, moment, paypal_paid_through,
@@ -39,8 +42,14 @@ logger = logging.getLogger('users.services.reconciliation')
 #: The longest anybody can pay for at once. An older payment covers nothing, whatever plan it was for.
 LONGEST_CYCLE = timedelta(days=366)
 
+#: An event younger than this may still be handled any moment, so it says nothing yet.
+EVENT_SETTLING_TIME = timedelta(hours=1)
+#: Stripe and PayPal both stop sending an event again about three days after the first time.
+PROVIDER_RETRIES = timedelta(days=3)
+
 #: Findings a person should look at, in the order they are reported: (kind, heading).
 FINDINGS = [
+    ('event_not_handled', 'A payment event we could not handle'),
     ('no_longer_paid', 'Premium, but the paid time is over'),
     ('paid_without_premium', 'Paid for, but no premium'),
     ('gift_without_premium', 'Marked as a gift, but no premium'),
@@ -111,6 +120,7 @@ def reconcile() -> Report:
     now = timezone.now()
     members = _read_members()
     _report_flag_differences(report)
+    _report_open_events(report, now)
     _attach_stripe(members, report)
     _attach_paypal(members, report)
     read_everything = report.complete
@@ -150,6 +160,22 @@ def _report_flag_differences(report):
 
 
 # ── What the providers say ───────────────────────────────────────────────────────────────────────────────
+
+def _report_open_events(report, now):
+    """Events we did not finish, unless a later one of the same kind for that subscription was. One that staff
+    closed says nothing about the others."""
+    finished_later = PaymentEvent.objects.filter(
+        provider=OuterRef('provider'), event_type=OuterRef('event_type'),
+        subscription_id=OuterRef('subscription_id'), received_at__gt=OuterRef('received_at'),
+        completed_at__isnull=False).exclude(subscription_id='').exclude(result=PaymentEvent.CLOSED)
+    for event in PaymentEvent.objects.filter(
+            ~Exists(finished_later), completed_at__isnull=True, received_at__lt=now - EVENT_SETTLING_TIME,
+    ).order_by('received_at'):
+        resent = 'may still be sent again' if event.received_at > now - PROVIDER_RETRIES else 'not sent again'
+        report.add('event_not_handled', event.user_id, (
+            f'event {event.pk}, {event.provider} {event.event_type}, received {event.received_at:%Y-%m-%d}, '
+            f'attempts {event.attempts}, {resent}: {event.last_error or "interrupted"}'))
+
 
 def _failed(report, what, error):
     """Name the failure without its message: provider errors quote ids, keys and addresses."""

@@ -22,7 +22,7 @@ from users.models import CustomUser, SubscriptionPeriod
 from users.services.paypal_service import PayPalService
 from users.services.subscription_service import SubscriptionService
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now')]
 
 ENDINGS = ['customer.subscription.deleted', 'customer.subscription.updated', 'checkout.session.completed',
            'invoice.paid']
@@ -180,11 +180,13 @@ def test_a_mark_left_behind_gives_no_premium_back():
 
 
 def save_in_admin(user, **changes):
-    """Through the real admin form class, so `changed_data` is Django's own."""
+    """Through the real admin form class, so `changed_data` is Django's own. The `initial-` values are the hidden
+    ones the page carries: what each field held when it was opened."""
+    changes |= {f'initial-{name}': getattr(user, name) or '' for name in changes}
     model_admin = admin.site._registry[CustomUser]
     request = RequestFactory().post('/')
     request.user = UserFactory(is_staff=True, is_superuser=True)
-    form_class = model_admin.get_form(request, user, fields=list(changes))
+    form_class = model_admin.get_form(request, user, fields=[n for n in changes if not n.startswith('initial-')])
     form = form_class(changes, instance=user)
     assert form.is_valid(), form.errors
     model_admin.save_model(request, form.save(commit=False), form, True)

@@ -21,7 +21,7 @@ from trophies.models import BlurbReport, Profile, UserConceptRating
 from users.models import CustomUser
 from users.services.subscription_service import MembershipStatus, SubscriptionService
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now')]
 
 URL = '/users/settings/'
 PASSWORD = 'hunter-on-the-way-out-7'

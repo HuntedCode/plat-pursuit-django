@@ -72,8 +72,44 @@ class MembershipStatus(NamedTuple):
     stripe_sub: Optional[Subscription] = None  # the djstripe row the state was read from
 
 
+#: Who pays, how, and what it gives them. They change together, so whoever changes a membership locks the row first.
+MEMBERSHIP_FIELDS = ('premium_tier', 'gifted_tier', 'subscription_provider', 'stripe_customer_id',
+                     'paypal_subscription_id', 'paypal_cancel_at')
+
+
+class Replacement(NamedTuple):
+    """A PayPal subscription that still covers a member, to link when the one they are on ends."""
+    subscription_id: str
+    tier: str
+    cancel_at: Optional[datetime] = None
+
+
+class Unsettled(Exception):
+    """What an event should do cannot be settled right now. Nothing has been changed, so it should be sent again.
+
+    The message is stored with the event for staff to read, so it never names a person or a provider's id.
+    """
+
+
+def after_commit(fn) -> None:
+    """Tell people about a change only once it is saved, and never let that fail the change."""
+    transaction.on_commit(fn, robust=True)
+
+
 class SubscriptionService:
     """Handles subscription lifecycle for all payment providers."""
+
+    @staticmethod
+    def lock_member(user) -> None:
+        """Lock the member's row and bring this copy of their membership up to date. Needs a transaction.
+
+        Whoever changes a membership starts here. Without it, two changes at the same moment both work from the
+        old state and the last one to save wins, so an ending can erase a renewal.
+        """
+        from users.models import CustomUser
+        fresh = CustomUser.objects.select_for_update(no_key=True).get(pk=user.pk)
+        for name in MEMBERSHIP_FIELDS:
+            setattr(user, name, getattr(fresh, name))
 
     @staticmethod
     def get_tier_from_product_id(product_id: str, is_live: bool = None) -> Optional[str]:
@@ -289,11 +325,12 @@ class SubscriptionService:
                     recent_closed.save(update_fields=['ended_at'])
                 else:
                     try:
-                        SubscriptionPeriod.objects.create(
-                            user=user,
-                            started_at=timezone.now(),
-                            provider=provider_hint,
-                        )
+                        with transaction.atomic():   # or losing the race below would undo the whole change
+                            SubscriptionPeriod.objects.create(
+                                user=user,
+                                started_at=timezone.now(),
+                                provider=provider_hint,
+                            )
                     except IntegrityError:
                         # Concurrent webhook won the race against `one_open_period_per_user`
                         # between our exists() and this insert. A period is open, which is all
@@ -308,7 +345,9 @@ class SubscriptionService:
         return is_premium
 
     @staticmethod
-    def activate_subscription(user, tier: str, provider: str, event_type: str = None) -> bool:
+    @transaction.atomic
+    def activate_subscription(user, tier: str, provider: str, event_type: str = None, *,
+                              paypal_subscription_id: str = None, cancel_at: datetime = None) -> bool:
         """
         Activate a subscription for a user, regardless of payment provider.
 
@@ -321,11 +360,20 @@ class SubscriptionService:
             tier: Subscription tier name ('premium_monthly', 'supporter', etc.)
             provider: 'stripe' or 'paypal'
             event_type: Original webhook event type (for Discord notification logic)
+            paypal_subscription_id: The PayPal subscription to link. Left out, the linked one stays.
+            cancel_at: When that subscription ends, if it has already been cancelled
 
         Returns:
             bool: True if tier grants premium features
         """
+        SubscriptionService.lock_member(user)
         update_fields = ['premium_tier', 'subscription_provider']
+        if user.gifted_tier and not user.premium_tier:
+            # A gift always comes with premium. Without it the gift was ended and its mark was left behind, and
+            # keeping the mark would bring the gift back when the membership starting now ends.
+            user.gifted_tier = None
+            update_fields.append('gifted_tier')
+            logger.warning(f"User {user.pk} had a gift mark without premium; dropped it before activating")
         if user.premium_tier and not user.subscription_provider and not user.gifted_tier:
             # Premium that no provider pays for is a gift, marked or not. The paid tier is about to overwrite
             # it, so this is the last moment it can be remembered.
@@ -338,7 +386,8 @@ class SubscriptionService:
         is_premium = SubscriptionService.is_tier_premium(tier)
 
         if provider == 'paypal':
-            user.paypal_cancel_at = None  # Clear any previous cancellation
+            user.paypal_subscription_id = paypal_subscription_id or user.paypal_subscription_id
+            user.paypal_cancel_at = cancel_at   # Normally None, which clears any previous cancellation
             update_fields += ['paypal_cancel_at', 'paypal_subscription_id']
         elif user.paypal_subscription_id or user.paypal_cancel_at:
             # Switching TO another provider: drop the stale PayPal identifiers, so the dead
@@ -348,36 +397,34 @@ class SubscriptionService:
             user.paypal_cancel_at = None
             update_fields += ['paypal_subscription_id', 'paypal_cancel_at']
 
-        with transaction.atomic():
-            user.save(update_fields=update_fields)
-            # Denorm + period management converge on the one truth-writer. The hint is only passed
-            # when this tier actually grants features -- a non-feature tier activating must not
-            # open a period, and reconcile's no-hint path handles the denorm either way.
-            SubscriptionService.reconcile_premium(
-                user, provider_hint=provider if is_premium else None
-            )
+        user.save(update_fields=update_fields)
+        # Denorm + period management converge on the one truth-writer. The hint is only passed
+        # when this tier actually grants features -- a non-feature tier activating must not
+        # open a period, and reconcile's no-hint path handles the denorm either way.
+        SubscriptionService.reconcile_premium(
+            user, provider_hint=provider if is_premium else None
+        )
 
-        # Discord notification embed for new subscriptions only (side effects after commit)
+        # Discord notification embed for new subscriptions only
         activation_events = [
             'customer.subscription.created',       # Stripe
             'BILLING.SUBSCRIPTION.ACTIVATED',       # PayPal
         ]
         if hasattr(user, 'profile') and event_type in activation_events and is_premium:
-            send_subscription_notification(user)
+            after_commit(lambda: send_subscription_notification(user))
 
         # Idempotent role assignment: re-apply on every activation (including renewals)
         # so roles self-heal if the user rejoined the server or the bot had an outage.
-        # Deferred via on_commit to avoid blocking the webhook response with HTTP calls.
         if hasattr(user, 'profile') and is_premium and user.profile.is_discord_verified and user.profile.discord_id:
             profile = user.profile
             role_id = SubscriptionService._discord_role_for_tier(user.premium_tier)
             if role_id:
-                transaction.on_commit(lambda p=profile, r=role_id: notify_bot_role_earned(p, r))
+                after_commit(lambda p=profile, r=role_id: notify_bot_role_earned(p, r))
 
         # Welcome email for new subscriptions (not upgrades/recoveries)
         if hasattr(user, 'profile') and event_type in activation_events and is_premium:
             tier_name = SubscriptionService.get_tier_display_name(tier)
-            SubscriptionService._send_subscription_welcome_email(user, tier_name)
+            after_commit(lambda: SubscriptionService._send_subscription_welcome_email(user, tier_name))
 
         # (Premium tenure recognition now lives in the milestones app's premium_months ladder,
         # recomputed by its nightly sweep -- the legacy is_premium/subscription_months milestones
@@ -395,7 +442,9 @@ class SubscriptionService:
         return None
 
     @staticmethod
-    def deactivate_subscription(user, provider: str, event_type: str = None) -> None:
+    @transaction.atomic
+    def deactivate_subscription(user, provider: str, event_type: str = None,
+                                replacement: Optional[Replacement] = None) -> None:
         """
         Deactivate a subscription for a user.
 
@@ -408,15 +457,26 @@ class SubscriptionService:
         - A member who was given premium and then also paid goes back to the gifted tier. They still have
           access, so no "your subscription has ended" message is sent.
 
+        SO DOES A MEMBER WHO IS STILL PAYING. With a `replacement` they move to that subscription instead.
+
         Args:
             user: CustomUser instance
             provider: 'stripe' or 'paypal'
             event_type: Original webhook event type for logging
+            replacement: Another subscription that still covers them, if the caller found one
         """
+        SubscriptionService.lock_member(user)
         # Capture tier before clearing for cancellation email
         original_tier = user.premium_tier
         if original_tier and not user.subscription_provider and event_type != 'admin_manual':
             logger.warning(f"{provider} event {event_type} ignored for user {user.pk}: their premium was a gift")
+            return
+        if replacement:
+            logger.error(f"User {user.pk}'s {provider} membership ended, but another PayPal subscription still "
+                         f"covers them, so that one is linked now")
+            SubscriptionService.activate_subscription(
+                user, replacement.tier, 'paypal',
+                paypal_subscription_id=replacement.subscription_id, cancel_at=replacement.cancel_at)
             return
         # Only somebody who HAS premium can return to a gift. With none, a mark left behind grants nothing.
         gifted_tier = (original_tier and user.gifted_tier) or None
@@ -429,31 +489,29 @@ class SubscriptionService:
             user.paypal_cancel_at = None
             update_fields += ['paypal_subscription_id', 'paypal_cancel_at']
 
-        with transaction.atomic():
-            user.save(update_fields=update_fields)
-            # The truth-writer, not an unconditional flip. (A post_save signal on Profile handles
-            # cascading side effects of a real premium transition, e.g. deactivating premium-only
-            # showcases.)
-            SubscriptionService.reconcile_premium(user)
-            if gifted_tier:
-                # Reconcile leaves periods alone while premium stays true, but a gift earns no tenure.
-                from users.models import SubscriptionPeriod
-                SubscriptionPeriod.objects.filter(user=user, ended_at__isnull=True).update(
-                    ended_at=timezone.now())
+        user.save(update_fields=update_fields)
+        # The truth-writer, not an unconditional flip. (A post_save signal on Profile handles
+        # cascading side effects of a real premium transition, e.g. deactivating premium-only
+        # showcases.)
+        SubscriptionService.reconcile_premium(user)
+        if gifted_tier:
+            # Reconcile leaves periods alone while premium stays true, but a gift earns no tenure.
+            from users.models import SubscriptionPeriod
+            SubscriptionPeriod.objects.filter(user=user, ended_at__isnull=True).update(
+                ended_at=timezone.now())
 
         logger.info(f"Deactivated {provider} subscription for user {user.email} ({event_type})")
 
-        # Side effects after commit: Discord role removal (only the role matching the user's tier)
-        # Deferred via on_commit to avoid blocking the webhook response with HTTP calls.
+        # Discord role removal (only the role matching the user's tier)
         if hasattr(user, 'profile') and user.profile.is_discord_verified and user.profile.discord_id:
             from trophies.services.discord_roles import notify_bot_role_removed
             profile = user.profile
             old_role = SubscriptionService._discord_role_for_tier(original_tier)
             gift_role = SubscriptionService._discord_role_for_tier(gifted_tier)
             if old_role and old_role != gift_role:
-                transaction.on_commit(lambda p=profile, r=old_role: notify_bot_role_removed(p, r))
+                after_commit(lambda p=profile, r=old_role: notify_bot_role_removed(p, r))
             if gift_role and old_role != gift_role:
-                transaction.on_commit(lambda p=profile, r=gift_role: notify_bot_role_earned(p, r))
+                after_commit(lambda p=profile, r=gift_role: notify_bot_role_earned(p, r))
 
         # Send cancellation email and notification for voluntary cancellations.
         # Payment failures (SUSPENDED) are handled separately by handle_payment_failed
@@ -463,26 +521,31 @@ class SubscriptionService:
             'BILLING.SUBSCRIPTION.EXPIRED',           # PayPal
         ]
         if event_type in cancellation_events and not gifted_tier:
-            tier_name = SubscriptionService.get_tier_display_name(original_tier) if original_tier else 'Premium'
-            SubscriptionService._send_subscription_cancelled_email(user, tier_name)
-
-            # In-app notification
-            try:
-                from notifications.services.notification_service import NotificationService
-                NotificationService.create_notification(
-                    recipient=user,
-                    notification_type='subscription_updated',
-                    title="Your subscription has ended",
-                    message="Your premium subscription has expired. Thank you for your support! You can resubscribe anytime.",
-                    action_url='/support/',
-                    action_text='Resubscribe',
-                    priority='normal',
-                    metadata={'previous_tier': original_tier},
-                )
-            except Exception:
-                logger.exception(f"Failed to create cancellation notification for {user.email}")
+            after_commit(lambda: SubscriptionService._announce_ending(user, original_tier))
 
     @staticmethod
+    def _announce_ending(user, original_tier: Optional[str]) -> None:
+        tier_name = SubscriptionService.get_tier_display_name(original_tier) if original_tier else 'Premium'
+        SubscriptionService._send_subscription_cancelled_email(user, tier_name)
+
+        # In-app notification
+        try:
+            from notifications.services.notification_service import NotificationService
+            NotificationService.create_notification(
+                recipient=user,
+                notification_type='subscription_updated',
+                title="Your subscription has ended",
+                message="Your premium subscription has expired. Thank you for your support! You can resubscribe anytime.",
+                action_url='/support/',
+                action_text='Resubscribe',
+                priority='normal',
+                metadata={'previous_tier': original_tier},
+            )
+        except Exception:
+            logger.exception(f"Failed to create cancellation notification for {user.email}")
+
+    @staticmethod
+    @transaction.atomic
     def mark_subscription_cancelling(user, cancel_at: Optional[datetime] = None) -> None:
         """
         Mark a PayPal subscription as cancelling (user cancelled but still has paid time).
@@ -493,9 +556,9 @@ class SubscriptionService:
             user: CustomUser instance
             cancel_at: When the subscription will actually expire
         """
+        SubscriptionService.lock_member(user)
         user.paypal_cancel_at = cancel_at
-        with transaction.atomic():
-            user.save(update_fields=['paypal_cancel_at'])
+        user.save(update_fields=['paypal_cancel_at'])
 
     @staticmethod
     def has_active_subscription(user) -> Tuple[bool, Optional[str]]:
@@ -676,7 +739,8 @@ class SubscriptionService:
     # ── Stripe-specific methods ──────────────────────────────────────────
 
     @staticmethod
-    def update_user_subscription(user, event_type: str = None) -> bool:
+    @transaction.atomic
+    def update_user_subscription(user, event_type: str = None, replacement: Optional[Replacement] = None) -> bool:
         """
         Update user's subscription status based on Stripe data.
 
@@ -689,10 +753,12 @@ class SubscriptionService:
         Args:
             user: CustomUser instance to update
             event_type: Optional Stripe event type (e.g., 'customer.subscription.created')
+            replacement: A PayPal subscription that takes over if the Stripe one has ended
 
         Returns:
             bool: True if user has active premium subscription
         """
+        SubscriptionService.lock_member(user)
         # A Stripe event must never end a PAYPAL subscriber's premium. `stripe_customer_id` is
         # kept forever, so somebody who once paid via Stripe and now pays via PayPal still routes
         # here on a late event for the long-dead Stripe subscription -- and every fall-through
@@ -707,7 +773,7 @@ class SubscriptionService:
                 return SubscriptionService.is_tier_premium(user.premium_tier) if user.premium_tier else False
 
         if not user.stripe_customer_id:
-            SubscriptionService.deactivate_subscription(user, 'stripe', event_type)
+            SubscriptionService.deactivate_subscription(user, 'stripe', event_type, replacement)
             return False
 
         # Find a premium-granting subscription. `trialing` counts: Stripe grants access during a
@@ -736,9 +802,9 @@ class SubscriptionService:
             if tier:
                 return SubscriptionService.activate_subscription(user, tier, 'stripe', event_type)
             else:
-                logger.warning(f"Unknown product ID {product_id} for user {user.email}")
-                SubscriptionService.deactivate_subscription(user, 'stripe', event_type)
-                return False
+                # They are paying for something, so neither end what they have nor call the event handled.
+                logger.error(f"Unknown product ID {product_id} for user {user.pk}")
+                raise Unsettled('the Stripe product is not one of ours')
         else:
             # Check for past_due (payment failing, Stripe still retrying).
             # Keep premium features active but close SubscriptionPeriod
@@ -752,11 +818,10 @@ class SubscriptionService:
             ).first()
 
             if past_due_sub:
-                with transaction.atomic():
-                    from users.models import SubscriptionPeriod
-                    SubscriptionPeriod.objects.filter(
-                        user=user, ended_at__isnull=True
-                    ).update(ended_at=timezone.now())
+                from users.models import SubscriptionPeriod
+                SubscriptionPeriod.objects.filter(
+                    user=user, ended_at__isnull=True
+                ).update(ended_at=timezone.now())
                 logger.info(f"Subscription past_due for {user.email}: period paused, premium retained")
                 return SubscriptionService.is_tier_premium(user.premium_tier) if user.premium_tier else False
 
@@ -767,7 +832,7 @@ class SubscriptionService:
             ).first()
 
             if unpaid_sub:
-                SubscriptionService.deactivate_subscription(user, 'stripe', event_type)
+                SubscriptionService.deactivate_subscription(user, 'stripe', event_type, replacement)
                 return False
 
             # Check if subscription is canceled but still in grace period
@@ -788,7 +853,7 @@ class SubscriptionService:
                     # Still in grace period, keep premium active
                     return SubscriptionService.is_tier_premium(user.premium_tier) if user.premium_tier else False
 
-            SubscriptionService.deactivate_subscription(user, 'stripe', event_type)
+            SubscriptionService.deactivate_subscription(user, 'stripe', event_type, replacement)
             return False
 
     @staticmethod
@@ -915,7 +980,8 @@ class SubscriptionService:
     # ── Payment failure and cancellation notifications ───────────────────
 
     @staticmethod
-    def _send_payment_failed_email(user, is_final_warning: bool, triggered_by: str = 'webhook') -> bool:
+    def _send_payment_failed_email(user, is_final_warning: bool, triggered_by: str = 'webhook',
+                                   tier: str = None) -> bool:
         """
         Send payment failure email via EmailService.
 
@@ -923,6 +989,7 @@ class SubscriptionService:
             user: CustomUser instance
             is_final_warning: True for final attempt (premium at risk), False for first warning
             triggered_by: Origin of the email ('webhook', 'admin_manual', etc.)
+            tier: The tier it is about, when the member has already lost it
 
         Returns:
             bool: True if email was sent successfully
@@ -930,6 +997,7 @@ class SubscriptionService:
         from users.services.email_preference_service import EmailPreferenceService
         from core.services.email_service import EmailService
 
+        tier = tier or user.premium_tier
         email_type = 'payment_failed_final' if is_final_warning else 'payment_failed'
         subject = (
             "Action Required: Your PlatPursuit subscription is at risk"
@@ -954,7 +1022,7 @@ class SubscriptionService:
             except stripe.error.StripeError:
                 logger.exception("Failed to create billing portal session for payment failed email")
 
-        tier_name = SubscriptionService.get_tier_display_name(user.premium_tier) if user.premium_tier else 'Premium'
+        tier_name = SubscriptionService.get_tier_display_name(tier) if tier else 'Premium'
         username = user.profile.psn_username if hasattr(user, 'profile') else user.email.split('@')[0]
 
         context = {
@@ -1444,89 +1512,61 @@ class SubscriptionService:
     # ── Stripe webhook handling ───────────────────────────────────────────
 
     @staticmethod
-    def handle_webhook_event(event_type: str, event_data: dict) -> None:
+    def handle_webhook_event(event_type: str, event_data: dict, replacement: Optional[Replacement] = None) -> bool:
         """
         Process Stripe webhook events.
 
         Handles:
         - checkout.session.completed
-        - customer.subscription.created
-        - customer.subscription.updated
-        - customer.subscription.deleted
+        - customer.subscription.* (every kind)
         - invoice.paid
         - invoice.payment_failed
         - invoice.payment_action_required
 
+        Errors are the caller's: the webhook has to know that an event was not handled. Nothing here calls Stripe
+        or sends anything before the change is saved.
+
         Args:
             event_type: Stripe event type
             event_data: Event data from Stripe
+            replacement: A PayPal subscription that takes over if this event ends the membership
+
+        Returns:
+            bool: False when there was nothing to do, because it is another kind of event or names no member
         """
-        # Payment failure events use Invoice object (different shape than Subscription)
-        if event_type == 'invoice.payment_failed':
-            customer_id = event_data.get('customer')
-            if not customer_id:
-                logger.warning(f"No customer_id in webhook event {event_type}")
-                return
+        # Every kind of subscription event refreshes our copy, so every kind has to bring the membership in line.
+        changes_membership = (event_type == 'checkout.session.completed'
+                              or event_type.startswith('customer.subscription.'))
+        notices = {
+            'invoice.paid': SubscriptionService.handle_payment_succeeded,
+            'invoice.payment_failed': SubscriptionService.handle_payment_failed,
+            # 3D Secure / SCA authentication needed
+            'invoice.payment_action_required': SubscriptionService.handle_payment_action_required,
+        }
+        if not changes_membership and event_type not in notices:
+            return False
 
-            try:
-                from users.models import CustomUser
-                user = CustomUser.objects.get(stripe_customer_id=customer_id)
-                SubscriptionService.handle_payment_failed(user, event_data)
-            except CustomUser.DoesNotExist:
-                logger.warning(f"No user found with stripe_customer_id {customer_id}")
-            return
+        customer_id = event_data.get('customer')
+        if not customer_id:
+            logger.warning(f"No customer_id in webhook event {event_type}")
+            return False
 
-        # Payment action required (3D Secure / SCA authentication needed)
-        if event_type == 'invoice.payment_action_required':
-            customer_id = event_data.get('customer')
-            if not customer_id:
-                logger.warning(f"No customer_id in webhook event {event_type}")
-                return
+        from users.models import CustomUser
+        try:
+            user = CustomUser.objects.get(stripe_customer_id=customer_id)
+        except CustomUser.DoesNotExist:
+            logger.warning(f"No user found with stripe_customer_id {customer_id}")
+            if changes_membership:
+                after_commit(lambda: SubscriptionService._self_heal_orphaned_stripe_sub(
+                    event_type, event_data, customer_id))
+            return False
 
-            try:
-                from users.models import CustomUser
-                user = CustomUser.objects.get(stripe_customer_id=customer_id)
-                SubscriptionService.handle_payment_action_required(user, event_data)
-            except CustomUser.DoesNotExist:
-                logger.warning(f"No user found with stripe_customer_id {customer_id}")
-            return
-
-        # invoice.paid: update subscription status AND send payment succeeded email
-        if event_type == 'invoice.paid':
-            customer_id = event_data.get('customer')
-            if not customer_id:
-                logger.warning(f"No customer_id in webhook event {event_type}")
-                return
-
-            try:
-                from users.models import CustomUser
-                user = CustomUser.objects.get(stripe_customer_id=customer_id)
-                SubscriptionService.update_user_subscription(user, event_type)
-                SubscriptionService.handle_payment_succeeded(user, event_data)
-                logger.info(f"Updated subscription for user {user.email} from webhook {event_type}")
-            except CustomUser.DoesNotExist:
-                logger.warning(f"No user found with stripe_customer_id {customer_id}")
-            return
-
-        if event_type in [
-            'checkout.session.completed',
-            'customer.subscription.created',
-            'customer.subscription.updated',
-            'customer.subscription.deleted',
-        ]:
-            customer_id = event_data.get('customer')
-            if not customer_id:
-                logger.warning(f"No customer_id in webhook event {event_type}")
-                return
-
-            try:
-                from users.models import CustomUser
-                user = CustomUser.objects.get(stripe_customer_id=customer_id)
-                SubscriptionService.update_user_subscription(user, event_type)
-                logger.info(f"Updated subscription for user {user.email} from webhook {event_type}")
-            except CustomUser.DoesNotExist:
-                logger.warning(f"No user found with stripe_customer_id {customer_id}")
-                SubscriptionService._self_heal_orphaned_stripe_sub(event_type, event_data, customer_id)
+        if changes_membership or event_type == 'invoice.paid':
+            SubscriptionService.update_user_subscription(user, event_type, replacement)
+            logger.info(f"Updated subscription for user {user.email} from webhook {event_type}")
+        if event_type in notices:
+            after_commit(lambda: notices[event_type](user, event_data))
+        return True
 
     @staticmethod
     def _self_heal_orphaned_stripe_sub(event_type: str, event_data: dict, customer_id: str) -> None:

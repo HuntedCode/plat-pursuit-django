@@ -66,6 +66,12 @@ class CustomAccountAdapter(DefaultAccountAdapter):
                 claimed_psn.remember(request, user)
         return user
 
+    def set_password(self, user, password):
+        """Saves the password only. The default saves the whole account as it was read, so a membership that
+        changed while the password was being set would be put back."""
+        user.set_password(password)
+        user.save(update_fields=['password'])
+
     def confirm_email(self, request, email_address):
         logger.debug(f"Confirming email: {email_address.email} for user {email_address.user}")
         # The RETURN is load-bearing and was missing for the override's whole life: allauth

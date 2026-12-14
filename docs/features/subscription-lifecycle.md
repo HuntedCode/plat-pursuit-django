@@ -10,6 +10,8 @@ Stripe integration uses `djstripe` for syncing Stripe objects to the local datab
 
 PayPal integration uses direct REST API calls. PayPal webhooks are handled in a separate `paypal_service.py` (not covered here) but converge on the same `activate_subscription()` / `deactivate_subscription()` methods. PayPal-specific state (subscription ID, cancel-at date) lives on the `CustomUser` model.
 
+Every webhook event of either provider goes through `users/services/payment_events.py`, which handles it once and keeps it when it could not be handled. See [How an Event Is Processed](../architecture/payment-webhooks.md#how-an-event-is-processed). Emails, notifications and Discord calls in the flows below run after the change is committed.
+
 A double-subscribe guard (`has_active_subscription()`) prevents users from subscribing through both providers simultaneously. It checks Stripe via `djstripe` Subscription objects and PayPal via stored user fields.
 
 Email delivery respects user preferences. Every lifecycle email checks `EmailPreferenceService.should_send_email()` before sending. If the user has opted out of `subscription_notifications` or enabled `global_unsubscribe`, the email is suppressed and logged via `EmailService.log_suppressed()` for audit visibility.
@@ -29,7 +31,7 @@ The admin dashboard at `/staff/subscriptions/` provides subscriber stats, an att
 | `users/constants.py` | Tier definitions: STRIPE_PRODUCTS, STRIPE_PRICES, PREMIUM_TIER_DISPLAY, ACTIVE_PREMIUM_TIERS, Discord role tier mappings |
 | `api/subscription_admin_views.py` | Staff-only API: resend emails, resend notifications, force deactivate, user detail modal |
 | `trophies/views/admin_views.py` (related) | Token monitoring and other admin views (subscription dashboard is in a separate view file) |
-| `users/views.py` | Stripe and PayPal webhook entry points (route to SubscriptionService) |
+| `users/views.py` | Stripe and PayPal webhook entry points (check the signature, hand over to `payment_events`) |
 | `templates/emails/subscription_welcome.html` | Welcome email template |
 | `templates/emails/payment_succeeded.html` | Renewal confirmation email template |
 | `templates/emails/payment_failed.html` | Payment failure warning email template |
@@ -277,7 +279,7 @@ When `global_unsubscribe` is set to `True`, all other preferences are forced to 
 ## Gotchas and Pitfalls
 
 - **Gifted premium is never ended by a provider**: see [Gifted Premium](../architecture/payment-webhooks.md#gifted-premium). `deactivate_subscription()` returns without doing anything when the member has premium and no provider, unless staff asked for it.
-- **PayPal double-email guard**: PayPal fires both `BILLING.SUBSCRIPTION.ACTIVATED` and `PAYMENT.SALE.COMPLETED` on initial subscription. The welcome email is sent in `activate_subscription()` (from the activation event), and `handle_payment_succeeded()` skips initial invoices by checking `billing_reason`. For PayPal, the payment succeeded handler also checks for a recent `subscription_welcome` EmailLog before sending.
+- **PayPal double-email guard**: PayPal fires both `BILLING.SUBSCRIPTION.ACTIVATED` and `PAYMENT.SALE.COMPLETED` on initial subscription. The welcome email is sent in `activate_subscription()` (from the activation event), and `handle_payment_succeeded()` skips initial invoices by checking `billing_reason`. For PayPal, the payment succeeded email is skipped when the activation was handled in the last 5 minutes (`PaymentEvent`).
 - **past_due keeps premium active**: Unlike `unpaid` which triggers full deactivation, `past_due` preserves premium features. This is intentional: Stripe is still retrying payment, and revoking access during retry would cause a bad user experience. However, `SubscriptionPeriod` is closed to prevent milestone time from accumulating during the unpaid window.
 - **Stripe grace period for canceled subscriptions**: A subscription with status `canceled` may still have paid time remaining. The system checks this before deactivating. **Always read that end date through `SubscriptionService.subscription_period_end`, never `stripe_data['current_period_end']` directly.** Stripe moved the field onto the subscription's ITEMS in the 2025-03-31 API version, so the top-level key is `None` on every payload written since; the five call sites that read it directly failed closed, and three of them revoked premium from members who had paid for time they had not used. The helper reads item-first with the top-level as fallback, so rows written at either API version resolve.
 - **`django.utils.timezone.utc` does not exist**: it was removed in Django 5.0. Use `from datetime import timezone as dt_timezone` and `dt_timezone.utc`. This has bitten this subsystem four separate times, in three files, and each time it was invisible because `AttributeError` fell outside the surrounding `except` clause: two grace checks raised on every run, the audit command's copy sat unreachable behind the bug above, and `_send_payment_succeeded_email` raised on every renewal, which silently stopped renewal receipts sending entirely.

@@ -12,15 +12,33 @@ import json
 import logging
 import requests
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import NamedTuple, Optional
 from django.conf import settings
 from django.core.cache import cache
+from django.db import transaction
+from django.db.models import Max
 from django.utils import timezone
 from users.constants import PAYPAL_PLANS, PAYPAL_PLAN_TO_TIER
+from users.services.access_rule import (
+    END, KEEP, PAYPAL_RENEWAL_MARGIN, PAYPAL_STOPPED, STRIPE_LIVE, STRIPE_NEVER_STARTED, UNKNOWN, judge_paypal,
+    moment,
+)
+from users.services.subscription_service import Replacement, SubscriptionService, Unsettled, after_commit
 
 logger = logging.getLogger('psn_api')
 
 PAYPAL_TOKEN_CACHE_KEY = f'paypal_access_token:{settings.PAYPAL_MODE}'
+
+ACTIVATED = 'BILLING.SUBSCRIPTION.ACTIVATED'
+#: The events that end access.
+ENDINGS = frozenset({'BILLING.SUBSCRIPTION.SUSPENDED', 'BILLING.SUBSCRIPTION.EXPIRED'})
+
+
+class Facts(NamedTuple):
+    """What PayPal said when it was asked about an event, before anything was locked or changed."""
+    out_of_date: bool = False                    # things have moved on, so the event changes nothing
+    cancel_at: Optional[datetime] = None         # activated, but already cancelled: the end of the paid time
+    replacement: Optional[Replacement] = None    # ended, but another subscription still covers the member
 
 
 class PayPalService:
@@ -271,7 +289,203 @@ class PayPalService:
         return False
 
     @staticmethod
-    def handle_webhook_event(event_type: str, resource: dict) -> None:
+    def subscription_of(event_type: str, resource: dict) -> str:
+        """The subscription an event is about, or '' when it is about something else."""
+        if event_type == 'PAYMENT.SALE.COMPLETED':
+            return resource.get('billing_agreement_id') or ''
+        return (resource.get('id') or '') if event_type.startswith('BILLING.SUBSCRIPTION.') else ''
+
+    @staticmethod
+    def member_for(event_type: str, resource: dict):
+        """The member this event is about, or None. Until an activation is handled, only the id we stamped on the
+        subscription (`custom_id`) links the two. The other events use it too: one that comes in while the
+        activation is being worked on has to be noticed there (`payment_events._membership`)."""
+        from users.models import CustomUser
+        subscription_id = PayPalService.subscription_of(event_type, resource)
+        if not subscription_id:
+            return None
+        user = CustomUser.objects.filter(paypal_subscription_id=subscription_id).first()
+        if user is None and event_type.startswith('BILLING.SUBSCRIPTION.'):
+            try:
+                user = CustomUser.objects.filter(pk=int(resource.get('custom_id') or '')).first()
+            except (TypeError, ValueError):
+                pass
+        return user
+
+    @staticmethod
+    def gather_facts(event_type: str, resource: dict) -> Facts:
+        """Ask PayPal what an event means NOW. Reads only, and has to be called before anything is locked.
+
+        An event describes a moment that can be days old, and it can arrive twice or out of order. So the event
+        is only the reason to look, and what happens next rests on the answer.
+
+        Raises Unsettled when the evidence is missing. Never guess: that could end or overwrite a valid
+        membership, or drop an event somebody has paid for.
+        """
+        user = PayPalService.member_for(event_type, resource)
+        if user is None:
+            return Facts()
+        if event_type == ACTIVATED:
+            return PayPalService._facts_for_activation(user, resource['id'])
+        if event_type in ENDINGS and PayPalService._is_current(user, resource['id']):
+            if not PayPalService._has_ended(event_type, PayPalService._read_now(resource['id'])):
+                logger.error(f"PayPal {event_type} ignored for user {user.pk}: the subscription goes on, or it was "
+                             f"cancelled and there is paid time left")
+                return Facts(out_of_date=True)
+            return Facts(replacement=PayPalService.find_replacement(user, besides=resource['id']))
+        return Facts()
+
+    @staticmethod
+    def _has_ended(event_type: str, subscription: Optional[dict]) -> bool:
+        """Whether an ending still holds, by what PayPal says now."""
+        status = (subscription or {}).get('status')
+        if subscription is None or status in ('SUSPENDED', 'EXPIRED'):
+            return True
+        if status == 'ACTIVE':
+            return False
+        if status != 'CANCELLED':
+            raise Unsettled(f'PayPal says {status or "nothing about the state"}')
+        # Paid, or paid again, and then cancelled: that time is theirs. Our date and PayPal's can differ by a day
+        # or two, so when PayPal itself says the time has expired, so little is no contradiction.
+        until = PayPalService._paid_time_left(subscription)
+        margin = PAYPAL_RENEWAL_MARGIN if event_type == 'BILLING.SUBSCRIPTION.EXPIRED' else timedelta(0)
+        return until is None or until <= timezone.now() + margin
+
+    @staticmethod
+    def _is_current(user, subscription_id: str) -> bool:
+        return user.subscription_provider == 'paypal' and user.paypal_subscription_id == subscription_id
+
+    @staticmethod
+    def _facts_for_activation(user, subscription_id: str) -> Facts:
+        """May this "activated" event give access?
+          - PayPal has to say the subscription is active NOW, or cancelled with paid time left that we never
+            gave. Otherwise the membership is over or ending, and this event must not bring it back.
+          - It may not displace another membership that is still valid, unless it is the newer of the two. Its
+            own status cannot answer that, because an old PayPal subscription can still be active after a move
+            to Stripe.
+        """
+        subscription = PayPalService._read_now(subscription_id)
+        status = (subscription or {}).get('status')
+        cancel_at = None
+        if status == 'CANCELLED' and not PayPalService._was_given(user, subscription_id, subscription):
+            cancel_at = PayPalService._paid_time_left(subscription)
+        if status in PAYPAL_STOPPED and not cancel_at:
+            logger.error(f"PayPal activation ignored for user {user.pk}: the subscription is {status} now")
+            return Facts(out_of_date=True)
+        if status != 'ACTIVE' and not cancel_at:
+            raise Unsettled(f'PayPal says {status or "it has no such subscription"}')
+        newest = PayPalService._is_newest(user, subscription_id, subscription)
+        return Facts(out_of_date=not newest, cancel_at=cancel_at)
+
+    @staticmethod
+    def _was_given(user, subscription_id: str, subscription: dict) -> bool:
+        """Whether an activation has already given the member what the last payment paid for.
+
+        A payment well after the last one we handled is a new one: the membership failed, and they paid again.
+        The payment that belongs to an activation can be dated slightly after it, hence the day in between.
+        """
+        if PayPalService._is_current(user, subscription_id):
+            return True
+        from users.models import PaymentEvent
+        given = PaymentEvent.objects.filter(
+            provider='paypal', event_type=ACTIVATED, subscription_id=subscription_id,
+            result=PaymentEvent.HANDLED).aggregate(last=Max('completed_at'))['last']
+        paid = moment(((subscription.get('billing_info') or {}).get('last_payment') or {}).get('time'))
+        return given is not None and (paid is None or paid <= given + timedelta(days=1))
+
+    @staticmethod
+    def _paid_time_left(subscription: dict) -> Optional[datetime]:
+        """When the paid time of a cancelled subscription ends, or None when it is already over."""
+        verdict = judge_paypal(subscription, timezone.now())
+        if verdict.answer == UNKNOWN:
+            raise Unsettled('a cancelled subscription has no usable payment date')
+        return verdict.until if verdict.answer == KEEP else None
+
+    @staticmethod
+    def _is_newest(user, subscription_id: str, subscription: dict) -> bool:
+        """Whether this subscription may take over from the membership the member has."""
+        if not user.premium_tier or not user.subscription_provider:
+            return True
+        if user.subscription_provider == 'paypal':
+            if not user.paypal_subscription_id or user.paypal_subscription_id == subscription_id:
+                return True
+            current = PayPalService._read_now(user.paypal_subscription_id)
+            if current is None:
+                return True   # PayPal has no such subscription, so there is nothing to displace
+            # Over means PayPal has STOPPED it and the paid time has run out. One that is active but failing is
+            # not judged here, and neither is one whose promised end date (the one we show) is still to come.
+            promised = user.paypal_cancel_at and user.paypal_cancel_at > timezone.now()
+            if (current.get('status') in PAYPAL_STOPPED and not promised
+                    and judge_paypal(current, timezone.now()).answer == END):
+                return True
+            current_began = moment(current.get('create_time'))
+        else:
+            from djstripe.models import Subscription
+            mirrored = [data or {} for data in Subscription.objects.filter(
+                customer__id=user.stripe_customer_id).values_list('stripe_data', flat=True)]
+            if any(data.get('status') in STRIPE_LIVE for data in mirrored):
+                # Our checkout refuses PayPal while Stripe is live, so this is never a real switch.
+                logger.error(f"PayPal activation ignored for user {user.pk}: their Stripe membership is live, "
+                             f"and PayPal may be charging too")
+                return False
+            mirrored = [data for data in mirrored if data.get('status') not in STRIPE_NEVER_STARTED]
+            ends = [moment(SubscriptionService.subscription_period_end(data)) for data in mirrored]
+            if mirrored and all(end and end <= timezone.now() for end in ends):
+                return True   # every one of them is over, so there is no longer a membership
+            began = [moment(data.get('created')) for data in mirrored]
+            current_began = max(filter(None, began), default=None)
+
+        this_began = moment(subscription.get('create_time'))
+        if this_began is None or current_began is None:
+            raise Unsettled('there is no date to tell which membership is newer')
+        if this_began <= current_began:
+            logger.error(f"PayPal activation ignored for user {user.pk}: their {user.subscription_provider} "
+                         f"membership is newer, and PayPal may still be charging for the older one")
+            return False
+        return True
+
+    @staticmethod
+    def find_replacement(user, besides: str = '') -> Optional[Replacement]:
+        """A PayPal subscription this member has lost the link to and that still covers them.
+
+        Asked just before a membership ends. Somebody can hold two subscriptions, and only one can be linked.
+        Reads PayPal, so it has to be called before anything is locked.
+        """
+        from users.models import PaymentEvent
+        unlinked = PaymentEvent.objects.filter(user=user).exclude(
+            unlinked_subscription_id__in=['', besides]).values_list('unlinked_subscription_id', flat=True)
+        found, unknown_plan = [], False
+        for subscription_id in set(unlinked):
+            subscription = PayPalService._read_now(subscription_id) or {}
+            status = subscription.get('status')
+            cancel_at = None
+            if status == 'CANCELLED' and (subscription.get('billing_info') or {}).get('last_payment'):
+                cancel_at = PayPalService._paid_time_left(subscription)
+            if status != 'ACTIVE' and not cancel_at:
+                continue
+            tier = PayPalService.get_tier_from_plan_id(subscription.get('plan_id'))
+            if not tier:
+                unknown_plan = True
+                continue
+            found.append(Replacement(subscription_id, tier, cancel_at))
+        if unknown_plan and not found:
+            raise Unsettled('another subscription of this member has a plan we do not know')
+        # One that goes on (no end date) before one that was cancelled, and then the one that lasts longest.
+        return max(found, default=None, key=lambda one: (one.cancel_at is None, one.cancel_at or timezone.now()))
+
+    @staticmethod
+    def _read_now(subscription_id: str) -> Optional[dict]:
+        """The subscription as PayPal has it now, never our cached copy. None when PayPal has no such one."""
+        try:
+            return PayPalService.get_subscription_details(subscription_id)
+        except (requests.RequestException, ValueError, KeyError) as error:
+            if getattr(getattr(error, 'response', None), 'status_code', None) == 404:
+                return None
+            raise Unsettled(f'PayPal could not be read ({type(error).__name__})') from error
+
+    @staticmethod
+    @transaction.atomic
+    def handle_webhook_event(event_type: str, resource: dict, facts: Optional[Facts] = None) -> bool:
         """
         Process PayPal webhook events related to subscriptions.
 
@@ -281,79 +495,31 @@ class PayPalService:
         - SUSPENDED: payment failed. Remove premium immediately.
         - EXPIRED: subscription period ended. Remove premium.
         - PAYMENT.SALE.COMPLETED: recurring payment succeeded. Log only.
+
+        `facts` is `gather_facts`'s answer. The webhook asks before it locks anything; anyone else can leave it
+        out. Errors are the caller's: the webhook has to know that an event was not handled.
+
+        Returns:
+            bool: False when there was nothing to do, because the event is out of date or names no member
         """
-        from users.models import CustomUser
-        from users.services.subscription_service import SubscriptionService
+        if facts is None:
+            facts = PayPalService.gather_facts(event_type, resource)
 
-        subscription_id = resource.get('id')
-
-        # For PAYMENT.SALE.COMPLETED, the subscription ID is in billing_agreement_id
-        if event_type == 'PAYMENT.SALE.COMPLETED':
-            subscription_id = resource.get('billing_agreement_id')
-
+        subscription_id = PayPalService.subscription_of(event_type, resource)
         if not subscription_id:
             logger.warning(f"No subscription_id in PayPal webhook event {event_type}")
-            return
+            return False
 
         # Every subscription event outdates the membership page's cached snapshot.
-        PayPalService.bust_subscription_snapshot(subscription_id)
+        after_commit(lambda: PayPalService.bust_subscription_snapshot(subscription_id))
 
-        # Look up user by paypal_subscription_id
-        try:
-            user = CustomUser.objects.get(paypal_subscription_id=subscription_id)
-        except CustomUser.DoesNotExist:
-            # For ACTIVATED events, look up by custom_id (user.id set during creation)
-            if event_type == 'BILLING.SUBSCRIPTION.ACTIVATED':
-                custom_id = resource.get('custom_id')
-                if custom_id:
-                    try:
-                        user = CustomUser.objects.get(id=int(custom_id))
-                        # Set PayPal fields on the user object without saving yet.
-                        # activate_subscription() will save all fields atomically.
-                        user.paypal_subscription_id = subscription_id
-                    except ValueError:
-                        # An unparseable custom_id is a malformed/foreign event, NOT a proof the
-                        # subscription is ours-but-orphaned -- never cancel on it.
-                        logger.warning(f"Unparseable custom_id {custom_id!r} for PayPal sub {subscription_id}")
-                        return
-                    except CustomUser.DoesNotExist:
-                        # SELF-HEAL: custom_id is OUR user-id stamp, written at plan creation --
-                        # a valid id with no row means the account died between checkout approval
-                        # and this webhook (the deletion race). Left alone the subscription bills
-                        # forever with no site-side cancel path, so cancel it at PayPal now.
-                        # Behind the same default-off flag as the Stripe heal, and NEVER silent:
-                        # cancel_subscription returns False on a non-204 and requests can raise.
-                        from django.conf import settings as dj_settings
-                        if not getattr(dj_settings, 'PAYMENT_SELF_HEAL_ENABLED', False):
-                            logger.error(
-                                f"Self-heal disabled: PayPal sub {subscription_id} activated for "
-                                f"deleted user {custom_id}; cancel it BY HAND (the "
-                                f"membership report lists it until then)")
-                            return
-                        logger.error(
-                            f"SELF-HEAL: PayPal sub {subscription_id} activated for deleted user "
-                            f"{custom_id}; cancelling at the processor")
-                        try:
-                            cancelled = PayPalService.cancel_subscription(
-                                subscription_id,
-                                reason='Account deleted before activation webhook landed',
-                            )
-                        except Exception:
-                            logger.exception(
-                                f"SELF-HEAL FAILED (exception) for PayPal sub {subscription_id}; "
-                                f"cancel it BY HAND in the PayPal dashboard")
-                            return
-                        if not cancelled:
-                            logger.error(
-                                f"SELF-HEAL FAILED (non-204) for PayPal sub {subscription_id}; "
-                                f"cancel it BY HAND in the PayPal dashboard")
-                        return
-                else:
-                    logger.warning(f"No user found for PayPal subscription {subscription_id}")
-                    return
-            else:
-                logger.warning(f"No user found with paypal_subscription_id {subscription_id}")
-                return
+        user = PayPalService.member_for(event_type, resource)
+        if user is None:
+            PayPalService._report_no_member(event_type, resource, subscription_id)
+            return False
+        SubscriptionService.lock_member(user)
+        if facts.out_of_date:
+            return False   # already logged, with the reason
 
         # THE PROVIDER GUARD, mirror of the Stripe handler's ("a Stripe event must never end a
         # PAYPAL subscriber's premium"): a member in PayPal grace can now re-subscribe (the
@@ -361,23 +527,25 @@ class PayPalService:
         # Stripe, the OLD PayPal sub's later CANCELLED/SUSPENDED/EXPIRED must not strip the
         # premium their live Stripe subscription is paying for. ACTIVATED and SALE.COMPLETED
         # stay unguarded: activation is how a provider BECOMES current.
-        if event_type in ('BILLING.SUBSCRIPTION.CANCELLED', 'BILLING.SUBSCRIPTION.SUSPENDED',
-                          'BILLING.SUBSCRIPTION.EXPIRED'):
-            if user.subscription_provider != 'paypal' or user.paypal_subscription_id != subscription_id:
-                logger.info(
-                    f"Ignoring stale PayPal {event_type} for {user.email}: "
-                    f"current provider={user.subscription_provider}, event sub={subscription_id}"
-                )
-                return
+        if (event_type in ENDINGS or event_type == 'BILLING.SUBSCRIPTION.CANCELLED') \
+                and not PayPalService._is_current(user, subscription_id):
+            logger.info(
+                f"Ignoring stale PayPal {event_type} for {user.email}: "
+                f"current provider={user.subscription_provider}, event sub={subscription_id}"
+            )
+            return False
 
-        if event_type == 'BILLING.SUBSCRIPTION.ACTIVATED':
+        if event_type == ACTIVATED:
             plan_id = resource.get('plan_id')
             tier = PayPalService.get_tier_from_plan_id(plan_id)
-            if tier:
-                SubscriptionService.activate_subscription(user, tier, 'paypal', event_type)
-                logger.info(f"PayPal subscription activated for user {user.email}, tier={tier}")
-            else:
-                logger.warning(f"Unknown PayPal plan_id {plan_id}")
+            if not tier:
+                # Somebody paid for this, so it has to stay visible until a person has looked at it.
+                logger.error(f"PayPal sub {subscription_id} is on plan {plan_id}, which we do not know")
+                raise Unsettled('the plan is not one of ours')
+            SubscriptionService.activate_subscription(
+                user, tier, 'paypal', event_type,
+                paypal_subscription_id=subscription_id, cancel_at=facts.cancel_at)
+            logger.info(f"PayPal subscription activated for user {user.email}, tier={tier}")
 
         elif event_type == 'BILLING.SUBSCRIPTION.CANCELLED':
             # User cancelled but still has paid time. Mark as cancelling, keep premium.
@@ -389,42 +557,95 @@ class PayPalService:
                     cancel_at = datetime.fromisoformat(next_billing.replace('Z', '+00:00'))
                 except (ValueError, AttributeError):
                     logger.warning(f"Failed to parse next_billing_time '{next_billing}' for user {user.email}")
-            else:
+            cancel_at = cancel_at or user.paypal_cancel_at   # known already, and better than the guess below
+            if not cancel_at:
                 # No expiry date from PayPal, so show a guess of 30 days. It never ends premium: only the
                 # EXPIRED event does, and the membership report lists the member if that never arrives.
                 cancel_at = timezone.now() + timedelta(days=30)
                 logger.warning(
-                    f"PayPal CANCELLED event for user {user.email} has no next_billing_time, "
+                    f"PayPal CANCELLED event for user {user.email} has no usable next_billing_time, "
                     f"using 30-day fallback expiry: {cancel_at}"
                 )
             SubscriptionService.mark_subscription_cancelling(user, cancel_at)
             logger.info(f"PayPal subscription cancelling for user {user.email}, expires at {cancel_at}")
 
         elif event_type == 'BILLING.SUBSCRIPTION.SUSPENDED':
-            # Payment failed: send notification before deactivating (no retry cycle for PayPal).
-            # Always uses is_final_warning=True so the email shows the urgent/final tone,
-            # not the first-warning copy that mentions Stripe-specific retry behavior.
-            SubscriptionService._send_payment_failed_email(user, is_final_warning=True)
-            SubscriptionService._send_payment_failed_notification(user, attempt_count=1, is_final=True)
-            SubscriptionService.deactivate_subscription(user, 'paypal', event_type)
+            if not facts.replacement:
+                # Payment failed (no retry cycle for PayPal). Always uses is_final_warning=True so the email
+                # shows the urgent/final tone, not the first-warning copy that mentions Stripe-specific retry
+                # behavior. By the time it is sent they no longer have the tier it is about.
+                failed_tier = user.premium_tier
+                after_commit(lambda: SubscriptionService._send_payment_failed_email(
+                    user, is_final_warning=True, tier=failed_tier))
+                after_commit(lambda: SubscriptionService._send_payment_failed_notification(
+                    user, attempt_count=1, is_final=True))
+            SubscriptionService.deactivate_subscription(user, 'paypal', event_type, facts.replacement)
             logger.info(f"PayPal subscription suspended (payment failed) for user {user.email}")
 
         elif event_type == 'BILLING.SUBSCRIPTION.EXPIRED':
-            SubscriptionService.deactivate_subscription(user, 'paypal', event_type)
+            SubscriptionService.deactivate_subscription(user, 'paypal', event_type, facts.replacement)
             logger.info(f"PayPal subscription expired for user {user.email}")
 
         elif event_type == 'PAYMENT.SALE.COMPLETED':
             # Send payment succeeded email for renewals (skip if just activated).
-            # PayPal fires ACTIVATED then SALE.COMPLETED in quick succession on
-            # first payment, so check if a welcome email was logged in the last
-            # 5 minutes to avoid double-emailing.
-            from core.models import EmailLog
-            recent_welcome = EmailLog.objects.filter(
-                user=user,
-                email_type='subscription_welcome',
-                created_at__gte=timezone.now() - timedelta(minutes=5),
+            # PayPal fires ACTIVATED then SALE.COMPLETED in quick succession on the first payment, and the
+            # activation sends a welcome email, but only to a member with a profile.
+            from users.models import PaymentEvent
+            just_welcomed = hasattr(user, 'profile') and PaymentEvent.objects.filter(
+                provider='paypal', event_type=ACTIVATED, subscription_id=subscription_id,
+                result=PaymentEvent.HANDLED, completed_at__gte=timezone.now() - timedelta(minutes=5),
             ).exists()
-            if not recent_welcome:
+            if not just_welcomed:
                 tier_name = SubscriptionService.get_tier_display_name(user.premium_tier) if user.premium_tier else 'Premium'
-                SubscriptionService._send_payment_succeeded_email(user, tier_name)
+                after_commit(lambda: SubscriptionService._send_payment_succeeded_email(user, tier_name))
             logger.info(f"PayPal renewal payment for user {user.email}")
+
+        else:
+            return False   # another kind of event, and nothing to do for it
+        return True
+
+    @staticmethod
+    def _report_no_member(event_type: str, resource: dict, subscription_id: str) -> None:
+        """An event for nobody we know. For an activation that can mean somebody pays for an account that is gone."""
+        custom_id = resource.get('custom_id')
+        if event_type != ACTIVATED or not custom_id:
+            logger.warning(f"No user found for PayPal subscription {subscription_id} ({event_type})")
+            return
+        try:
+            int(custom_id)
+        except (TypeError, ValueError):
+            # An unparseable custom_id is a malformed/foreign event, NOT a proof the
+            # subscription is ours-but-orphaned -- never cancel on it.
+            logger.warning(f"Unparseable custom_id {custom_id!r} for PayPal sub {subscription_id}")
+            return
+        after_commit(lambda: PayPalService._self_heal_orphan(subscription_id, custom_id))
+
+    @staticmethod
+    def _self_heal_orphan(subscription_id: str, custom_id: str) -> None:
+        """custom_id is OUR user-id stamp, written at plan creation, so a valid id with no row means the account
+        died between checkout approval and this webhook (the deletion race). Left alone the subscription bills
+        forever with no site-side cancel path, so cancel it at PayPal now. Behind the same default-off flag as
+        the Stripe heal, and NEVER silent: cancel_subscription returns False on a non-204 and requests can raise.
+        """
+        if not getattr(settings, 'PAYMENT_SELF_HEAL_ENABLED', False):
+            logger.error(
+                f"Self-heal disabled: PayPal sub {subscription_id} activated for deleted user {custom_id}; "
+                f"cancel it BY HAND (the membership report lists it until then)")
+            return
+        logger.error(
+            f"SELF-HEAL: PayPal sub {subscription_id} activated for deleted user "
+            f"{custom_id}; cancelling at the processor")
+        try:
+            cancelled = PayPalService.cancel_subscription(
+                subscription_id,
+                reason='Account deleted before activation webhook landed',
+            )
+        except Exception:
+            logger.exception(
+                f"SELF-HEAL FAILED (exception) for PayPal sub {subscription_id}; "
+                f"cancel it BY HAND in the PayPal dashboard")
+            return
+        if not cancelled:
+            logger.error(
+                f"SELF-HEAL FAILED (non-204) for PayPal sub {subscription_id}; "
+                f"cancel it BY HAND in the PayPal dashboard")
