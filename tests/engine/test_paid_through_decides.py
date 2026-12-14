@@ -121,6 +121,16 @@ def test_access_ends_once_with_a_record_and_one_email(stopping):
     assert MembershipEnding.objects.count() == 1 and len(told(member.user)) == 1
 
 
+def test_the_end_date_goes_with_the_membership(ended_by):
+    """Left behind, it would be read as the end of whatever premium they get next."""
+    member, status = ended_by
+    member.stop(status, paid_days_ago=10, event_id='evt-1')
+    assert date_shown(member.user)
+    member.stop(status, paid_days_ago=40, event_id='evt-2')
+    assert member.membership() == (None, None, False)
+    assert member.user.paypal_cancel_at is None and member.user.stripe_access_until is None
+
+
 def test_each_ending_is_an_episode_of_its_own(ended_by):
     """Stopped, paid again, stopped again: two endings, two emails, two periods, and the gap earns no tenure."""
     member, status = ended_by
@@ -326,7 +336,8 @@ def test_staff_can_end_one_before_the_paid_time_is_over(ended_by):
     member.user.refresh_from_db()
     SubscriptionService.deactivate_subscription(member.user, member.name, 'admin_manual')
     assert SubscriptionPeriod.objects.get().ended_at <= timezone.now()
-    assert MembershipEnding.objects.get().paid_through is None
+    ending = MembershipEnding.objects.get()
+    assert (ending.paid_through, ending.evidence) == (None, 'ended by staff')
 
 
 def test_tenure_of_a_membership_that_staff_settle_stays_as_it_is(ended_by, monkeypatch):
@@ -365,6 +376,15 @@ def test_a_period_that_a_failed_payment_closed_late_ends_with_the_paid_time_too(
     latest = SubscriptionPeriod.objects.exclude(pk=earlier.pk).get()
     assert latest.ended_at == MembershipEnding.objects.get().paid_through
     assert SubscriptionPeriod.objects.get(pk=earlier.pk).ended_at == earlier.ended_at
+
+
+def test_a_period_that_ended_earlier_is_not_made_longer(via_stripe):
+    via_stripe.start('evt-0')
+    ended_at = timezone.now() - timedelta(days=20)
+    SubscriptionPeriod.objects.update(started_at=timezone.now() - timedelta(days=100), ended_at=ended_at)
+    via_stripe.stop('canceled', paid_days_ago=40)
+    assert MembershipEnding.objects.get().paid_through > ended_at
+    assert SubscriptionPeriod.objects.get().ended_at == ended_at
 
 
 def test_an_old_stripe_subscription_says_nothing_about_tenure_elsewhere(via_stripe):
@@ -669,6 +689,7 @@ RETRYING, GIVEN_UP = (1, 1792500000), (4, None)
     (RETRYING, 'canceled', {}, None),                                            # nobody is trying again
     (GIVEN_UP, 'canceled', {}, None),                                            # the farewell follows
     (RETRYING, 'past_due', {'premium_tier': None, 'subscription_provider': None}, None),    # already over
+    (RETRYING, 'past_due', {'premium_tier': None}, None),
     (RETRYING, 'past_due', {'subscription_provider': 'paypal'}, None),           # somebody else collects now
 ])
 def test_a_failed_payment_is_only_announced_while_it_matters(via_stripe, attempt, status, now, message):
@@ -711,6 +732,17 @@ def test_a_paypal_answer_that_settles_nothing_keeps_access(paypal, status, answe
     assert paypal.user.paypal_cancel_at is None, 'and no date is made up'
     assert open_reason('evt-1') == ('PayPal says it has no such subscription' if answer == 'gone'
                                     else f'PayPal says {status.upper()}, with no usable payment date')
+
+
+@pytest.mark.parametrize('status, ends', [('cancelled', False), ('suspended', False), ('expired', True)])
+def test_the_last_day_is_only_rounded_off_when_paypal_says_expired(paypal, status, ends):
+    """Our date and PayPal's can differ by a day or two. That is no reason to end anybody else early."""
+    paypal.start('evt-0')
+    paypal.status = status
+    tomorrow = access_rule.Verdict(access_rule.KEEP, 'paid_time_left', timezone.now() + timedelta(days=1))
+    with patch('users.services.paypal_service.judge_paypal', return_value=tomorrow):
+        assert paypal.send(paypal.stopped_by[status], 'evt-end') == 200
+    assert paypal.membership() == ((None, None, False) if ends else ('backer', 'paypal', True))
 
 
 def test_a_yearly_paypal_member_who_stops_keeps_the_year(paypal):
@@ -797,6 +829,17 @@ def test_a_payment_while_the_end_date_is_still_to_come(paypal):
     assert pay(paypal, 'evt-new') == 200
     assert paypal.membership() == ('backer', 'paypal', True)
     assert date_shown(paypal.user) is None, 'it goes on'
+
+
+def test_a_payment_is_looked_at_when_a_date_is_shown_without_an_event_about_the_stop(paypal):
+    """Cancelled before the activation was handled, or before we kept these events."""
+    paypal.status, paypal.paid = 'cancelled', timezone.now() - timedelta(days=10)
+    paypal.start('evt-0')
+    assert date_shown(paypal.user)
+
+    paypal.status, paypal.paid = 'active', timezone.now()
+    assert pay(paypal) == 200
+    assert paypal.membership() == ('backer', 'paypal', True) and date_shown(paypal.user) is None
 
 
 def test_a_payment_is_looked_at_when_paypal_stopped_before_and_we_have_no_date(paypal, monkeypatch):
