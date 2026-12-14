@@ -510,12 +510,12 @@ class PayPalService:
 
     @staticmethod
     def _was_paid_while_it_went_on(subscription_id: str, subscription: dict) -> bool:
-        """For a subscription that is not linked: whether an event about its last payment was settled by itself. That
-        only happens while PayPal says the subscription goes on, or while it is linked. One that staff closed, or that
-        never came in, proves nothing."""
+        """For a subscription that is not linked: whether an event about its last payment was settled by itself. For a
+        member we know, that only happens while PayPal says the subscription goes on, or while it is linked. One that
+        staff closed, that never came in, or that we could not trace to anybody, proves nothing."""
         from users.models import PaymentEvent
         events = PayPalService._payment_events(subscription_id, subscription)
-        return (events.filter(result__in=(PaymentEvent.HANDLED, PaymentEvent.IGNORED)).exists()
+        return (events.filter(result__in=(PaymentEvent.HANDLED, PaymentEvent.IGNORED), user__isnull=False).exists()
                 and not events.filter(completed_at=None).exists())
 
     @staticmethod

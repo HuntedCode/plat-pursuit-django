@@ -1117,6 +1117,16 @@ def test_a_payment_that_staff_closed_does_not_take_over_by_itself(paypal, via_st
     assert paypal.membership() == ('backer', 'stripe', True)
 
 
+def test_a_payment_we_could_not_trace_to_anybody_does_not_take_over(paypal, via_stripe):
+    """No event of that subscription names the member, so nobody looked at what PayPal said about it."""
+    both_of_one_member(paypal, via_stripe)
+    PaymentEvent.objects.filter(provider='paypal').delete()
+    paypal.status, paypal.paid = 'suspended', timezone.now()
+    assert pay(paypal) == 200 and PaymentEvent.objects.get(event_id='evt-pay').user is None
+    assert via_stripe.stop('canceled', paid_days_ago=40) == 503
+    assert paypal.membership() == ('backer', 'stripe', True)
+
+
 def test_an_unclear_payment_after_one_that_was_settled_does_not_take_over(paypal, via_stripe):
     both_of_one_member(paypal, via_stripe)
     paypal.paid = timezone.now() - timedelta(days=5)
