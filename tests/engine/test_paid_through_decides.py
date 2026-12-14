@@ -895,7 +895,8 @@ def test_an_old_unclear_payment_does_not_hold_up_a_later_cancellation(paypal, pa
     assert days_left(paypal.user) >= 27
 
 
-def test_a_payment_that_staff_accepted_does_not_hold_up_the_next_cancellation(paypal):
+@pytest.mark.parametrize('closed', [True, False], ids=['event closed', 'event left open'])
+def test_a_payment_that_staff_accepted_does_not_hold_up_the_next_cancellation(paypal, closed):
     """They set the date themselves and closed the event, as the guide for open events says."""
     paypal.start('evt-0')
     paypal.stop('suspended', paid_days_ago=10)
@@ -904,11 +905,50 @@ def test_a_payment_that_staff_accepted_does_not_hold_up_the_next_cancellation(pa
     assert pay(paypal) == 503
     accepted = timezone.now() + timedelta(days=31)
     CustomUser.objects.filter(pk=paypal.user.pk).update(paypal_cancel_at=accepted)
-    assert pay(paypal) == 200, 'also when they leave the event to the next try'
+    if closed:
+        PaymentEvent.objects.filter(event_id='evt-pay').update(completed_at=timezone.now(), result=PaymentEvent.CLOSED)
+    else:
+        assert pay(paypal) == 200, 'the next try settles it'
 
     paypal.status = 'cancelled'
     assert paypal.send(CANCELLED, 'evt-cancelled') == 200
     assert paypal.membership() == ('backer', 'paypal', True) and days_left(paypal.user) >= 27
+
+
+def test_a_cancellation_waits_for_an_open_payment_when_no_date_is_shown(paypal):
+    paypal.start('evt-0')
+    age(30)
+    paypal.status, paypal.paid = 'cancelled', timezone.now()
+    PaymentEvent.objects.create(provider='paypal', event_id='evt-pay', event_type='PAYMENT.SALE.COMPLETED',
+                                subscription_id='I-A', user=paypal.user)
+    assert paypal.send(CANCELLED, 'evt-cancelled') == 503
+    assert date_shown(paypal.user) is None
+    assert pay(paypal) == paypal.send(CANCELLED, 'evt-cancelled') == 200
+    assert days_left(paypal.user) >= 27
+
+
+def test_a_payment_before_the_activation_waits_for_it_when_already_cancelled(paypal):
+    """The payment gives nothing by itself, and while it is open it does not hold up the first start."""
+    paypal.status, paypal.paid = 'cancelled', timezone.now()
+    assert paypal.send(CANCELLED, 'evt-cancelled') == 200
+    assert pay(paypal) == 503
+    assert paypal.membership() == (None, None, False)
+
+    assert paypal.start('evt-0') == pay(paypal) == 200
+    assert paypal.membership() == ('backer', 'paypal', True) and days_left(paypal.user) >= 27
+
+
+@pytest.mark.parametrize('answer', [
+    {'status': 'APPROVAL_PENDING'}, {'status': 'SUSPENDED', 'billing_info': {}}], ids=['odd status', 'no payment date'])
+def test_a_payment_stays_open_when_paypals_answer_does_not_explain_it(paypal, answer):
+    """We heard of a stop before, so PayPal is asked about this payment."""
+    paypal.start('evt-0')
+    assert paypal.send('BILLING.SUBSCRIPTION.SUSPENDED', 'evt-late') == 200
+    paypal.paid, read = timezone.now(), paypal.read
+    with patch.object(PayPalService, 'get_subscription_details', side_effect=lambda sub_id: read(sub_id) | answer):
+        assert pay(paypal) == 503
+    assert open_reason('evt-pay') == 'a payment for a subscription that PayPal has stopped'
+    assert paypal.membership() == ('backer', 'paypal', True)
 
 
 def test_cancelling_before_the_first_payment_and_the_activation_are_handled(paypal):
