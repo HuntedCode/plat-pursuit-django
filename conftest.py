@@ -259,6 +259,13 @@ def profile(db):
 
 
 @pytest.fixture
+def on_commit_now(monkeypatch):
+    """Run `transaction.on_commit` callbacks on the spot. An ordinary test never commits, so without this they
+    never run, and a test that nothing was sent would pass whatever the code does."""
+    monkeypatch.setattr('django.db.transaction.on_commit', lambda fn, using=None, robust=False: fn())
+
+
+@pytest.fixture
 def fake_redis(monkeypatch):
     """Swap the raw redis client for an in-memory fake.
 

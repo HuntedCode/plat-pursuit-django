@@ -592,6 +592,12 @@ Tracks individual subscription periods for loyalty milestone calculations. A new
 Key relationships:
 - `user` FK to `CustomUser`
 
+### PaymentEvent
+One row per webhook event from Stripe or PayPal, and whether our work for it was finished. It is the duplicate check and the list of what still needs attention. It holds no payload, email or amount. See [Payment & Webhooks](payment-webhooks.md#how-an-event-is-processed).
+
+Key relationships:
+- `user` FK to `CustomUser` (nullable, SET_NULL: the record outlives the account)
+
 ---
 
 ## Notification Models (notifications app)

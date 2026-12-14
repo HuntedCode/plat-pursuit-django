@@ -206,11 +206,10 @@ binary is about 30 MB). Install it from that page, or put `stripe.exe` from the
    for your CLI and account), or every webhook fails signature verification.
 4. Check out with card `4242 4242 4242 4242`, any future expiry, any CVC. Every
    `POST /stripe/webhook/` in the web log should be a 200.
-5. To re-run an event after a fix: `stripe events resend <evt_id>`. That only re-runs our handlers
-   if the event was never recorded (it failed before dj-stripe stored it, like a 500 or a bad
-   signature). A recorded event is skipped as a duplicate and still answers 200, even if our
-   handler raised the first time. To re-run one of those, delete its row first
-   (`djstripe.models.Event.objects.filter(id='evt_...').delete()` in `manage.py shell`) or do a
+5. To re-run an event after a fix: `stripe events resend <evt_id>`. An event our handler failed on answered 503
+   and is handled again. One that was completed is skipped as a duplicate and answers 200. To re-run one of
+   those, delete its row first
+   (`users.models.PaymentEvent.objects.filter(event_id='evt_...').delete()` in `manage.py shell`) or do a
    fresh checkout.
 
 Do this for any payments change and for every dj-stripe or stripe upgrade: the webhook tests stub

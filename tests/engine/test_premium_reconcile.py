@@ -17,7 +17,7 @@ from users.models import SubscriptionPeriod
 from users.services.subscription_service import SubscriptionService
 from tests.factories import ProfileFactory
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now')]
 
 
 def _subscriber(tier='patron'):

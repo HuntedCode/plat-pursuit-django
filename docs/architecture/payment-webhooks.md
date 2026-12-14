@@ -21,12 +21,13 @@ The payment architecture has four key design decisions:
 | `users/constants.py` | All Stripe product/price IDs, PayPal plan IDs, tier definitions, and reverse-lookup maps |
 | `users/services/subscription_service.py` | Provider-agnostic subscription lifecycle, Stripe checkout creation, Stripe webhook event routing, payment failure/success email and notification logic |
 | `users/services/paypal_service.py` | PayPal OAuth2 token management (Redis-cached), subscription creation, cancellation, webhook signature verification, PayPal-specific webhook event routing |
+| `users/services/payment_events.py` | `process()`: every webhook event once, all or nothing, and kept when it could not be handled |
 | `users/services/access_rule.py` | The access rule: does what a member paid for still cover them? Pure decisions, no database or network |
 | `users/services/membership_reconciliation.py` | Compares premium with payments by asking both providers. Read only. Behind `audit_subscription_status` |
 | `users/views.py` | `stripe_webhook()` and `paypal_webhook()` HTTP handlers, `subscribe()` checkout view, `subscribe_success()` return handler, `SubscriptionManagementView`, `paypal_cancel_subscription()` |
 | `fundraiser/services/donation_service.py` | One-time payment checkout creation (Stripe `mode='payment'`, PayPal Orders API v2), donation completion, badge claiming, receipt/notification emails |
 | `fundraiser/models.py` | `Fundraiser`, `Donation`, and `DonationBadgeClaim` models |
-| `users/models.py` | `CustomUser` (payment fields), `SubscriptionPeriod` model |
+| `users/models.py` | `CustomUser` (payment fields), `SubscriptionPeriod` and `PaymentEvent` models |
 | `core/models.py` | `EmailLog` model for email audit trail |
 | `users/services/email_preference_service.py` | Email opt-out checks (consulted before every transactional email) |
 | `core/services/email_service.py` | Shared `send_html_email()` with optional `EmailLog` recording |
@@ -49,6 +50,10 @@ Payment-related fields on the user model:
 ### SubscriptionPeriod (users/models.py)
 
 Tracks continuous subscription windows, which feed the milestones app's `premium_months` ladder. A new period is created on activation; `ended_at` is set on deactivation. During payment recovery (past_due to active), the most recently closed period is reopened if it was closed within the last 14 days.
+
+### PaymentEvent (users/models.py)
+
+One row per webhook event, unique on provider and event id. `completed_at` is empty until our work for it is saved. `result` is `handled`, `ignored` (nothing to do) or `closed` (by staff). See [How an Event Is Processed](#how-an-event-is-processed).
 
 ### Donation (fundraiser/models.py)
 
@@ -81,14 +86,14 @@ General-purpose audit trail for all platform emails. Every email sent or suppres
 2. POST handler calls `PayPalService.create_subscription()`, which creates a subscription via `/v1/billing/subscriptions` with the user's `custom_id` set to their user ID.
 3. User is redirected to PayPal's approval URL.
 4. After approval, PayPal redirects to `/users/subscribe/success/?provider=paypal&subscription_id=...`. The view renders the welcome page, recovering the tier display-only from the subscription details (custom_id ownership check); activation stays asynchronous via webhook.
-5. PayPal fires `BILLING.SUBSCRIPTION.ACTIVATED`. The handler looks up the user by `custom_id` (since `paypal_subscription_id` is not yet stored), sets it on the user object, maps `plan_id` to tier, and delegates to `activate_subscription()`.
+5. PayPal fires `BILLING.SUBSCRIPTION.ACTIVATED`. The webhook first [asks PayPal how things stand now](#late-repeated-and-overlapping-paypal-events). Then the handler looks up the user by `custom_id` (since `paypal_subscription_id` is not yet stored), maps `plan_id` to tier, and delegates to `activate_subscription()`, which links the subscription.
 
 ### Donation Checkout Flow (Stripe)
 
 1. User visits the fundraiser page and fills in the donation form.
 2. `DonationService.create_stripe_checkout()` creates a `Donation` record (status=`pending`) and a Stripe Checkout Session with `mode='payment'` (not subscription). Metadata includes `type: 'fundraiser_donation'` and the `donation_id`.
 3. User completes payment on Stripe's hosted page.
-4. Stripe fires `checkout.session.completed`. In `stripe_webhook()`, the routing logic checks metadata for `type == 'fundraiser_donation'` BEFORE passing to subscription handling.
+4. Stripe fires `checkout.session.completed`. `StripeEvent` checks the metadata for `type == 'fundraiser_donation'` BEFORE passing to subscription handling.
 5. `DonationService.handle_stripe_payment_completed()` looks up the pending Donation by ID and calls `complete_donation()`.
 6. Completion: status set to `completed`, badge picks calculated, receipt email sent, Discord notification posted.
 
@@ -97,21 +102,23 @@ General-purpose audit trail for all platform emails. Every email sent or suppres
 1. `DonationService.create_paypal_order()` creates a `Donation` record and a PayPal Order via `/v2/checkout/orders` (Orders API v2, not the Subscriptions API).
 2. User approves on PayPal, is redirected back.
 3. On the success page, `capture_paypal_order()` is called immediately for fast UX (captures the authorized payment).
-4. PayPal fires `PAYMENT.CAPTURE.COMPLETED` as a backup webhook. In `paypal_webhook()`, the handler calls `DonationService.handle_paypal_capture_completed()` BEFORE falling through to subscription logic.
+4. PayPal fires `PAYMENT.CAPTURE.COMPLETED` as a backup webhook. `PayPalEvent` hands it to `DonationService.handle_paypal_capture_completed()`.
 5. The handler extracts `custom_id` (the donation ID) from the nested capture data, finds the pending Donation, and calls `complete_donation()`.
 
 ### Webhook Routing
 
 This is the most critical architectural detail. Both webhook endpoints use a "donation-first" routing pattern:
 
-**Stripe (`stripe_webhook()`):**
+Both views check the signature and hand the event to `payment_events.process()`. They answer **200 once our work for
+the event is saved, and 503 in every other case**, which makes the provider send it again. See
+[How an Event Is Processed](#how-an-event-is-processed).
+
+**Stripe (`StripeEvent`):**
 ```
-1. Verify signature using DJSTRIPE_WEBHOOK_SECRET
-2. Process event through djstripe (DJStripeEvent.process), passing the verified JSON payload
-3. IF checkout.session.completed AND metadata.type == 'fundraiser_donation':
+1. Refresh dj-stripe's copy of the subscription (DJStripe Event.process, with the verified JSON payload)
+2. IF checkout.session.completed AND metadata.type == 'fundraiser_donation':
      -> DonationService.handle_stripe_payment_completed()
-     -> RETURN 200 (skip subscription handling entirely)
-4. ELSE:
+3. ELSE:
      -> SubscriptionService.handle_webhook_event() handles all of:
         - checkout.session.completed (subscription)
         - customer.subscription.created/updated/deleted
@@ -120,17 +127,14 @@ This is the most critical architectural detail. Both webhook endpoints use a "do
         - invoice.payment_action_required
 ```
 
-**PayPal (`paypal_webhook()`):**
+**PayPal (`PayPalEvent`):**
 ```
-1. Parse JSON body, verify signature via PayPal verification endpoint
-2. Idempotency check: skip if transmission_id was seen in last 7 days (Redis)
-3. IF CHECKOUT.ORDER.APPROVED:
-     -> Log and RETURN 200 (capture happens on redirect, not webhook)
-4. IF PAYMENT.CAPTURE.COMPLETED:
-     -> TRY DonationService.handle_paypal_capture_completed()
-     -> If it returns True (matched a donation): RETURN 200
-     -> If False (not a donation): FALL THROUGH to subscription handler
-5. PayPalService.handle_webhook_event() handles:
+1. Ask PayPal what the event means now (see "Late, Repeated and Overlapping PayPal Events")
+2. IF CHECKOUT.ORDER.APPROVED:
+     -> Log only (capture happens on redirect, not webhook)
+3. IF PAYMENT.CAPTURE.COMPLETED:
+     -> DonationService.handle_paypal_capture_completed()
+4. ELSE PayPalService.handle_webhook_event() handles:
    - BILLING.SUBSCRIPTION.ACTIVATED
    - BILLING.SUBSCRIPTION.CANCELLED
    - BILLING.SUBSCRIPTION.SUSPENDED
@@ -138,7 +142,49 @@ This is the most critical architectural detail. Both webhook endpoints use a "do
    - PAYMENT.SALE.COMPLETED (subscription renewal)
 ```
 
-The key difference: Stripe donation checkout uses a completely distinct event (`checkout.session.completed` with metadata), so it can be intercepted cleanly. PayPal's `PAYMENT.CAPTURE.COMPLETED` can be either a donation capture or a subscription sale, so it tries the donation path first and falls through if no matching donation is found.
+### How an Event Is Processed
+
+`users/services/payment_events.py` is the one path for both providers.
+
+| Step | What happens | If it fails here |
+|---|---|---|
+| 1. Receive | A `PaymentEvent` row is saved on its own. Already completed: answer 200 and stop | Nothing is stored, 503 |
+| 2. Ask | The provider is asked what is true now. **Nothing is locked** | The reason is saved on the row, 503 |
+| 3. Change | In ONE transaction: lock the event, lock the member, change the membership, complete the event | Everything in step 3 is undone, the reason is saved on the row, 503 |
+| 4. Tell | Emails, notifications and Discord, after the commit | Logged only. The event is done |
+
+- **A resend of a completed event does nothing.** The row is the only duplicate check. Redis is not involved.
+- **Two deliveries at once:** the second waits for the first, then finds the event completed.
+- **If the membership changed between step 2 and step 3**, what the provider said may no longer fit, so it starts
+  over (three times, then 503).
+- **Killed halfway:** the row stays open with an empty reason, which the report calls "interrupted". Killed after the
+  commit but before the answer: the provider sends it again and nothing happens twice. The email can be lost.
+- **No payload is stored**, only ids, the type, dates and the result. The provider keeps the rest.
+- The stored reason is our own text, or only the name of any other error, because its text could hold personal details.
+
+**Everyone who changes a membership calls `SubscriptionService.lock_member(user)` first**, inside their transaction.
+Activation, ending and cancelling already do. Without it two changes at the same moment both start from the old state,
+and the last one to save wins. For the same reason:
+
+- **Never call `user.save()` without `update_fields` on an account that could have been read earlier.** It writes the
+  old membership back. The password forms save only the password, for this reason.
+- The admin's account page saves only the membership fields somebody changed on it.
+
+#### When an event was never handled
+
+Both providers send an event again for about three days. After that nothing retries, and **nothing here retries by
+itself**. The [membership report](#the-membership-report) lists the event by our own number:
+
+1. Find it in the admin under **Payment events** (filter: *completed at* is empty). It shows the provider's event id and
+   the reason.
+2. Fix the cause first.
+3. Send it again from the provider's own dashboard. Stripe can do that for **15 days** after the event, PayPal for **30
+   days**. Our endpoint then handles it like any other delivery. Nothing is applied blindly: it is compared with how
+   things stand now.
+4. If it is too late for that, or it no longer matters, put the member right by hand, then use the admin action
+   **Close the selected events**. It changes no membership.
+
+A failed event leaves the report on its own once a later event of the same type for the same subscription was handled.
 
 ### Subscription Renewal
 
@@ -156,7 +202,7 @@ The key difference: Stripe donation checkout uses a completely distinct event (`
 
 **Stripe:** `invoice.payment_failed` fires on each failed attempt. `handle_payment_failed()` sends an in-app notification on every attempt (with `next_payment_attempt` timestamp stored in metadata for the admin dashboard). Email is sent only on the first failure and the final warning (when `next_payment_attempt` is None). During `past_due` status, premium features remain active but the `SubscriptionPeriod` is closed to stop milestone time accumulation. If Stripe gives up (status becomes `unpaid`), `deactivate_subscription()` is called.
 
-**PayPal:** No retry cycle. `BILLING.SUBSCRIPTION.SUSPENDED` fires immediately on payment failure. The handler sends a final-warning email and notification, then deactivates premium right away.
+**PayPal:** No retry cycle. `BILLING.SUBSCRIPTION.SUSPENDED` fires immediately on payment failure. The handler deactivates premium right away and sends a final-warning email and notification, unless the subscription is active again or another one takes over.
 
 **3D Secure / SCA:** `invoice.payment_action_required` fires when a payment needs customer authentication. A notification and email are sent with the Stripe hosted invoice URL where the user can complete verification. Premium stays active during this window.
 
@@ -168,22 +214,26 @@ When a subscription becomes active (any provider, any event), `activate_subscrip
 2. Update `profile.user_is_premium`
 3. Open (or reopen) a `SubscriptionPeriod`
 4. Send Discord embed notification (new subscriptions only, not renewals)
-5. Assign Discord role via `notify_bot_role_earned()` (deferred via `on_commit`)
+5. Assign Discord role via `notify_bot_role_earned()`
 6. Send welcome email (new subscriptions only)
+
+Steps 1 to 3 are one transaction with the member locked. Steps 4 to 6 run after it commits (`after_commit`).
 
 ### deactivate_subscription() Side Effects
 
 1. Clear `premium_tier` and `subscription_provider` (plus PayPal-specific fields)
 2. Set `profile.user_is_premium = False`
 3. Close open `SubscriptionPeriod`
-4. Remove Discord role via `notify_bot_role_removed()` (deferred via `on_commit`)
+4. Remove Discord role via `notify_bot_role_removed()`
 5. Send cancellation email + in-app notification (for voluntary cancellation events only)
+
+Steps 4 and 5 run after the commit. With a `replacement` (another subscription that still covers the member) none of this happens: they are moved to that one.
 
 ## Integration Points
 
 | System | Integration |
 |--------|-------------|
-| **Discord** | New subscription embed via `send_subscription_notification()`. Role assignment/removal via `notify_bot_role_earned/removed()`. Donation embeds via `queue_webhook_send()`. All deferred via `on_commit`. |
+| **Discord** | New subscription embed via `send_subscription_notification()`. Role assignment/removal via `notify_bot_role_earned/removed()`. Donation embeds via `queue_webhook_send()`. All run after the commit. |
 | **Email** | All emails routed through `EmailService.send_html_email()` with `EmailLog` recording. Email preference checks (`EmailPreferenceService.should_send_email()`) gate every email. Suppressed emails are logged via `EmailService.log_suppressed()`. |
 | **Notifications** | In-app notifications for: payment failures, payment action required, subscription cancellation, donation receipts, badge claims, artwork completion. All via `NotificationService.create_notification()`. |
 | **Milestones** | Premium tenure is recognized by the `milestones` app's `premium_months` ladder, recomputed by its nightly sweep off `SubscriptionPeriod` -- the webhooks no longer trigger milestone checks. |
@@ -203,21 +253,19 @@ found during the dj-stripe 2.11 / stripe 15.6.1 upgrade (2026-10):
   50-character `request_id` and the webhook 500'd: 14 of 16 events in a test-mode checkout failed,
   including `customer.subscription.created` and the cancellation's `customer.subscription.updated`.
   `stripe_webhook` now passes `json.loads(payload)` (the payload `construct_event` just verified), as
-  dj-stripe's own webhook view does.
+  dj-stripe's own webhook view does. Our own handlers get that same plain JSON.
 - **Our `.get()` calls on live SDK objects depend on dj-stripe.** stripe 15 removed `.get`, `.items`,
   `.keys` and friends; dj-stripe 2.11 patches them back onto `StripeObject` when Django starts
-  (`djstripe/_stripe_compat.py`). About a dozen handler call sites rely on that, and so do two
-  management commands (`migrate_legacy_tiers`, `bootstrap_support_skus`); the patch applies in
-  dj-stripe's `AppConfig.ready()`, which commands run too. If a dj-stripe upgrade drops the patch,
-  `tests/engine/test_stripe_webhook_real_event.py` fails first.
+  (`djstripe/_stripe_compat.py`). Two management commands rely on that (`migrate_legacy_tiers`,
+  `bootstrap_support_skus`), and so does the welcome page. The webhook handlers do not: they read plain JSON.
 - **`isinstance(x, dict)` is False for SDK objects.** Code that branches on it (the helpers in
   `SubscriptionService` that read subscription items) only ever receives dj-stripe's `stripe_data`,
   which is a plain dict loaded from the database. Do not pass them a live SDK object.
 
-The webhook tests that patch `construct_event` and dj-stripe's `Event` cannot see any of this.
+Tests that patch `construct_event` and dj-stripe's `Event` cannot see any of this.
 `test_stripe_webhook_real_event.py` signs a real payload and runs verification, dj-stripe creating
-its Event row, our view's routing, the real `invoice.payment_failed` handler and the donation
-hand-off on the SDK objects. It stubs only what calls Stripe's API: dj-stripe's account lookup and
+its Event row, our processing, the real `invoice.payment_failed` handler and the donation
+hand-off. It stubs only what calls Stripe's API: dj-stripe's account lookup and
 its per-type handlers, which re-fetch the object (a test-mode checkout through the Stripe CLI is the
 check for those).
 
@@ -232,7 +280,7 @@ PayPal fires `BILLING.SUBSCRIPTION.ACTIVATED` and `PAYMENT.SALE.COMPLETED` in ra
 
 ### Webhook Routing Order Is Load-Bearing
 
-Donation events MUST be intercepted before subscription events in both webhook handlers. For Stripe, a donation's `checkout.session.completed` would otherwise be passed to `SubscriptionService.handle_webhook_event()`, which would try to look up a subscription for the customer and fail or misfire. For PayPal, `PAYMENT.CAPTURE.COMPLETED` could match a subscription renewal if the donation check is skipped. The routing is: try donation first, return early on match, fall through otherwise.
+Donation events MUST be intercepted before subscription events in both webhook handlers. For Stripe, a donation's `checkout.session.completed` would otherwise be passed to `SubscriptionService.handle_webhook_event()`, which would try to look up a subscription for the customer and fail or misfire. For PayPal the two never share an event type: `PAYMENT.CAPTURE.COMPLETED` is only used for donations, and a renewal is `PAYMENT.SALE.COMPLETED`.
 
 ### PayPal CANCELLED vs. EXPIRED vs. SUSPENDED
 
@@ -263,13 +311,37 @@ When a Stripe subscription enters `past_due` (payment failing, Stripe still retr
 
 PayPal OAuth2 tokens are cached in Redis for 8 hours (tokens are valid for ~9 hours). The cache key includes the PayPal mode (`sandbox`/`live`) to prevent cross-mode token contamination. If Redis is flushed, the next API call will re-acquire a token transparently.
 
-### PayPal Webhook Idempotency
+### Late, Repeated and Overlapping PayPal Events
 
-PayPal guarantees at-least-once delivery. The `paypal_webhook()` handler deduplicates by caching `transmission_id` in Redis with a 7-day TTL. Stripe webhooks rely on djstripe's built-in event deduplication (`DJStripeEvent.process()`).
+An event describes a moment that can be days old, so it is only the reason to look.
+`PayPalService.gather_facts()` asks PayPal how things stand now, before anything is locked or changed.
 
-### Discord Side Effects Are Deferred
+**An activation (`ACTIVATED`):**
 
-All Discord API calls (role assignment/removal) are wrapped in `transaction.on_commit()` lambdas. This ensures the database transaction commits before the HTTP call is made, preventing scenarios where a role is assigned but the database save rolled back. The lambdas capture variables by value (`lambda p=profile, r=role_id:`) to avoid late-binding issues.
+| What it finds | Result |
+|---|---|
+| Suspended or expired, or cancelled after it already gave access | Ignored. It cannot bring an ended membership back |
+| Cancelled before we ever handled it, with paid time left | Gives access, and shows the date it ends |
+| The member has a live Stripe membership | Ignored. Checkout refuses PayPal while Stripe is live, so it is never a real switch |
+| The member has another membership that is still valid and began later | Ignored |
+| The other one began earlier, or has stopped and its paid time is over, or there is none | Gives access |
+| The plan is not one of ours | 503, and it stays visible. Somebody paid for something we do not know |
+| PayPal cannot be read, the state is an unexpected one, or there is no date to compare | 503, and nothing changes |
+
+**An ending (`SUSPENDED`, `EXPIRED`):** if PayPal says the subscription is active now, the event is out of date and
+ignored. If PayPal cannot be read, access is kept and the event is sent again.
+
+**Two subscriptions at once.** A member can only be linked to one, and the other may still be charging. When an event
+leaves a PayPal subscription without a link, the event's row remembers it (`unlinked_subscription_id`). Before a
+membership ends, on either provider, `find_replacement()` asks PayPal about the remembered ones. One that still covers
+the member is linked instead, and they are not told that anything ended.
+
+- Only subscriptions that lost their link since `PaymentEvent` exists are known this way.
+- An ignored activation is logged as an error, because PayPal may be charging twice. Nothing is cancelled for them.
+
+### People Are Told After the Commit
+
+Emails, notifications and Discord calls go through `after_commit()`, which is `transaction.on_commit()` with `robust=True`. So nobody is told about a change that was undone, and a failed email cannot undo a change or fail the event. **An ordinary test never commits, so there they never run:** use the `on_commit_now` fixture, or a test that nothing was sent passes whatever the code does. The lambdas capture variables by value (`lambda p=profile, r=role_id:`) to avoid late-binding issues.
 
 ### PayPal CANCELLED 30-Day Fallback
 
@@ -287,13 +359,15 @@ Premium with no `subscription_provider` was given by us. **No provider event can
 - **If that member also pays**, the paid tier is used while they pay. When it ends they return to the gifted tier
   and are not told that their membership ended.
 - **An unmarked gift is just as safe.** If its owner starts paying, the gift is recorded at that moment.
+- **A gift that was taken back stays gone.** A mark left on an account without premium is dropped when they next
+  subscribe, and clearing *Premium tier* in the admin clears the mark too.
 - **To end a gift:** clear *Gifted tier* in the admin, then use the staff "force deactivate" action, which refuses
   while the mark is set. Do not clear *Premium tier* by hand: that leaves the member's Discord role in place.
 - **A gift earns no tenure.** It opens no `SubscriptionPeriod`.
 
 ### The Access Rule
 
-`users/services/access_rule.py` answers **keep**, **end** or **unknown**. Today only the membership report uses it.
+`users/services/access_rule.py` answers **keep**, **end** or **unknown**. The membership report uses it, and so do PayPal's late events (is there paid time left?).
 
 - Access follows the **paid-through date**: the end of the time that was really paid for. On Stripe that is the
   latest period end on the *paid* invoices. On PayPal it is the last payment plus one billing cycle.
@@ -312,6 +386,8 @@ Premium with no `subscription_provider` was given by us. **No provider event can
   anyone not shown to be paying is counted as not checked. If one member's invoices are missing, only that member is.
 - **Gifts** counts members we gave premium, including gifts recorded automatically. If it is higher than the number
   you gave, look at who is marked in the admin.
+- It also lists payment events that were not handled within an hour, see
+  [When an event was never handled](#when-an-event-was-never-handled).
 - PayPal does not document how its subscription list is filtered. The report checks the list against the
   subscriptions we know, and calls itself incomplete if any are missing.
 - A member who joins or cancels during the run can appear as a mismatch. Run it again before acting.

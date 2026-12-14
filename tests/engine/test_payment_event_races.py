@@ -1,0 +1,154 @@
+"""Payment events that arrive at the same moment, on separate PostgreSQL connections with real commits.
+
+The staging: one delivery has made its change and is held just before it is saved. A second one starts, and the
+test waits until PostgreSQL itself reports it blocked. Then the first is let go and both run to the end.
+"""
+import threading
+from unittest.mock import patch
+
+import pytest
+from django.db import connection
+
+from core.models import EmailLog
+from tests import concurrency
+from tests.factories import ProfileFactory
+from users.constants import PAYPAL_LADDER_PLANS
+from users.models import PaymentEvent, SubscriptionPeriod
+from users.services.payment_events import PayPalEvent, process
+from users.services.paypal_service import PayPalService
+from users.services.subscription_service import SubscriptionService
+
+pytestmark = pytest.mark.django_db(transaction=True, serialized_rollback=True)
+
+PLANS = PAYPAL_LADDER_PLANS['live']
+
+
+@pytest.fixture
+def paypal():
+    """What PayPal answers, by subscription: (status, the day of this month it began)."""
+    now = {}
+
+    def read(sub_id):
+        assert not connection.in_atomic_block, 'PayPal was asked while a transaction was open'
+        status, day = now[sub_id]
+        return {'id': sub_id, 'status': status, 'create_time': f'2026-12-{day:02}T00:00:00Z'}
+
+    with patch.object(PayPalService, 'get_subscription_details', side_effect=read), \
+            patch('users.services.subscription_service.send_subscription_notification'):
+        yield now
+
+
+@pytest.fixture
+def hold(monkeypatch):
+    """Start a delivery and hold it once its change is made and not yet saved."""
+    reached, release = threading.Event(), threading.Event()
+    real = PayPalService.handle_webhook_event
+
+    def handle(*args):
+        result = real(*args)
+        if threading.current_thread().name == 'held':
+            reached.set()
+            assert release.wait(concurrency.JOIN_SECONDS), 'the test never let it go'
+        return result
+
+    monkeypatch.setattr(PayPalService, 'handle_webhook_event', staticmethod(handle))
+
+    def start(event):
+        worker = concurrency.start(lambda: process(event), 'held')
+        assert reached.wait(concurrency.JOIN_SECONDS), 'it never got as far as its change'
+        return worker, release
+
+    return start
+
+
+def event(user, kind, sub_id, event_id, tier='backer'):
+    return PayPalEvent({'event_type': f'BILLING.SUBSCRIPTION.{kind}', 'resource': {
+        'id': sub_id, 'custom_id': str(user.pk), 'plan_id': PLANS[tier]['monthly']}}, event_id)
+
+
+def at_once(hold, first, second):
+    held, release = hold(first)
+    other = concurrency.start(lambda: process(second), 'other')
+    other.wait_until_blocked()
+    release.set()
+    return held.finish(), other.finish()
+
+
+def membership(user):
+    user.refresh_from_db()
+    user.profile.refresh_from_db()
+    assert user.profile.user_is_premium is bool(user.premium_tier)
+    return user.premium_tier, user.paypal_subscription_id
+
+
+def test_the_same_event_twice_at_once_is_handled_once(paypal, hold):
+    user = ProfileFactory().user
+    paypal['I-A'] = ('ACTIVE', 1)
+
+    both = at_once(hold, event(user, 'ACTIVATED', 'I-A', 'evt-1'), event(user, 'ACTIVATED', 'I-A', 'evt-1'))
+
+    assert both == (True, True), 'the second may say it is done, because by then it is'
+    assert membership(user) == ('backer', 'I-A')
+    assert PaymentEvent.objects.get().result == 'handled'
+    assert EmailLog.objects.filter(user=user, email_type='subscription_welcome').count() == 1
+
+
+@pytest.mark.parametrize('first', ['the ending', 'the new membership'])
+def test_an_ending_and_a_new_membership_at_once_leave_the_new_membership(paypal, hold, first):
+    """The old subscription has run out, and they have just taken out a new one."""
+    user = ProfileFactory().user
+    paypal['I-OLD'] = ('ACTIVE', 1)
+    assert process(event(user, 'ACTIVATED', 'I-OLD', 'evt-old'))
+    paypal['I-OLD'], paypal['I-NEW'] = ('EXPIRED', 1), ('ACTIVE', 10)
+    pair = [event(user, 'EXPIRED', 'I-OLD', 'evt-end'), event(user, 'ACTIVATED', 'I-NEW', 'evt-new', 'patron')]
+    if first == 'the new membership':
+        pair.reverse()
+
+    assert at_once(hold, *pair) == (True, True)
+
+    assert membership(user) == ('patron', 'I-NEW')
+    assert SubscriptionPeriod.objects.filter(user=user, ended_at=None).count() == 1
+    assert not PaymentEvent.objects.filter(completed_at=None).exists()
+
+
+def test_a_change_by_staff_waits_for_an_event_and_does_not_work_from_the_old_state(paypal, hold):
+    user = ProfileFactory().user
+    paypal['I-A'] = ('ACTIVE', 1)
+    as_read_before = type(user).objects.get(pk=user.pk)
+    held, release = hold(event(user, 'ACTIVATED', 'I-A', 'evt-1'))
+
+    staff = concurrency.start(
+        lambda: SubscriptionService.deactivate_subscription(as_read_before, 'paypal', 'admin_manual'), 'staff')
+    staff.wait_until_blocked()
+    release.set()
+    assert held.finish() is True
+    staff.finish()
+
+    assert membership(user) == (None, None)
+    assert not SubscriptionPeriod.objects.filter(user=user, ended_at=None).exists()
+
+
+def test_a_worker_killed_after_saving_but_before_answering_has_lost_nothing(paypal):
+    """PayPal never hears back and sends it again. The membership stands, and nobody is written to twice."""
+    user = ProfileFactory().user
+    paypal['I-A'] = ('ACTIVE', 1)
+    activated = event(user, 'ACTIVATED', 'I-A', 'evt-1')
+    with patch.object(SubscriptionService, '_send_subscription_welcome_email', side_effect=SystemExit) as welcome, \
+            pytest.raises(SystemExit):
+        process(activated)
+    assert welcome.call_count == 1
+    assert membership(user) == ('backer', 'I-A')
+    assert PaymentEvent.objects.get().result == 'handled'
+
+    with patch.object(SubscriptionService, '_send_subscription_welcome_email') as again:
+        assert process(activated) is True
+    assert not again.called
+    assert PaymentEvent.objects.get().attempts == 1
+
+
+def test_an_email_that_fails_after_saving_does_not_fail_the_event(paypal):
+    user = ProfileFactory().user
+    paypal['I-A'] = ('ACTIVE', 1)
+    with patch.object(SubscriptionService, '_send_subscription_welcome_email', side_effect=RuntimeError):
+        assert process(event(user, 'ACTIVATED', 'I-A', 'evt-1')) is True
+    assert membership(user) == ('backer', 'I-A')

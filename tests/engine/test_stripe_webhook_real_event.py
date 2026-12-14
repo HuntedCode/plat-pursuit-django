@@ -6,8 +6,8 @@ dj-stripe's `Event.process` reads `request` with an `isinstance(dict)` check. Gi
 it wrote the whole request object as text into the 50-character `request_id`, and every webhook
 that carried one 500'd.
 
-What runs for real here: signature verification, dj-stripe creating its Event row, our view's
-routing, and (in the handler cases) our own handler code on the SDK object. What is stubbed, because
+What runs for real here: signature verification, dj-stripe creating its Event row, our own
+processing, and (in the handler cases) our own handler code. What is stubbed, because
 each is a call to Stripe's API: dj-stripe's account lookup, and dj-stripe's per-type handlers (they
 re-fetch the object from the API; the test-mode checkout replay covers them). Outgoing email and
 notifications are recorded rather than sent.
@@ -23,7 +23,7 @@ from djstripe.models import Event as DJStripeEvent
 from tests.factories import UserFactory
 from users.services.subscription_service import SubscriptionService
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now')]
 
 SECRET = 'whsec_test_real_event'
 
@@ -66,7 +66,7 @@ def handled(stripe_offline, monkeypatch):
     calls = []
     monkeypatch.setattr(
         SubscriptionService, 'handle_webhook_event',
-        staticmethod(lambda event_type, obj: calls.append((event_type, obj))),
+        staticmethod(lambda event_type, obj, replacement: calls.append((event_type, obj)) or True),
     )
     return calls
 
@@ -95,21 +95,9 @@ def test_a_redelivered_event_is_not_handled_twice(client, handled):
     assert len(handled) == 1
 
 
-# --- our handlers on the SDK's objects ------------------------------------------------------------
+# --- our handlers ----------------------------------------------------------------------------------
 
-def test_the_handler_can_still_read_live_stripe_objects_like_dicts(client, handled):
-    """Our handlers and two management commands call `.get()` on the SDK's objects. stripe-python 15
-    removed it; dj-stripe 2.11 patches it back on (djstripe/_stripe_compat.py). If a dj-stripe
-    upgrade drops that patch, this fails here instead of in the payment handlers."""
-    _deliver(client, _event('evt_test_real_2'))
-
-    (_, obj), = handled
-    assert isinstance(obj, stripe.StripeObject), 'the handler no longer receives the SDK object; revisit this test'
-    assert obj.get('customer') == 'cus_test_1'
-    assert obj.get('missing', 'default') == 'default'
-
-
-def test_a_failed_payment_runs_our_real_handler_on_the_sdk_object(client, stripe_offline, monkeypatch):
+def test_a_failed_payment_runs_our_real_handler(client, stripe_offline, monkeypatch):
     """The whole subscription path, unstubbed down to the outgoing notification and email:
     handle_webhook_event finds the user and handle_payment_failed reads the invoice's fields."""
     user = UserFactory(stripe_customer_id='cus_test_failed')
@@ -133,8 +121,7 @@ def test_a_failed_payment_runs_our_real_handler_on_the_sdk_object(client, stripe
 
 
 def test_a_donation_checkout_reaches_the_donation_service_as_a_plain_dict(client, stripe_offline, monkeypatch):
-    """Under stripe 15 the view's donation branch always takes its non-dict arm (`getattr` for the
-    metadata, `to_dict()` for the hand-off), which nothing else tests."""
+    """Not as the SDK's object, which has not been a dict since stripe-python 15."""
     from fundraiser.services.donation_service import DonationService
 
     received = []

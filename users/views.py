@@ -26,7 +26,6 @@ from django.views.generic import TemplateView
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 from djstripe.models import Price, Subscription
-from djstripe.models import Event as DJStripeEvent
 import stripe
 import logging
 from users.constants import (ACTIVE_PREMIUM_TIERS, LADDER_SLUGS,
@@ -34,8 +33,9 @@ from users.constants import (ACTIVE_PREMIUM_TIERS, LADDER_SLUGS,
                              PREMIUM_PERKS, SUPPORT_TIERS,
                              SUPPORT_TIERS_ARE_PLACEHOLDERS)
 from users.forms import CustomPasswordChangeForm, EmailPreferencesForm
-from users.services import claimed_psn, pending_signup
+from users.services import claimed_psn, payment_events, pending_signup
 from users.services.email_preference_service import EmailPreferenceService
+from users.services.payment_events import PayPalEvent, StripeEvent
 from users.services.subscription_service import SubscriptionService
 from users.services.timezone_service import set_user_timezone
 from users.models import CustomUser
@@ -1111,47 +1111,14 @@ def stripe_webhook(request):
         logger.error(f"Webhook signature verification failed: {e}")
         return HttpResponse(status=400)
     
-    # Replay guard. Stripe delivers at-least-once; djstripe's Event table is the durable record
-    # of what we have already processed. Without this, a redelivered subscription event re-fired
-    # the welcome email and notification (send_html_email has no dedupe of its own).
-    if DJStripeEvent.objects.filter(id=event.id).exists():
-        logger.info(f"Stripe webhook duplicate skipped: {event.id}")
-        return HttpResponse(status=200)
-    # The verified JSON, not the SDK's Event: since stripe-python 15 a StripeObject is no longer a
-    # dict, and dj-stripe's Event.process reads `request` with an isinstance(dict) check. Handed the
-    # SDK object it stored the whole request object as text in the 50-character request_id and
-    # every webhook carrying one 500'd. dj-stripe's own webhook view passes parsed JSON too.
-    DJStripeEvent.process(json.loads(payload))
+    # The verified JSON, not the SDK's Event, which is not a dict and which dj-stripe therefore misreads.
+    return _webhook_answer(StripeEvent(json.loads(payload)))
 
-    # Route one-time donation payments before subscription handling
-    if event.type == 'checkout.session.completed':
-        session_data = event.data.object
-        metadata = session_data.get('metadata', {}) if isinstance(session_data, dict) else getattr(session_data, 'metadata', {})
-        if metadata.get('type') == 'fundraiser_donation':
-            from fundraiser.services.donation_service import DonationService
-            try:
-                DonationService.handle_stripe_payment_completed(
-                    session_data if isinstance(session_data, dict) else session_data.to_dict()
-                )
-            except Exception:
-                logger.exception("Error processing fundraiser donation webhook")
-            return HttpResponse(status=200)
-
-    # Delegate all subscription-related events to SubscriptionService. Logged, not raised: with
-    # the replay guard above, a retry would be skipped anyway (the Event row already exists), so a
-    # 500 here buys nothing but noise -- same at-most-once semantics as the PayPal handler below.
-    try:
-        SubscriptionService.handle_webhook_event(event.type, event.data.object)
-    except Exception:
-        logger.exception(f"Error processing Stripe webhook event {event.type}")
-
-    return HttpResponse(status=200)
 
 @csrf_exempt
 @require_POST
 def paypal_webhook(request):
     """Handle incoming PayPal webhook events."""
-    from django.core.cache import cache
     from users.services.paypal_service import PayPalService
 
     raw_body = request.body
@@ -1165,41 +1132,18 @@ def paypal_webhook(request):
         logger.error("PayPal webhook: signature verification failed")
         return HttpResponse(status=400)
 
-    # Idempotency: skip duplicate webhook deliveries (PayPal guarantees at-least-once)
-    transmission_id = request.META.get('HTTP_PAYPAL_TRANSMISSION_ID', '')
-    if transmission_id:
-        cache_key = f'paypal_webhook:{transmission_id}'
-        # cache.add is an atomic set-if-absent, so two concurrent redeliveries cannot both pass
-        # the way the old get-then-set pair could. 7 day TTL.
-        if not cache.add(cache_key, True, timeout=60 * 60 * 24 * 7):
-            logger.info(f"PayPal webhook duplicate skipped: {transmission_id}")
-            return HttpResponse(status=200)
+    event_id = event_data.get('id')
+    if not event_id and request.META.get('HTTP_PAYPAL_TRANSMISSION_ID'):
+        event_id = f"transmission:{request.META['HTTP_PAYPAL_TRANSMISSION_ID']}"
+    if not event_id:
+        logger.error("PayPal webhook: the event has no id")
+        return HttpResponse(status=400)
+    return _webhook_answer(PayPalEvent(event_data, event_id))
 
-    event_type = event_data.get('event_type', '')
-    resource = event_data.get('resource', {})
 
-    logger.info(f"PayPal webhook received: {event_type}")
-
-    # Route one-time donation order events before subscription handling
-    if event_type == 'CHECKOUT.ORDER.APPROVED':
-        logger.info(f"PayPal order approved (capture pending): {resource.get('id')}")
-        return HttpResponse(status=200)
-
-    if event_type == 'PAYMENT.CAPTURE.COMPLETED':
-        from fundraiser.services.donation_service import DonationService
-        try:
-            if DonationService.handle_paypal_capture_completed(resource):
-                return HttpResponse(status=200)
-        except Exception:
-            logger.exception("Error processing fundraiser PayPal capture event")
-        # Fall through to subscription handler if not a donation capture
-
-    try:
-        PayPalService.handle_webhook_event(event_type, resource)
-    except Exception:
-        logger.exception(f"Error processing PayPal webhook event {event_type}")
-
-    return HttpResponse(status=200)
+def _webhook_answer(event) -> HttpResponse:
+    """Success only once our work for the event is saved. Anything else makes the provider send it again."""
+    return HttpResponse(status=200 if payment_events.process(event) else 503)
 
 
 @login_required

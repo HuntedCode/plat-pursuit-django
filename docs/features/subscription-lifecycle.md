@@ -10,6 +10,8 @@ Stripe integration uses `djstripe` for syncing Stripe objects to the local datab
 
 PayPal integration uses direct REST API calls. PayPal webhooks are handled in a separate `paypal_service.py` (not covered here) but converge on the same `activate_subscription()` / `deactivate_subscription()` methods. PayPal-specific state (subscription ID, cancel-at date) lives on the `CustomUser` model.
 
+Every webhook event of either provider goes through `users/services/payment_events.py`, which handles it once and keeps it when it could not be handled. See [How an Event Is Processed](../architecture/payment-webhooks.md#how-an-event-is-processed). Emails, notifications and Discord calls in the flows below run after the change is committed.
+
 A double-subscribe guard (`has_active_subscription()`) prevents users from subscribing through both providers simultaneously. It checks Stripe via `djstripe` Subscription objects and PayPal via stored user fields.
 
 Email delivery respects user preferences. Every lifecycle email checks `EmailPreferenceService.should_send_email()` before sending. If the user has opted out of `subscription_notifications` or enabled `global_unsubscribe`, the email is suppressed and logged via `EmailService.log_suppressed()` for audit visibility.
@@ -29,7 +31,7 @@ The admin dashboard at `/staff/subscriptions/` provides subscriber stats, an att
 | `users/constants.py` | Tier definitions: STRIPE_PRODUCTS, STRIPE_PRICES, PREMIUM_TIER_DISPLAY, ACTIVE_PREMIUM_TIERS, Discord role tier mappings |
 | `api/subscription_admin_views.py` | Staff-only API: resend emails, resend notifications, force deactivate, user detail modal |
 | `trophies/views/admin_views.py` (related) | Token monitoring and other admin views (subscription dashboard is in a separate view file) |
-| `users/views.py` | Stripe and PayPal webhook entry points (route to SubscriptionService) |
+| `users/views.py` | Stripe and PayPal webhook entry points (check the signature, hand over to `payment_events`) |
 | `templates/emails/subscription_welcome.html` | Welcome email template |
 | `templates/emails/payment_succeeded.html` | Renewal confirmation email template |
 | `templates/emails/payment_failed.html` | Payment failure warning email template |

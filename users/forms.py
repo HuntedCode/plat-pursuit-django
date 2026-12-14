@@ -1,5 +1,5 @@
 from django import forms
-from django.contrib.auth.forms import AdminUserCreationForm, PasswordChangeForm
+from django.contrib.auth.forms import AdminPasswordChangeForm, AdminUserCreationForm, PasswordChangeForm
 from allauth.account.forms import SignupForm
 from .models import CustomUser
 from .services.timezone_service import normalize_zone
@@ -59,7 +59,22 @@ class AdminAddUserForm(AdminUserCreationForm):
             raise forms.ValidationError("This email is already in use.")
         return email
 
-class CustomPasswordChangeForm(PasswordChangeForm):
+class PasswordOnlyMixin:
+    """Saves the password only. Django saves the whole account as it was read, so a membership that changed
+    while the password was being set would be put back."""
+
+    def set_password_and_save(self, user, *args, commit=True, **kwargs):
+        user = super().set_password_and_save(user, *args, commit=False, **kwargs)
+        if commit:
+            user.save(update_fields=['password'])
+        return user
+
+
+class StaffPasswordChangeForm(PasswordOnlyMixin, AdminPasswordChangeForm):
+    """The admin's "change password" page for another account."""
+
+
+class CustomPasswordChangeForm(PasswordOnlyMixin, PasswordChangeForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields['old_password'].widget.attrs.update({'class': 'input w-full', 'placeholder': 'Old Password'})

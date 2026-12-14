@@ -1,0 +1,195 @@
+"""Handles each event a payment provider sends us exactly once, and keeps the ones that could not be handled.
+
+Both webhook views check the signature and hand the event to `process`. What it does, in this order:
+
+  1. Saves a `PaymentEvent` row, before anything else and on its own, so no later failure can take it away.
+  2. Asks the provider what it needs to know. Nothing is locked while that happens.
+  3. Locks the event and the member, makes the change and marks the event as completed, in ONE transaction. So
+     the membership and the event always agree, whatever goes wrong in between.
+
+Only then does the provider hear that the event arrived. Any failure before that is answered with an error, and
+the provider sends the event again (Stripe and PayPal both do so for about three days). After that the event
+stays in the table and the membership report lists it. Nothing here retries by itself.
+"""
+import logging
+from typing import Optional
+
+from django.db import transaction
+from django.db.models import F
+from django.utils import timezone
+from djstripe.models import Event as StripeMirrorEvent, Subscription
+
+from users.models import CustomUser, PaymentEvent
+from users.services.access_rule import STRIPE_LIVE
+from users.services.paypal_service import ACTIVATED, Facts, PayPalService, Unsettled
+from users.services.subscription_service import MEMBERSHIP_FIELDS, Replacement, SubscriptionService
+
+logger = logging.getLogger('psn_api')
+
+#: How often to start over when the membership changed between asking the provider and taking the lock.
+ROUNDS = 3
+
+
+class StripeEvent:
+    """A verified Stripe event, as parsed JSON (dj-stripe cannot read the SDK's own object)."""
+    provider = 'stripe'
+
+    def __init__(self, payload: dict):
+        self.payload = payload
+        self.id = payload['id']
+        self.type = payload['type']
+        self.resource = payload['data']['object']
+        self.is_donation = (self.type == 'checkout.session.completed'
+                            and (self.resource.get('metadata') or {}).get('type') == 'fundraiser_donation')
+
+    @property
+    def subscription_id(self) -> str:
+        if self.type.startswith('customer.subscription.'):
+            return self.resource['id']
+        details = (self.resource.get('parent') or {}).get('subscription_details') or {}
+        return self.resource.get('subscription') or details.get('subscription') or ''
+
+    def member(self) -> Optional[CustomUser]:
+        customer_id = self.resource.get('customer')
+        if self.is_donation or not customer_id:
+            return None
+        return CustomUser.objects.filter(stripe_customer_id=customer_id).first()
+
+    def prepare(self, member: Optional[CustomUser]) -> Optional[Replacement]:
+        """Bring our copy of Stripe's data up to date, which is what the change is worked out from."""
+        seen_before = StripeMirrorEvent.objects.filter(id=self.id).exists()
+        stored = StripeMirrorEvent.process(self.payload)
+        if seen_before:
+            # dj-stripe only refreshes the copy the first time it sees an event, and this is a later attempt.
+            stored.invoke_webhook_handlers()
+        if member is None or member.subscription_provider != 'stripe':
+            return None
+        if Subscription.objects.filter(customer__id=member.stripe_customer_id,
+                                       stripe_data__status__in=STRIPE_LIVE).exists():
+            return None
+        return PayPalService.find_replacement(member)
+
+    def apply(self, replacement: Optional[Replacement]) -> bool:
+        if self.is_donation:
+            from fundraiser.services.donation_service import DonationService
+            DonationService.handle_stripe_payment_completed(self.resource)
+            return True
+        return SubscriptionService.handle_webhook_event(self.type, self.resource, replacement)
+
+
+class PayPalEvent:
+    """A verified PayPal event. `event_id` is the event's own id, or the delivery's when it has none."""
+    provider = 'paypal'
+
+    def __init__(self, payload: dict, event_id: str):
+        self.id = event_id
+        self.type = payload.get('event_type') or ''
+        self.resource = payload.get('resource') or {}
+
+    @property
+    def subscription_id(self) -> str:
+        return PayPalService.subscription_of(self.type, self.resource)
+
+    def member(self) -> Optional[CustomUser]:
+        return PayPalService.member_for(self.type, self.resource)
+
+    def prepare(self, member: Optional[CustomUser]) -> Facts:
+        return PayPalService.gather_facts(self.type, self.resource)
+
+    def apply(self, facts: Facts) -> bool:
+        if self.type == 'CHECKOUT.ORDER.APPROVED':
+            logger.info(f"PayPal order approved (capture pending): {self.resource.get('id')}")
+            return True
+        if self.type == 'PAYMENT.CAPTURE.COMPLETED':
+            from fundraiser.services.donation_service import DonationService
+            return DonationService.handle_paypal_capture_completed(self.resource)
+        return PayPalService.handle_webhook_event(self.type, self.resource, facts)
+
+
+class MembershipChanged(Exception):
+    """The membership changed while the provider was being asked, so the answer may no longer fit it."""
+
+
+def process(event) -> bool:
+    """Handle an event. True when it is done, now or earlier. False when the provider has to send it again."""
+    record = None
+    try:
+        record, _ = PaymentEvent.objects.get_or_create(
+            provider=event.provider, event_id=event.id,
+            defaults={'event_type': event.type, 'subscription_id': event.subscription_id})
+        if record.completed_at:
+            logger.info(f"{event.provider} event {event.id} was already handled")
+            return True
+        # Cleared until this attempt fails too, so an empty reason on an open event means it was interrupted.
+        PaymentEvent.objects.filter(pk=record.pk).update(attempts=F('attempts') + 1, last_error='')
+        for attempt in range(1, ROUNDS + 1):
+            try:
+                _handle(event, record.pk)
+                return True
+            except MembershipChanged:
+                if attempt == ROUNDS:
+                    raise
+    except Exception as error:
+        logger.exception(f"{event.provider} event {event.id} ({event.type}) was not handled, "
+                         f"so it has to be sent again")
+        return record is not None and _completed_after_all(record.pk, error)
+
+
+def _handle(event, record_id: int) -> None:
+    member = event.member()
+    before = _membership(member)
+    if member is not None:
+        PaymentEvent.objects.filter(pk=record_id).update(user=member)   # so a failure can be traced to them
+    prepared = event.prepare(member)
+    with transaction.atomic():
+        record = PaymentEvent.objects.select_for_update().get(pk=record_id)
+        if record.completed_at:
+            return   # the same event was delivered twice at once, and the other one has just finished
+        member = event.member()
+        if member is not None:
+            SubscriptionService.lock_member(member)
+        if _membership(member) != before:
+            raise MembershipChanged('the membership kept changing at the same moment')
+        linked = member.paypal_subscription_id if member else None
+        handled = event.apply(prepared)
+
+        record.user = member
+        record.result = PaymentEvent.HANDLED if handled else PaymentEvent.IGNORED
+        record.unlinked_subscription_id = _unlinked_by(event, member, linked, handled)
+        record.last_error = ''
+        record.completed_at = timezone.now()
+        record.save()
+
+
+def _membership(member: Optional[CustomUser]) -> Optional[tuple]:
+    """Everything a decision about this member rests on. The count notices an event that changed no field."""
+    if member is None:
+        return None
+    return (member.pk, *(getattr(member, name) for name in MEMBERSHIP_FIELDS),
+            PaymentEvent.objects.filter(user=member, completed_at__isnull=False).count())
+
+
+def _unlinked_by(event, member: Optional[CustomUser], linked: Optional[str], handled: bool) -> str:
+    """A PayPal subscription this event leaves without a link to its member, though PayPal may still charge."""
+    if member is None:
+        return ''
+    now_linked = CustomUser.objects.values_list('paypal_subscription_id', flat=True).get(pk=member.pk)
+    if event.type == ACTIVATED and not handled and event.subscription_id != now_linked:
+        return event.subscription_id
+    if linked and linked not in (now_linked, event.subscription_id):
+        return linked
+    return ''
+
+
+def _completed_after_all(record_id: int, error: Exception) -> bool:
+    """Save why an event failed, outside the change that was undone. True if another delivery finished it.
+
+    Only our own messages are stored as written. Any other could hold a member's details, so it goes by name.
+    """
+    reason = str(error) if isinstance(error, (Unsettled, MembershipChanged)) else type(error).__name__
+    try:
+        noted = PaymentEvent.objects.filter(pk=record_id, completed_at__isnull=True).update(last_error=reason[:200])
+        return not noted and PaymentEvent.objects.filter(pk=record_id, completed_at__isnull=False).exists()
+    except Exception:
+        logger.exception(f"Could not save why payment event {record_id} failed")
+        return False

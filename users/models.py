@@ -295,6 +295,54 @@ class SubscriptionPeriod(models.Model):
         return (end - self.started_at).days
 
 
+class PaymentEvent(models.Model):
+    """One event a payment provider sent us, and whether OUR work for it was finished.
+
+    The row is saved before anything is done with the event, and completed in the same transaction as the change
+    it causes (`users/services/payment_events.py`). So a row without `completed_at` is an event that still has to
+    be handled: the provider sends it again until we answer with success, and after that the membership report
+    lists it.
+
+    It holds no payload, email or amount. The provider keeps those.
+    """
+    HANDLED, IGNORED, CLOSED = 'handled', 'ignored', 'closed'
+    RESULTS = [
+        (HANDLED, 'Handled'),
+        (IGNORED, 'Nothing to do (out of date, or no member)'),
+        (CLOSED, 'Closed by staff'),
+    ]
+
+    provider = models.CharField(max_length=10, choices=[('stripe', 'Stripe'), ('paypal', 'PayPal')])
+    event_id = models.CharField(max_length=255, help_text="The provider's id for this event.")
+    event_type = models.CharField(max_length=100)
+    subscription_id = models.CharField(max_length=255, blank=True, default='')
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='payment_events',
+    )
+    received_at = models.DateTimeField(auto_now_add=True)
+    completed_at = models.DateTimeField(null=True, blank=True, help_text="Empty until our work for it is saved.")
+    result = models.CharField(max_length=10, blank=True, default='', choices=RESULTS)
+    attempts = models.PositiveIntegerField(default=0)
+    last_error = models.CharField(
+        max_length=200, blank=True, default='',
+        help_text="Why the last attempt failed. Empty on an unfinished event means it was interrupted.",
+    )
+    unlinked_subscription_id = models.CharField(
+        max_length=255, blank=True, default='',
+        help_text="A PayPal subscription of this member that the event left without a link. It is asked about "
+                  "before their membership ends, because PayPal may still be charging for it.",
+    )
+
+    class Meta:
+        ordering = ['-received_at']
+        constraints = [
+            models.UniqueConstraint(fields=['provider', 'event_id'], name='payment_event_once'),
+        ]
+
+    def __str__(self):
+        return f'{self.provider} {self.event_type} ({self.result or "not finished"})'
+
+
 class UserRestriction(models.Model):
     """A hunter barred from writing something, for a while or indefinitely.
 

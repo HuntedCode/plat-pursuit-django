@@ -24,6 +24,7 @@ from django.utils import timezone
 
 from core.services.email_service import EmailService
 from fundraiser.models import Donation, DonationBadgeClaim, Fundraiser
+from users.services.subscription_service import after_commit
 
 logger = logging.getLogger(__name__)
 
@@ -287,12 +288,10 @@ class DonationService:
             f"({donation.badge_picks_earned} badge picks)"
         )
 
-        # Send receipt email + in-app notification
-        DonationService._send_donation_receipt_email(donation)
-        DonationService._send_donation_notification(donation)
-
-        # Discord webhook notification
-        DonationService._send_discord_notification(donation)
+        # Receipt email, in-app notification and Discord, once the donation itself is saved.
+        after_commit(lambda: DonationService._send_donation_receipt_email(donation))
+        after_commit(lambda: DonationService._send_donation_notification(donation))
+        after_commit(lambda: DonationService._send_discord_notification(donation))
 
     # ──────────────────────────────────────────────
     # Badge Claiming

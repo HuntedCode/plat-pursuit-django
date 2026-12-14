@@ -3,11 +3,11 @@
 Each test here maps to a verified audit finding on the supporter-ladder lane. The two headline
 classes: the storefront POST trusting the placeholder flag in live mode (accepting checkouts the
 GET refused to render), and both webhooks re-running side effects on provider redeliveries.
+The redeliveries are covered in `test_payment_events.py`.
 """
 from unittest.mock import patch, MagicMock
 
 import pytest
-from django.core.cache import cache
 from django.db import IntegrityError
 from django.urls import reverse
 
@@ -15,7 +15,7 @@ from users.models import SubscriptionPeriod
 from users.services.subscription_service import SubscriptionService
 from tests.factories import ProfileFactory, UserFactory
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now')]
 
 
 def _subscriber(tier='patron', provider='stripe'):
@@ -103,70 +103,6 @@ def test_paypal_availability_reads_the_ladder_map_not_the_legacy_one(client, set
 
     assert empty is False, 'the button showed with zero ladder plans configured'
     assert filled is True
-
-
-# --------------------------------------------------------------------- webhook redeliveries ----
-
-def _stripe_event(event_id='evt_replay_1'):
-    event = MagicMock()
-    event.id = event_id
-    event.type = 'customer.subscription.updated'
-    event.data.object = {'customer': 'cus_x'}
-    return event
-
-
-def test_a_redelivered_stripe_event_is_processed_once(client):
-    """Stripe delivers at-least-once; the djstripe Event row is the durable replay record. The
-    handler (and its welcome email / notification) must not run on the redelivery."""
-    event = _stripe_event()
-
-    with patch('users.views.stripe.Webhook.construct_event', return_value=event), \
-            patch('users.views.DJStripeEvent') as dj_event, \
-            patch('users.views.SubscriptionService.handle_webhook_event') as handler:
-        dj_event.objects.filter.return_value.exists.side_effect = [False, True]
-        first = client.post(reverse('stripe_webhook'), data=b'{}',
-                            content_type='application/json', HTTP_STRIPE_SIGNATURE='sig')
-        second = client.post(reverse('stripe_webhook'), data=b'{}',
-                             content_type='application/json', HTTP_STRIPE_SIGNATURE='sig')
-
-    assert first.status_code == second.status_code == 200
-    assert handler.call_count == 1, 'the replay re-ran the subscription handler'
-
-
-def test_a_handler_exception_no_longer_500s_the_stripe_webhook(client):
-    """With the replay guard, a retry would be skipped anyway -- so a 500 buys nothing. Logged,
-    200, same at-most-once semantics as the PayPal handler."""
-    event = _stripe_event('evt_crash_1')
-
-    with patch('users.views.stripe.Webhook.construct_event', return_value=event), \
-            patch('users.views.DJStripeEvent') as dj_event, \
-            patch('users.views.SubscriptionService.handle_webhook_event',
-                  side_effect=RuntimeError('boom')):
-        dj_event.objects.filter.return_value.exists.return_value = False
-        response = client.post(reverse('stripe_webhook'), data=b'{}',
-                               content_type='application/json', HTTP_STRIPE_SIGNATURE='sig')
-
-    assert response.status_code == 200
-
-
-def test_a_redelivered_paypal_event_is_processed_once(client):
-    """The dedup is an atomic cache.add (set-if-absent), not the old get-then-set pair two
-    concurrent redeliveries could both slip through."""
-    cache.clear()
-    body = b'{"event_type": "BILLING.SUBSCRIPTION.ACTIVATED", "resource": {}}'
-
-    with patch('users.services.paypal_service.PayPalService.verify_webhook_signature',
-               return_value=True), \
-            patch('users.services.paypal_service.PayPalService.handle_webhook_event') as handler:
-        first = client.post(reverse('paypal_webhook'), data=body,
-                            content_type='application/json',
-                            HTTP_PAYPAL_TRANSMISSION_ID='tx-123')
-        second = client.post(reverse('paypal_webhook'), data=body,
-                             content_type='application/json',
-                             HTTP_PAYPAL_TRANSMISSION_ID='tx-123')
-
-    assert first.status_code == second.status_code == 200
-    assert handler.call_count == 1, 'the replay re-ran the PayPal handler'
 
 
 # ------------------------------------------------------------------ cross-provider clobbers ----

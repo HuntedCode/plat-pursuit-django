@@ -15,7 +15,7 @@ from django.urls import reverse
 from users.services.subscription_service import SubscriptionService
 from tests.factories import ProfileFactory, UserFactory
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now')]
 
 URL = '/users/subscribe/success/'
 
