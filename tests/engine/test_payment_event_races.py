@@ -16,12 +16,13 @@ from fundraiser.services.donation_service import DonationService
 from tests import concurrency
 from tests.factories import ProfileFactory
 from users.constants import PAYPAL_LADDER_PLANS
-from users.models import PaymentEvent, SubscriptionPeriod
+from users.models import MembershipEnding, PaymentEvent, SubscriptionPeriod
 from users.services.payment_events import PayPalEvent, process
 from users.services.paypal_service import PayPalService
 from users.services.subscription_service import SubscriptionService
 
-pytestmark = pytest.mark.django_db(transaction=True, serialized_rollback=True)
+pytestmark = [pytest.mark.django_db(transaction=True, serialized_rollback=True),
+              pytest.mark.usefixtures('ending_rule_settled')]
 
 PLANS = PAYPAL_LADDER_PLANS['live']
 
@@ -34,7 +35,8 @@ def paypal():
     def read(sub_id):
         assert not connection.in_atomic_block, 'PayPal was asked while a transaction was open'
         status, day = now[sub_id]
-        return {'id': sub_id, 'status': status, 'create_time': f'2026-12-{day:02}T00:00:00Z'}
+        return {'id': sub_id, 'status': status, 'create_time': f'2026-12-{day:02}T00:00:00Z',
+                'plan_id': PLANS['backer']['monthly'], 'billing_info': {'last_payment': {'time': '2026-10-05T00:00:00Z'}}}
 
     with patch.object(PayPalService, 'get_subscription_details', side_effect=read), \
             patch('users.services.subscription_service.send_subscription_notification'):
@@ -147,6 +149,45 @@ def test_an_ending_and_a_new_membership_at_once_leave_the_new_membership(paypal,
     assert membership(user) == ('patron', 'I-NEW')
     assert SubscriptionPeriod.objects.filter(user=user, ended_at=None).count() == 1
     assert not PaymentEvent.objects.filter(completed_at=None).exists()
+
+
+def test_two_endings_at_once_are_one_ending_with_one_email(paypal, hold):
+    user = ProfileFactory().user
+    paypal['I-A'] = ('ACTIVE', 1)
+    assert process(event(user, 'ACTIVATED', 'I-A', 'evt-1'))
+    paypal['I-A'] = ('SUSPENDED', 1)
+
+    assert at_once(hold, event(user, 'SUSPENDED', 'I-A', 'evt-2'), event(user, 'EXPIRED', 'I-A', 'evt-3')) == (True, True)
+
+    assert membership(user) == (None, None)
+    assert MembershipEnding.objects.get().farewell == 'sent'
+    assert EmailLog.objects.filter(user=user, email_type='subscription_cancelled').count() == 1
+    assert SubscriptionPeriod.objects.get(user=user).ended_at
+
+
+@pytest.mark.parametrize('first', ['the ending', 'the payment'])
+def test_an_ending_and_a_payment_at_once_leave_the_payer_with_access(paypal, hold, first):
+    """The failure comes in while they are paying. Whichever is handled first, what PayPal says in the end counts."""
+    user = ProfileFactory().user
+    paypal['I-A'] = ('ACTIVE', 1)
+    assert process(event(user, 'ACTIVATED', 'I-A', 'evt-1'))
+    ending = event(user, 'SUSPENDED', 'I-A', 'evt-end')
+    payment = PayPalEvent({'event_type': 'PAYMENT.SALE.COMPLETED', 'resource': {'billing_agreement_id': 'I-A'}}, 'evt-pay')
+
+    if first == 'the ending':
+        paypal['I-A'] = ('SUSPENDED', 1)
+        held, release = hold(ending)
+        paypal['I-A'] = ('ACTIVE', 1)
+        other = concurrency.start(lambda: process(payment), 'other')
+    else:
+        held, release = hold(payment)
+        other = concurrency.start(lambda: process(ending), 'other')
+    other.wait_until_blocked()
+    release.set()
+
+    assert (held.finish(), other.finish()) == (True, True)
+    assert membership(user) == ('backer', 'I-A')
+    assert SubscriptionPeriod.objects.filter(user=user, ended_at=None).count() == 1
 
 
 def test_an_older_subscription_does_not_replace_one_that_starts_at_the_same_moment(paypal, hold):

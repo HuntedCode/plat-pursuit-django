@@ -109,7 +109,7 @@
 
             {% if membership.state == 'grace' %}
             <div class="supm-inset supm-inset--grace">
-                <p class="supm-inset__lead">You've cancelled, and everything stays yours until {{ cancels_at|date:"F j, Y" }}.</p>
+                <p class="supm-inset__lead">Your membership won't renew, and everything stays yours until {{ cancels_at|date:"F j, Y" }}.</p>
                 <p class="supm-inset__sub">Your perks, your mark and your place on the wall all run to the end of the time you paid for. If you change your mind, the door is open.</p>
                 <a href="{% url 'support_hub' %}" class="supm-inset__cta supm-inset__cta--rise">
                     <span class="sup-go__rise" aria-hidden="true">

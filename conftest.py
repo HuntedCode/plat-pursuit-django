@@ -259,6 +259,15 @@ def profile(db):
 
 
 @pytest.fixture
+def ending_rule_settled(monkeypatch):
+    """The two calendar dates the ending rule began with, moved long into the past. Without this a test that ends
+    a membership would depend on the day it runs. The dates themselves are tested in `test_paid_through_decides`."""
+    from datetime import datetime, timezone
+    for name in ('SETTLED_BY_STAFF_BEFORE', 'TENURE_RULE_FROM'):
+        monkeypatch.setattr(f'users.services.subscription_service.{name}', datetime(2020, 1, 1, tzinfo=timezone.utc))
+
+
+@pytest.fixture
 def on_commit_now(db, monkeypatch):
     """Run `transaction.on_commit` callbacks when the code under test would really commit: as its outermost
     `atomic()` ends. An ordinary test sits in a transaction of its own that never commits, so without this they

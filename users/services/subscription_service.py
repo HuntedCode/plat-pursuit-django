@@ -11,12 +11,13 @@ This service manages:
 import logging
 import stripe
 from typing import NamedTuple, Optional, Dict, Tuple
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import datetime, timezone as dt_timezone
 from django.urls import reverse
 from django.utils import timezone
 from django.conf import settings
 from django.db import IntegrityError, transaction
-from django.db.models import F
+from django.db.models import F, Q, Value
+from django.db.models.functions import Greatest
 from djstripe.models import Subscription, Customer, Price
 from users.constants import (
     STRIPE_PRODUCTS,
@@ -27,36 +28,13 @@ from users.constants import (
     ACTIVE_PREMIUM_TIERS,
     PREMIUM_PERKS,
 )
+from users.services.access_rule import (
+    END, KEEP, SETTLED_BY_STAFF_BEFORE, STRIPE_LIVE, STRIPE_RETRY_LONG, STRIPE_STOPPED, TENURE_RULE_FROM, UNKNOWN,
+)
 from trophies.discord_utils.discord_notifications import send_subscription_notification
 from trophies.services.discord_roles import notify_bot_role_earned
 
 logger = logging.getLogger('users.services.subscription')
-
-#: Currencies Stripe reports in MAJOR units rather than minor ones. Dividing one of these by 100
-#: understates the charge by 100x on a receipt, which is the worst direction for that error.
-ZERO_DECIMAL_CURRENCIES = frozenset({
-    'BIF', 'CLP', 'DJF', 'GNF', 'JPY', 'KMF', 'KRW', 'MGA',
-    'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF',
-})
-
-
-def format_charge(amount_minor, currency: str = 'usd') -> Optional[str]:
-    """Render a Stripe invoice amount for a receipt, or None when it is not a number.
-
-    Every price this account mints is USD (bootstrap_support_skus), so the dollar sign is
-    attached to the one currency it is known to fit and omitted for anything else: a EUR invoice
-    reading "$4.99 EUR" gives the reader two contradictory currencies to pick from.
-    """
-    code = (currency or 'usd').upper()
-    try:
-        if code in ZERO_DECIMAL_CURRENCIES:
-            major = f"{int(amount_minor):d}"
-        else:
-            major = f"{amount_minor / 100:.2f}"
-    except (TypeError, ValueError):
-        return None
-    return f"${major} USD" if code == 'USD' else f"{major} {code}"
-
 
 class MembershipStatus(NamedTuple):
     """The membership page's read of a user's standing -- richer than the boolean
@@ -74,14 +52,25 @@ class MembershipStatus(NamedTuple):
 
 #: Who pays, how, and what it gives them. They change together, so whoever changes a membership locks the row first.
 MEMBERSHIP_FIELDS = ('premium_tier', 'gifted_tier', 'subscription_provider', 'stripe_customer_id',
-                     'paypal_subscription_id', 'paypal_cancel_at')
+                     'paypal_subscription_id', 'paypal_cancel_at', 'stripe_access_until')
+
+#: Stripe events that can give access to somebody without a membership. They never end one.
+STRIPE_STARTS = frozenset({'checkout.session.completed', 'customer.subscription.created', 'invoice.paid'})
 
 
 class Replacement(NamedTuple):
-    """A PayPal subscription that still covers a member, to link when the one they are on ends."""
+    """Another subscription that still covers a member, to link when the one they are on ends."""
     subscription_id: str
     tier: str
     cancel_at: Optional[datetime] = None
+    provider: str = 'paypal'
+
+
+class Ending(NamedTuple):
+    """Why a membership ends: the subscription, the time that was paid for, and what the provider said."""
+    subscription_id: str
+    paid_through: datetime
+    evidence: str
 
 
 class Unsettled(Exception):
@@ -89,6 +78,12 @@ class Unsettled(Exception):
 
     The message is stored with the event for staff to read, so it never names a person or a provider's id.
     """
+
+
+def decides_membership(event_type: str) -> bool:
+    """Whether a Stripe event can change who has access. Every kind of subscription event can, because every kind
+    refreshes our copy."""
+    return event_type in STRIPE_STARTS or event_type.startswith('customer.subscription.')
 
 
 def after_commit(fn) -> None:
@@ -144,8 +139,22 @@ class SubscriptionService:
         return None
 
     @staticmethod
+    def tier_of(stripe_data) -> Optional[str]:
+        """The tier a Stripe subscription is for, or None when it is not one of ours.
+
+        By its product, and by its price when the product map has a gap: a bootstrap paste missed that block once,
+        and somebody who is paying must not lose their tier over it.
+        """
+        return (SubscriptionService.get_tier_from_product_id(SubscriptionService.subscription_product_id(stripe_data))
+                or SubscriptionService.resolve_tier_from_ladder_price(
+                    SubscriptionService.subscription_price_id(stripe_data)))
+
+    @staticmethod
     def subscription_period_end(stripe_data) -> Optional[int]:
-        """When the paid period ends, as a unix timestamp, or None. THE one reader of that field.
+        """When the BILLING period ends, as a unix timestamp, or None. THE one reader of that field.
+
+        Not the end of the time that was paid for: the period moves on when a renewal is attempted, paid or not.
+        So it dates the next bill, and never ends a membership (`access_rule`).
 
         Stripe moved `current_period_end` off the subscription and onto its ITEMS (the 2025-03-31
         "basil" API version; stripe-python 14 pins 2025-12-15.clover, and nothing here overrides it).
@@ -154,13 +163,7 @@ class SubscriptionService:
         top-level `current_period_end` is None, `items.data[0].current_period_end` is the real value.
 
         THE FAILURE IS SILENT AND FAILS CLOSED, which is why it survived. `.get()` returns None, the
-        `if period_end_ts and ...` guard short-circuits, and every caller takes its not-in-grace
-        branch. TWO of the five readers then REVOKE premium from a member who has paid for time they
-        have not used -- `update_user_subscription` and the audit command's old `--fix` (since
-        removed). The other three merely mislead: the membership page reports no membership,
-        and the billing row and next-billing date go blank. The visible symptom of the revocations is
-        access ending at cancellation rather than at period end, which is indistinguishable from an
-        ordinary expiry unless the member complains.
+        `if period_end_ts and ...` guard short-circuits, and the next-billing date goes blank.
 
         (dj-stripe's own `Subscription.current_period_end` property has the same stale assumption,
         and its `is_period_current()` would raise TypeError comparing None to a datetime. We never
@@ -203,9 +206,8 @@ class SubscriptionService:
         Same migration as `subscription_period_end`: Stripe's top-level `plan` is long deprecated
         (it is only ever populated for SINGLE-item subscriptions) and stripe-python 14 no longer
         models it on `Subscription` at all. A production row inspected 2026-09-06 still carried it,
-        so this is not firing today -- but `update_user_subscription` resolves the tier through this
-        and its miss arm is `deactivate_subscription`, so the day `plan` stops arriving, every
-        ACTIVE member's next subscription webhook would revoke premium they are paying for.
+        so this is not firing today -- but `update_user_subscription` resolves the tier through this,
+        so the day `plan` stops arriving, no member's subscription event could be handled any more.
 
         Reading the item first makes that unreachable and costs nothing: the item's `price.product`
         is the same value, present in both shapes, and populated for multi-item subscriptions where
@@ -278,7 +280,8 @@ class SubscriptionService:
     # ── Provider-agnostic subscription lifecycle ──────────────────────────
 
     @staticmethod
-    def reconcile_premium(user, *, provider_hint: str = None) -> bool:
+    def reconcile_premium(user, *, provider_hint: str = None, resume: bool = False,
+                          ended_at: datetime = None) -> bool:
         """THE one premium truth-writer. Activation and deactivation both converge here instead
         of each carrying its own copy of "what makes this user premium" -- so a second premium
         source, if one ever exists again, gets added to the truth expression below and nowhere
@@ -288,10 +291,10 @@ class SubscriptionService:
         Truth: a feature-granting `premium_tier`.
 
         Periods: with a `provider_hint`, a source just activated for that provider -- ensure an open
-        period exists, reopening one closed within 14 days for the SAME provider (Stripe's retry
-        window; the reopen keeps milestone tenure honest across payment recovery). With no hint and
-        no premium, close everything open. With no hint and premium still true, TOUCH NOTHING --
-        that is what protects the surviving source's period.
+        period exists. `resume` says their membership never ended, so a missing one was paused by a failed
+        payment (see the note below) and is reopened. Otherwise it is a new period, so a gap nobody paid
+        for never counts. With no hint and no premium, close everything open, at `ended_at` if given. With
+        no hint and premium still true, TOUCH NOTHING -- that is what protects the surviving source's period.
 
         Must run inside the caller's transaction. Returns the computed truth.
 
@@ -315,10 +318,9 @@ class SubscriptionService:
                 user=user, ended_at__isnull=True
             ).exists()
             if not open_period:
-                recent_threshold = timezone.now() - timedelta(days=14)
-                recent_closed = SubscriptionPeriod.objects.filter(
+                recent_closed = resume and SubscriptionPeriod.objects.filter(
                     user=user, provider=provider_hint, ended_at__isnull=False,
-                    ended_at__gte=recent_threshold,
+                    ended_at__gte=timezone.now() - STRIPE_RETRY_LONG,
                 ).order_by('-ended_at').first()
                 if recent_closed:
                     recent_closed.ended_at = None
@@ -337,12 +339,39 @@ class SubscriptionService:
                         # this branch wanted -- not worth a 500 and a provider retry.
                         logger.info(f"Open period already created concurrently for {user.email}")
         elif provider_hint is None and not is_premium:
-            SubscriptionPeriod.objects.filter(
-                user=user, ended_at__isnull=True
-            ).update(ended_at=timezone.now())
+            SubscriptionService._close_periods(user, ended_at)
         # provider_hint None + still premium: deliberately nothing.
 
         return is_premium
+
+    @staticmethod
+    def _tenure_end(paid_through: Optional[datetime]) -> datetime:
+        """Tenure ends with the time that was paid for, not with the day we heard about it. Never before the rule
+        itself began, because what a member could already see stays theirs. With no date to go by, it ends now."""
+        return min(timezone.now(), max(paid_through, TENURE_RULE_FROM)) if paid_through else timezone.now()
+
+    @staticmethod
+    def _saved_end(user) -> Optional[datetime]:
+        """The end of the paid time that we saved when the provider stopped, or None while it goes on."""
+        return user.paypal_cancel_at if user.subscription_provider == 'paypal' else user.stripe_access_until
+
+    @staticmethod
+    def _unpaid_since(user) -> Optional[datetime]:
+        """The saved date, once it has passed without anything ending the membership. What comes after it was not paid
+        for. None for a membership that staff settle, because its tenure stays as it is."""
+        saved_end = SubscriptionService._saved_end(user)
+        return saved_end if saved_end and SETTLED_BY_STAFF_BEFORE <= saved_end < timezone.now() else None
+
+    @staticmethod
+    def _close_periods(user, ended_at: datetime = None) -> None:
+        """Close what is open. A failed payment can have closed the latest one already, on the day we heard of it.
+        That is later than the end of the paid time, so it is brought back to it."""
+        from users.models import SubscriptionPeriod
+        ended_at = ended_at or timezone.now()
+        theirs = SubscriptionPeriod.objects.filter(user=user)
+        latest = theirs.order_by('-started_at', '-pk').values_list('pk', flat=True).first()
+        theirs.filter(Q(ended_at__isnull=True) | Q(pk=latest, ended_at__gt=ended_at)).update(
+            ended_at=Greatest(F('started_at'), Value(ended_at)))
 
     @staticmethod
     @transaction.atomic
@@ -361,7 +390,7 @@ class SubscriptionService:
             provider: 'stripe' or 'paypal'
             event_type: Original webhook event type (for Discord notification logic)
             paypal_subscription_id: The PayPal subscription to link. Left out, the linked one stays.
-            cancel_at: When that subscription ends, if it has already been cancelled
+            cancel_at: When access ends, if the subscription has already stopped
 
         Returns:
             bool: True if tier grants premium features
@@ -381,8 +410,18 @@ class SubscriptionService:
             update_fields.append('gifted_tier')
             logger.warning(f"User {user.pk} held premium with no provider; kept it as a gift before activating")
 
+        never_ended = bool(user.premium_tier) and user.subscription_provider == provider
+        saved_end = SubscriptionService._saved_end(user)
+        if saved_end and saved_end < timezone.now():
+            # Nothing ended it when the paid time ran out. What starts now is a new membership, and the time in
+            # between was not paid for.
+            never_ended = False
+            SubscriptionService._close_periods(
+                user, SubscriptionService._tenure_end(SubscriptionService._unpaid_since(user)))
         user.premium_tier = tier
         user.subscription_provider = provider
+        user.stripe_access_until = cancel_at if provider == 'stripe' else None
+        update_fields.append('stripe_access_until')
         is_premium = SubscriptionService.is_tier_premium(tier)
 
         if provider == 'paypal':
@@ -402,7 +441,7 @@ class SubscriptionService:
         # when this tier actually grants features -- a non-feature tier activating must not
         # open a period, and reconcile's no-hint path handles the denorm either way.
         SubscriptionService.reconcile_premium(
-            user, provider_hint=provider if is_premium else None
+            user, provider_hint=provider if is_premium else None, resume=never_ended
         )
 
         # Discord notification embed for new subscriptions only
@@ -444,12 +483,9 @@ class SubscriptionService:
     @staticmethod
     @transaction.atomic
     def deactivate_subscription(user, provider: str, event_type: str = None,
-                                replacement: Optional[Replacement] = None) -> None:
+                                replacement: Optional[Replacement] = None, ending: Optional[Ending] = None) -> None:
         """
-        Deactivate a subscription for a user.
-
-        Called by both Stripe and PayPal when a subscription actually ends
-        (Stripe deleted, PayPal EXPIRED/SUSPENDED).
+        End a member's access. Called when the provider has stopped AND the paid time is over, or by staff.
 
         GIFTS SURVIVE THIS. A provider can only end what a provider pays for:
         - Premium with no `subscription_provider` came from us, so nothing happens, whether or not it has been
@@ -462,43 +498,53 @@ class SubscriptionService:
         Args:
             user: CustomUser instance
             provider: 'stripe' or 'paypal'
-            event_type: Original webhook event type for logging
+            event_type: Original webhook event type, or 'admin_manual' for staff
             replacement: Another subscription that still covers them, if the caller found one
+            ending: What the decision rests on. Required, unless staff end it
         """
+        from users.models import MembershipEnding
+        by_staff = event_type == 'admin_manual'
+        if ending is None and not by_staff:
+            raise ValueError('a membership can only end on evidence')
         SubscriptionService.lock_member(user)
         # Capture tier before clearing for cancellation email
         original_tier = user.premium_tier
-        if original_tier and not user.subscription_provider and event_type != 'admin_manual':
+        if original_tier and not user.subscription_provider and not by_staff:
             logger.warning(f"{provider} event {event_type} ignored for user {user.pk}: their premium was a gift")
             return
         if replacement:
-            logger.error(f"User {user.pk}'s {provider} membership ended, but another PayPal subscription still "
+            logger.error(f"User {user.pk}'s {provider} membership ended, but another subscription still "
                          f"covers them, so that one is linked now")
             SubscriptionService.activate_subscription(
-                user, replacement.tier, 'paypal',
-                paypal_subscription_id=replacement.subscription_id, cancel_at=replacement.cancel_at)
+                user, replacement.tier, replacement.provider, cancel_at=replacement.cancel_at,
+                paypal_subscription_id=replacement.subscription_id if replacement.provider == 'paypal' else None)
+            return
+        if not by_staff and ending.paid_through < SETTLED_BY_STAFF_BEFORE:
+            logger.warning(f"{provider} event {event_type} ended nothing for user {user.pk}: staff settle that one")
             return
         # Only somebody who HAS premium can return to a gift. With none, a mark left behind grants nothing.
         gifted_tier = (original_tier and user.gifted_tier) or None
+        ended_subscription = ending.subscription_id if ending else user.paypal_subscription_id or ''
+        unpaid_since = ending.paid_through if ending else SubscriptionService._unpaid_since(user)
 
         user.premium_tier = gifted_tier
         user.subscription_provider = None
-        update_fields = ['premium_tier', 'subscription_provider']
+        user.stripe_access_until = None
+        update_fields = ['premium_tier', 'subscription_provider', 'stripe_access_until']
         if provider == 'paypal':
             user.paypal_subscription_id = None
             user.paypal_cancel_at = None
             update_fields += ['paypal_subscription_id', 'paypal_cancel_at']
 
         user.save(update_fields=update_fields)
+        tenure_until = SubscriptionService._tenure_end(unpaid_since)
         # The truth-writer, not an unconditional flip. (A post_save signal on Profile handles
         # cascading side effects of a real premium transition, e.g. deactivating premium-only
         # showcases.)
-        SubscriptionService.reconcile_premium(user)
+        SubscriptionService.reconcile_premium(user, ended_at=tenure_until)
         if gifted_tier:
             # Reconcile leaves periods alone while premium stays true, but a gift earns no tenure.
-            from users.models import SubscriptionPeriod
-            SubscriptionPeriod.objects.filter(user=user, ended_at__isnull=True).update(
-                ended_at=timezone.now())
+            SubscriptionService._close_periods(user, tenure_until)
 
         logger.info(f"Deactivated {provider} subscription for user {user.email} ({event_type})")
 
@@ -513,22 +559,41 @@ class SubscriptionService:
             if gift_role and old_role != gift_role:
                 after_commit(lambda p=profile, r=gift_role: notify_bot_role_earned(p, r))
 
-        # Send cancellation email and notification for voluntary cancellations.
-        # Payment failures (SUSPENDED) are handled separately by handle_payment_failed
-        # and the PayPal SUSPENDED handler in paypal_service.py.
-        cancellation_events = [
-            'customer.subscription.deleted',          # Stripe
-            'BILLING.SUBSCRIPTION.EXPIRED',           # PayPal
-        ]
-        if event_type in cancellation_events and not gifted_tier:
-            after_commit(lambda: SubscriptionService._announce_ending(user, original_tier))
+        if not original_tier:
+            return
+        farewell = MembershipEnding.NOT_NEEDED if by_staff or gifted_tier else MembershipEnding.DUE
+        details = dict(user=user, tier=original_tier, event_type=event_type or '', farewell=farewell)
+        if ending is None:
+            # Always a record of its own, without a date: the same episode can still end by an event, if staff give
+            # the membership back.
+            since = f', paid until {unpaid_since:%Y-%m-%d}' if unpaid_since else ''
+            MembershipEnding.objects.create(provider=provider, subscription_id=ended_subscription,
+                                            evidence=f'ended by staff{since}', **details)
+            return
+        record, is_new = MembershipEnding.objects.get_or_create(
+            provider=provider, subscription_id=ended_subscription, paid_through=ending.paid_through,
+            defaults=dict(evidence=ending.evidence[:200], **details))
+        if is_new and farewell == MembershipEnding.DUE:
+            after_commit(lambda: SubscriptionService.say_farewell(record))
+            after_commit(lambda: SubscriptionService._send_ended_notification(user, original_tier))
 
     @staticmethod
-    def _announce_ending(user, original_tier: Optional[str]) -> None:
-        tier_name = SubscriptionService.get_tier_display_name(original_tier) if original_tier else 'Premium'
-        SubscriptionService._send_subscription_cancelled_email(user, tier_name)
+    def say_farewell(ending) -> bool:
+        """Email a member that their membership has ended, and write down that it went out. One that stays DUE is
+        in the membership report, and staff can send it from the admin."""
+        from users.models import MembershipEnding
+        from users.services.email_preference_service import EmailPreferenceService
+        user = ending.user
+        tier_name = SubscriptionService.get_tier_display_name(ending.tier)
+        if SubscriptionService._send_subscription_cancelled_email(user, tier_name):
+            ending.farewell = MembershipEnding.SENT
+        elif not EmailPreferenceService.should_send_email(user, 'subscription_notifications'):
+            ending.farewell = MembershipEnding.SUPPRESSED
+        ending.save(update_fields=['farewell'])
+        return ending.farewell != MembershipEnding.DUE
 
-        # In-app notification
+    @staticmethod
+    def _send_ended_notification(user, tier: str) -> None:
         try:
             from notifications.services.notification_service import NotificationService
             NotificationService.create_notification(
@@ -539,26 +604,20 @@ class SubscriptionService:
                 action_url='/support/',
                 action_text='Resubscribe',
                 priority='normal',
-                metadata={'previous_tier': original_tier},
+                metadata={'previous_tier': tier},
             )
         except Exception:
             logger.exception(f"Failed to create cancellation notification for {user.email}")
 
     @staticmethod
-    @transaction.atomic
-    def mark_subscription_cancelling(user, cancel_at: Optional[datetime] = None) -> None:
-        """
-        Mark a PayPal subscription as cancelling (user cancelled but still has paid time).
+    def keep_until(user, provider: str, until: datetime) -> None:
+        """The subscription has stopped, and there is paid time left. Access stays, and the page shows the date.
 
-        Premium is NOT removed here. The EXPIRED webhook will handle that.
-
-        Args:
-            user: CustomUser instance
-            cancel_at: When the subscription will actually expire
+        Nothing here ends it on that date. The caller has locked the member.
         """
-        SubscriptionService.lock_member(user)
-        user.paypal_cancel_at = cancel_at
-        user.save(update_fields=['paypal_cancel_at'])
+        field = 'paypal_cancel_at' if provider == 'paypal' else 'stripe_access_until'
+        setattr(user, field, until)
+        user.save(update_fields=[field])
 
     @staticmethod
     def has_active_subscription(user) -> Tuple[bool, Optional[str]]:
@@ -598,10 +657,10 @@ class SubscriptionService:
         """The membership page's state read: active / past_due / grace / none, read-only.
 
         Mirrors `update_user_subscription`'s truth without writing anything. The crucial extra
-        over `has_active_subscription` is GRACE: a cancelled Stripe sub with paid time left keeps
-        premium (see the canceled branch there), but the boolean helper reports (False, None) --
+        over `has_active_subscription` is GRACE: a subscription that has stopped with paid time left
+        keeps premium until the date we saved, but the boolean helper reports (False, None) --
         correct for the double-subscribe guard, wrong for a page that would tell a paying member
-        they have "no active subscription".
+        they have "no active subscription". Without a saved date there is none to show.
         """
         if user.stripe_customer_id:
             sub = Subscription.objects.filter(
@@ -640,17 +699,13 @@ class SubscriptionService:
             if past_due:
                 return MembershipStatus('past_due', 'stripe', stripe_sub=past_due)
 
-            if user.premium_tier and SubscriptionService.is_tier_premium(user.premium_tier):
-                canceled = Subscription.objects.filter(
-                    customer__id=user.stripe_customer_id, stripe_data__status='canceled'
+            if (user.premium_tier and user.subscription_provider == 'stripe'
+                    and user.stripe_access_until and user.stripe_access_until > timezone.now()):
+                stopped = Subscription.objects.filter(
+                    customer__id=user.stripe_customer_id, stripe_data__status__in=STRIPE_STOPPED
                 ).order_by(F('created').desc(nulls_last=True), '-id').first()
-                if canceled:
-                    end_ts = SubscriptionService.subscription_period_end(canceled.stripe_data)
-                    if end_ts:
-                        until = datetime.fromtimestamp(end_ts, tz=dt_timezone.utc)
-                        if until > timezone.now():
-                            return MembershipStatus('grace', 'stripe', grace_until=until,
-                                                    stripe_sub=canceled)
+                return MembershipStatus('grace', 'stripe', grace_until=user.stripe_access_until,
+                                        stripe_sub=stopped)
 
         return MembershipStatus('none')
 
@@ -662,6 +717,7 @@ class SubscriptionService:
         from users.models import SubscriptionPeriod
 
         now = timezone.now()
+        open_until = SubscriptionService._tenure_end(SubscriptionService._unpaid_since(user))
         member_since = None
         current_started = None
         total_days = 0
@@ -669,7 +725,7 @@ class SubscriptionService:
                 'started_at', 'ended_at'):
             if not started:
                 continue
-            total_days += max(((ended or now) - started).days, 0)
+            total_days += max(((ended or open_until) - started).days, 0)
             if member_since is None or started < member_since:
                 member_since = started
             if ended is None:
@@ -740,121 +796,87 @@ class SubscriptionService:
 
     @staticmethod
     @transaction.atomic
-    def update_user_subscription(user, event_type: str = None, replacement: Optional[Replacement] = None) -> bool:
+    def update_user_subscription(user, event_type: str = '', standing=None,
+                                 replacement: Optional[Replacement] = None) -> None:
         """
-        Update user's subscription status based on Stripe data.
+        Bring a member in line with what Stripe says.
 
-        This Stripe-specific method:
-        1. Checks for active Stripe subscriptions via djstripe
-        2. Maps product ID to premium tier
-        3. Delegates to activate_subscription() or deactivate_subscription()
-        4. Handles Stripe grace period for cancelled subscriptions
+        Our dj-stripe copy says whether they are paying now. When nothing in it is live, `standing` decides: what
+        Stripe itself says was paid for (`stripe_evidence`). It is asked for before anything is locked, and
+        without it nothing ends.
+
+        Raises Unsettled when Stripe's answer settles nothing. Access stays, and the event stays visible.
 
         Args:
             user: CustomUser instance to update
-            event_type: Optional Stripe event type (e.g., 'customer.subscription.created')
+            event_type: The Stripe event that is the reason to look
+            standing: The `StripeStanding`, left out when our copy has a live subscription
             replacement: A PayPal subscription that takes over if the Stripe one has ended
-
-        Returns:
-            bool: True if user has active premium subscription
         """
         SubscriptionService.lock_member(user)
         # A Stripe event must never end a PAYPAL subscriber's premium. `stripe_customer_id` is
         # kept forever, so somebody who once paid via Stripe and now pays via PayPal still routes
-        # here on a late event for the long-dead Stripe subscription -- and every fall-through
-        # below is a deactivation. Only proceed for such a user when an ACTIVE Stripe sub exists
-        # (a genuine provider switch); otherwise the event is stale by definition.
+        # here on a late event for the long-dead Stripe subscription. Only proceed for such a user
+        # when an ACTIVE Stripe sub exists (a genuine provider switch); otherwise the event is
+        # stale by definition.
+        mirrored = Subscription.objects.filter(customer__id=user.stripe_customer_id or '')
         if user.subscription_provider == 'paypal' and user.paypal_subscription_id:
-            stripe_active = user.stripe_customer_id and Subscription.objects.filter(
-                customer__id=user.stripe_customer_id, stripe_data__status='active'
-            ).exists()
-            if not stripe_active:
+            if not mirrored.filter(stripe_data__status='active').exists():
                 logger.info(f"Stripe event {event_type} ignored for PayPal subscriber {user.email}")
-                return SubscriptionService.is_tier_premium(user.premium_tier) if user.premium_tier else False
+                return
 
-        if not user.stripe_customer_id:
-            SubscriptionService.deactivate_subscription(user, 'stripe', event_type, replacement)
-            return False
-
-        # Find a premium-granting subscription. `trialing` counts: Stripe grants access during a
-        # trial, and before this it fell through EVERY branch below into deactivate_subscription.
-        active_sub = Subscription.objects.filter(
-            customer__id=user.stripe_customer_id,
-            stripe_data__status__in=['active', 'trialing']
-        ).first()
-
+        # `trialing` counts: Stripe grants access during a trial.
+        active_sub = mirrored.filter(stripe_data__status__in=['active', 'trialing']).first()
         if active_sub:
-            # Map product ID to tier via stripe_data JSON
-            stripe_data = active_sub.stripe_data or {}
-            # Item-first (see `subscription_product_id`): the top-level `plan` is deprecated, only
-            # ever populated for single-item subscriptions, and the miss arm below REVOKES premium.
-            product_id = SubscriptionService.subscription_product_id(stripe_data)
-            tier = SubscriptionService.get_tier_from_product_id(product_id)
-
+            tier = SubscriptionService.tier_of(active_sub.stripe_data)
             if not tier:
-                # Belt for the product-map gap: the subscription is demonstrably live, so before
-                # the revoke arm, try recovering the tier from the PRICE id against the ladder
-                # maps. This is what saves a paying subscriber when a bootstrap paste missed the
-                # STRIPE_PRODUCTS block (it happened: the first paste block only printed prices).
-                tier = SubscriptionService.resolve_tier_from_ladder_price(
-                    SubscriptionService.subscription_price_id(stripe_data))
-
-            if tier:
-                return SubscriptionService.activate_subscription(user, tier, 'stripe', event_type)
-            else:
                 # They are paying for something, so neither end what they have nor call the event handled.
-                logger.error(f"Unknown product ID {product_id} for user {user.pk}")
+                logger.error(f"Stripe subscription {active_sub.id} of user {user.pk} is for a product we do not know")
                 raise Unsettled('the Stripe product is not one of ours')
-        else:
-            # Check for past_due (payment failing, Stripe still retrying).
-            # Keep premium features active but close SubscriptionPeriod
-            # to stop milestone time accumulation during unpaid window.
+            SubscriptionService.activate_subscription(user, tier, 'stripe', event_type)
+            return
+
+        if mirrored.filter(stripe_data__status='past_due').exists():
+            # The payment is failing and Stripe is still retrying. Keep premium, but close the
+            # SubscriptionPeriod to stop milestone time accumulating during the unpaid window.
             # DELIBERATELY DIRECT, not through reconcile_premium: this is the one state where
             # premium stays TRUE while the period closes (tenure pauses during failed payment),
             # and reconcile refuses to close a premium user's period by design.
-            past_due_sub = Subscription.objects.filter(
-                customer__id=user.stripe_customer_id,
-                stripe_data__status='past_due'
-            ).first()
+            from users.models import SubscriptionPeriod
+            SubscriptionPeriod.objects.filter(
+                user=user, ended_at__isnull=True
+            ).update(ended_at=timezone.now())
+            logger.info(f"Subscription past_due for {user.email}: period paused, premium retained")
+            return
 
-            if past_due_sub:
-                from users.models import SubscriptionPeriod
-                SubscriptionPeriod.objects.filter(
-                    user=user, ended_at__isnull=True
-                ).update(ended_at=timezone.now())
-                logger.info(f"Subscription past_due for {user.email}: period paused, premium retained")
-                return SubscriptionService.is_tier_premium(user.premium_tier) if user.premium_tier else False
+        if standing is not None:
+            SubscriptionService._settle_stopped(user, event_type, standing, replacement)
 
-            # Check for unpaid (Stripe exhausted retries, configured to leave as unpaid)
-            unpaid_sub = Subscription.objects.filter(
-                customer__id=user.stripe_customer_id,
-                stripe_data__status='unpaid'
-            ).first()
+    @staticmethod
+    def _settle_stopped(user, event_type: str, standing, replacement: Optional[Replacement]) -> None:
+        """Nothing in our copy is live. Keep, give or end access by what was paid for."""
+        verdict, subscription = standing
+        has_membership = bool(user.premium_tier and user.subscription_provider)
+        pays_here = has_membership and user.subscription_provider == 'stripe'
+        status = (subscription or {}).get('status')
 
-            if unpaid_sub:
-                SubscriptionService.deactivate_subscription(user, 'stripe', event_type, replacement)
-                return False
-
-            # Check if subscription is canceled but still in grace period
-            canceled_sub = Subscription.objects.filter(
-                customer__id=user.stripe_customer_id,
-                stripe_data__status='canceled'
-            ).order_by(F('created').desc(nulls_last=True), '-id').first()
-
-            if canceled_sub:
-                canceled_data = canceled_sub.stripe_data or {}
-                period_end_ts = SubscriptionService.subscription_period_end(canceled_data)
-                # dt_timezone.utc, NOT timezone.utc (django.utils.timezone lost the alias in
-                # Django 5.0). Historically this line raised on every grace check; that was fixed,
-                # and the check then went on failing SILENTLY because the period read a line above
-                # always returned None, so this never ran at all. Both halves are fixed now -- see
-                # `subscription_period_end`.
-                if period_end_ts and datetime.fromtimestamp(period_end_ts, tz=dt_timezone.utc) > timezone.now():
-                    # Still in grace period, keep premium active
-                    return SubscriptionService.is_tier_premium(user.premium_tier) if user.premium_tier else False
-
-            SubscriptionService.deactivate_subscription(user, 'stripe', event_type, replacement)
-            return False
+        if verdict.answer == UNKNOWN or status in STRIPE_LIVE:
+            # A checkout that our copy has not caught up with is followed by the subscription's own events.
+            if event_type == 'invoice.paid' or (pays_here and event_type != 'checkout.session.completed'):
+                raise Unsettled('Stripe has a live subscription that our copy does not show' if status in STRIPE_LIVE
+                                else f'Stripe does not settle what was paid for ({verdict.reason})')
+        elif verdict.answer == KEEP:
+            if pays_here:
+                SubscriptionService.keep_until(user, 'stripe', verdict.until)
+            elif event_type in STRIPE_STARTS and not has_membership:
+                tier = SubscriptionService.tier_of(subscription)
+                if not tier:
+                    raise Unsettled('the Stripe product is not one of ours')
+                SubscriptionService.activate_subscription(user, tier, 'stripe', event_type, cancel_at=verdict.until)
+        elif verdict.answer == END and pays_here and event_type not in STRIPE_STARTS:
+            SubscriptionService.deactivate_subscription(
+                user, 'stripe', event_type, replacement,
+                Ending(subscription['id'], verdict.until, f'Stripe says {status}, and no paid invoice goes further'))
 
     @staticmethod
     def resolve_tier_from_ladder_price(price_id):
@@ -1172,12 +1194,15 @@ class SubscriptionService:
         attempt_count = invoice_data.get('attempt_count', 1)
         next_attempt = invoice_data.get('next_payment_attempt')
         is_first = (attempt_count == 1)
-        is_final = (next_attempt is None and attempt_count > 1)
+        is_final = (next_attempt is None and attempt_count > 1)   # Stripe can leave the date out of the first one
 
         logger.info(
             f"Payment failed for {user.email}: attempt {attempt_count}, "
             f"next_attempt={'none' if next_attempt is None else 'scheduled'}"
         )
+        if is_final and user.gifted_tier:
+            logger.info(f"No final warning for user {user.pk}: they keep the premium they were given")
+            return
 
         # In-app notification on every attempt (includes next retry timestamp for dashboard)
         SubscriptionService._send_payment_failed_notification(
@@ -1404,19 +1429,14 @@ class SubscriptionService:
             return False
 
     @staticmethod
-    def _send_payment_succeeded_email(user, tier_name: str, next_billing_date=None,
-                                      triggered_by: str = 'webhook', amount=None) -> bool:
+    def _send_payment_succeeded_email(user, tier_name: str, triggered_by: str = 'webhook') -> bool:
         """
-        Send payment confirmation email on successful renewal.
+        Send payment confirmation email on a successful PayPal renewal, or when staff resend it.
 
         Args:
             user: CustomUser instance
             tier_name: Display name of the subscription tier
-            next_billing_date: Formatted date string for next billing (or None)
             triggered_by: Origin of the send (webhook, admin_manual, etc.)
-            amount: Formatted charge string, e.g. '$4.99 USD' (or None). Absent on PayPal
-                renewals and admin resends, which have no invoice in hand -- the template
-                guards the row, the same way it guards next_billing_date.
 
         Returns:
             bool: True if email was sent successfully
@@ -1436,8 +1456,6 @@ class SubscriptionService:
         context = {
             'username': username,
             'tier_name': tier_name,
-            'next_billing_date': next_billing_date,
-            'amount': amount,
             'manage_url': f"{settings.SITE_URL}{reverse('subscription_management')}",
             'site_url': settings.SITE_URL,
         }
@@ -1459,68 +1477,19 @@ class SubscriptionService:
             logger.exception(f"Failed to send payment succeeded email to {user.email}")
             return False
 
-    @staticmethod
-    def handle_payment_succeeded(user, invoice_data: dict) -> None:
-        """
-        Handle a successful payment (Stripe invoice.paid or PayPal PAYMENT.SALE.COMPLETED).
-
-        Only sends the payment succeeded email for renewal payments, not the
-        initial subscription charge (which is handled by the welcome email).
-
-        Args:
-            user: CustomUser instance
-            invoice_data: Stripe Invoice object data (or empty dict for PayPal)
-        """
-        # Skip initial subscription invoices (welcome email handles that)
-        billing_reason = invoice_data.get('billing_reason', '')
-        if billing_reason == 'subscription_create':
-            logger.info(f"Skipping payment succeeded email for {user.email}: initial subscription (welcome email sent instead)")
-            return
-
-        # Skip $0 invoices (setup, prorations, trials)
-        amount_paid = invoice_data.get('amount_paid', 0)
-        if amount_paid is not None and amount_paid <= 0:
-            return
-
-        tier_name = SubscriptionService.get_tier_display_name(user.premium_tier) if user.premium_tier else 'Premium'
-
-        # Extract next billing date from invoice line items
-        next_billing_date = None
-        lines = (invoice_data.get('lines') or {}).get('data') or []
-        if lines:
-            period_end = (lines[0].get('period') or {}).get('end')
-            if period_end:
-                try:
-                    # dt_timezone.utc, NOT timezone.utc: django.utils.timezone lost its `utc` alias
-                    # in Django 5.0, and AttributeError is not in the except clause below -- so this
-                    # raised out of the email path on EVERY renewal, and the webhook view's
-                    # catch-all logged it. Renewal receipts silently stopped sending. The template
-                    # tests never caught it because they pass `next_billing_date` in ready-made.
-                    next_billing_date = datetime.fromtimestamp(
-                        period_end, tz=dt_timezone.utc).strftime('%B %d, %Y')
-                except (TypeError, ValueError, OSError, OverflowError):
-                    logger.warning(
-                        "Could not format next billing date from invoice for %s", user.email)
-
-        # The charge itself: a renewal receipt that states no amount is the kind of thing that
-        # generates support mail. Returns None on the PayPal path, where there is no invoice.
-        amount = format_charge(amount_paid, invoice_data.get('currency'))
-
-        SubscriptionService._send_payment_succeeded_email(
-            user, tier_name, next_billing_date, amount=amount)
-
     # ── Stripe webhook handling ───────────────────────────────────────────
 
     @staticmethod
-    def handle_webhook_event(event_type: str, event_data: dict, replacement: Optional[Replacement] = None) -> bool:
+    def handle_webhook_event(event_type: str, event_data: dict, standing=None,
+                             replacement: Optional[Replacement] = None, collecting: bool = False) -> bool:
         """
         Process Stripe webhook events.
 
         Handles:
         - checkout.session.completed
         - customer.subscription.* (every kind)
-        - invoice.paid
-        - invoice.payment_failed
+        - invoice.paid (gives or confirms access, never ends it, and sends nothing)
+        - invoice.payment_failed (says so, if the member's access depends on it and Stripe has not given up)
         - invoice.payment_action_required
 
         Errors are the caller's: the webhook has to know that an event was not handled. Nothing here calls Stripe
@@ -1529,21 +1498,19 @@ class SubscriptionService:
         Args:
             event_type: Stripe event type
             event_data: Event data from Stripe
+            standing: What Stripe says was paid for, if nothing in our copy is live
             replacement: A PayPal subscription that takes over if this event ends the membership
+            collecting: Whether Stripe still tries to collect the payment that failed, for a member of ours
 
         Returns:
             bool: False when there was nothing to do, because it is another kind of event or names no member
         """
-        # Every kind of subscription event refreshes our copy, so every kind has to bring the membership in line.
-        changes_membership = (event_type == 'checkout.session.completed'
-                              or event_type.startswith('customer.subscription.'))
         notices = {
-            'invoice.paid': SubscriptionService.handle_payment_succeeded,
             'invoice.payment_failed': SubscriptionService.handle_payment_failed,
             # 3D Secure / SCA authentication needed
             'invoice.payment_action_required': SubscriptionService.handle_payment_action_required,
         }
-        if not changes_membership and event_type not in notices:
+        if not decides_membership(event_type) and event_type not in notices:
             return False
 
         customer_id = event_data.get('customer')
@@ -1556,15 +1523,17 @@ class SubscriptionService:
             user = CustomUser.objects.get(stripe_customer_id=customer_id)
         except CustomUser.DoesNotExist:
             logger.warning(f"No user found with stripe_customer_id {customer_id}")
-            if changes_membership:
+            if event_type.startswith('customer.subscription.'):
                 after_commit(lambda: SubscriptionService._self_heal_orphaned_stripe_sub(
                     event_type, event_data, customer_id))
             return False
 
-        if changes_membership or event_type == 'invoice.paid':
-            SubscriptionService.update_user_subscription(user, event_type, replacement)
+        if decides_membership(event_type):
+            SubscriptionService.update_user_subscription(user, event_type, standing, replacement)
             logger.info(f"Updated subscription for user {user.email} from webhook {event_type}")
-        if event_type in notices:
+        if event_type == 'invoice.payment_failed' and not collecting:
+            logger.info(f"No message to user {user.pk} about a failed payment: nobody is collecting it any more")
+        elif event_type in notices:
             after_commit(lambda: notices[event_type](user, event_data))
         return True
 

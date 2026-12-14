@@ -576,7 +576,7 @@ Logs PSN API calls for token monitoring: endpoint, status code, response time, r
 ## User & Account Models (users app)
 
 ### CustomUser
-Extends Django's AbstractUser with email-based authentication. Key fields: `stripe_customer_id`, `paypal_subscription_id`, `subscription_provider` (stripe/paypal), `premium_tier`, `user_timezone`, `email_preferences` (JSON), `play_celebrations` (auto-play celebration moments, default on; see [moments.md](../features/moments.md)). (`default_region` was deleted 2026-08: zero consumers.) The `is_premium()` method checks subscription status against both Stripe and PayPal.
+Extends Django's AbstractUser with email-based authentication. Key fields: `stripe_customer_id`, `paypal_subscription_id`, `subscription_provider` (stripe/paypal), `premium_tier`, `stripe_access_until` and `paypal_cancel_at` (the end of the paid time, once the provider has stopped collecting), `user_timezone`, `email_preferences` (JSON), `play_celebrations` (auto-play celebration moments, default on; see [moments.md](../features/moments.md)). (`default_region` was deleted 2026-08: zero consumers.) The `is_premium()` method checks subscription status against both Stripe and PayPal.
 
 It still carries AbstractUser's unique `username` column, though nothing signs in with it. Leaving it empty works once, then the next empty one breaks the unique constraint. So `CustomUser.save()` fills an empty one through allauth's `populate_username` (the same call signup makes), which covers signup, the admin's "Add user" form, `UserManager.create_user` (and so `manage.py createsuperuser`), and the shell. An older row saved with an empty one is filled the next time it saves (a sign-in's `last_login` write is enough: the fill adds `username` to `update_fields`). `UserFactory` sets its own via a sequence.
 
@@ -591,6 +591,12 @@ Tracks individual subscription periods for loyalty milestone calculations. A new
 
 Key relationships:
 - `user` FK to `CustomUser`
+
+### MembershipEnding
+One row per ended membership: provider, subscription, tier, the date it was paid for until, the evidence, and whether the farewell email went out. Unique on provider, subscription and paid-through date. See [When a Membership Ends](payment-webhooks.md#when-a-membership-ends).
+
+Key relationships:
+- `user` FK to `CustomUser` (nullable, SET_NULL: the record outlives the account)
 
 ### PaymentEvent
 One row per webhook event from Stripe or PayPal, and whether our work for it was finished. It is the duplicate check and the list of what still needs attention. It holds no payload, email or amount. See [Payment & Webhooks](payment-webhooks.md#how-an-event-is-processed).
@@ -682,6 +688,7 @@ The diagram below shows the major entities and their primary connections. FK arr
 CustomUser
   |-- 1:1 --> Profile
   |-- 1:N --> SubscriptionPeriod
+  |-- 1:N --> MembershipEnding
   |-- 1:N --> Notification (as recipient)
   |-- 1:N --> EmailLog
   |-- 1:N --> Donation

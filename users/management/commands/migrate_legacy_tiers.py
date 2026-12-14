@@ -37,9 +37,8 @@ Each arm has its own reason for avoiding the service's usual entry points, and b
   calls run at stripe-python 14's pinned API version while the mirror is otherwise written by
   webhooks at the ACCOUNT's version, and those shapes differ (a prod row checked 2026-09-06 has
   `plan` but no `current_period_end`). Writing one version's payload over another's is how a field
-  silently vanishes from a row, and `update_user_subscription`'s four fall-throughs to
-  `deactivate_subscription` are a risk taken for nothing when the target slug is already known.
-  See `_write_tier`.
+  silently vanishes from a row, and re-deriving the tier is a risk taken for nothing when the target
+  slug is already known. See `_write_tier`.
 - PAYPAL avoids `activate_subscription` because it clears `paypal_cancel_at` for
   `provider='paypal'`, which would resurrect a member who is mid-cancellation.
 
@@ -412,10 +411,8 @@ class Command(BaseCommand):
            has NO `current_period_end` (the period moved onto the subscription item), and four
            production call sites still read that key. Writing a differently-versioned payload over a
            mirror row is how a field silently disappears from it.
-        2. `update_user_subscription` has four fall-throughs to `deactivate_subscription`. Every one
-           of them would null the tier, close the period carrying the member's tenure, and pull their
-           Discord role, moments after their card was moved onto the new price. Re-deriving is a
-           gamble taken for no gain here, because the target slug is already known.
+        2. `update_user_subscription` decides about the whole membership, not just its tier. Re-deriving
+           is a gamble taken for no gain here, because the target slug is already known.
         3. A lost or delayed webhook would otherwise stall the migration.
 
         So the mirror is left alone for the `customer.subscription.updated` webhook that this

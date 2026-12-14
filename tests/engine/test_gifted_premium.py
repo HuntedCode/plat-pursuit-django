@@ -20,10 +20,14 @@ from notifications.models import Notification
 from tests.factories import ProfileFactory, UserFactory
 from users.models import CustomUser, SubscriptionPeriod
 from users.services.paypal_service import PayPalService
-from users.services.subscription_service import SubscriptionService
+from users.services.access_rule import END, Verdict
+from users.services.stripe_evidence import StripeStanding
+from users.services.subscription_service import Ending, SubscriptionService
 
-pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now')]
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now', 'ending_rule_settled')]
 
+OVER = timezone.now() - timedelta(days=1)
+ENDING = Ending('sub_old', OVER, 'stopped')
 ENDINGS = ['customer.subscription.deleted', 'customer.subscription.updated', 'checkout.session.completed',
            'invoice.paid']
 
@@ -61,8 +65,9 @@ def test_no_stripe_event_can_end_a_gift(marked, event, status):
         Subscription.objects.create(id='sub_old', customer=Customer.objects.create(id='cus_old'),
                                     stripe_data={'status': status})
 
-    with patch.object(SubscriptionService, 'handle_payment_succeeded'):
-        SubscriptionService.handle_webhook_event(event, {'customer': 'cus_old', 'id': 'sub_old'})
+    SubscriptionService.handle_webhook_event(
+        event, {'customer': 'cus_old', 'id': 'sub_old'},
+        StripeStanding(Verdict(END, 'paid_time_over', OVER), {'id': 'sub_old', 'status': 'canceled'}))
 
     still_has(user)
 
@@ -80,7 +85,7 @@ def test_no_paypal_event_can_end_a_gift(marked, event):
 def test_the_ending_itself_refuses_a_gift_whoever_calls_it(marked, provider):
     """The guard sits where every ending passes, not only in today's callers."""
     user = gift(marked)
-    SubscriptionService.deactivate_subscription(user, provider, 'some_new_job')
+    SubscriptionService.deactivate_subscription(user, provider, 'some_new_job', ending=ENDING)
     still_has(user)
 
 
@@ -96,7 +101,7 @@ def test_paying_and_then_stopping_returns_to_the_gift(marked, provider, event):
     user.refresh_from_db()
     assert (user.premium_tier, user.subscription_provider, user.gifted_tier) == ('patron', provider, 'backer')
 
-    SubscriptionService.deactivate_subscription(user, provider, event)
+    SubscriptionService.deactivate_subscription(user, provider, event, ending=ENDING)
 
     still_has(user)
 
@@ -107,11 +112,12 @@ def test_a_gift_earns_no_tenure_before_or_after_the_paid_time():
     SubscriptionService.activate_subscription(user, 'patron', 'stripe')
     SubscriptionPeriod.objects.filter(user=user).update(started_at=timezone.now() - timedelta(days=90))
 
-    SubscriptionService.deactivate_subscription(user, 'stripe', 'customer.subscription.deleted')
+    SubscriptionService.deactivate_subscription(user, 'stripe', 'customer.subscription.deleted', ending=ENDING)
 
     period = SubscriptionPeriod.objects.get(user=user)
     assert period.ended_at is not None, 'the gift would have gone on earning tenure'
-    assert SubscriptionService.premium_tenure(user)['total_months'] == 3
+    assert period.ended_at == OVER
+    assert SubscriptionService.premium_tenure(user)['total_days'] in (88, 89)
 
 
 def test_the_tenure_backfill_opens_no_period_for_a_gift():
@@ -130,7 +136,7 @@ def test_an_ordinary_membership_still_ends_and_is_never_taken_for_a_gift(provide
     user = profile.user
     SubscriptionService.activate_subscription(user, 'patron', provider)
     SubscriptionService.activate_subscription(user, 'sponsor', provider)          # a plan change
-    SubscriptionService.deactivate_subscription(user, provider, event)
+    SubscriptionService.deactivate_subscription(user, provider, event, ending=ENDING)
 
     user.refresh_from_db()
     profile.refresh_from_db()
@@ -157,7 +163,7 @@ def test_the_roles_follow_the_tier_they_end_up_on(settings, django_capture_on_co
     with patch('users.services.subscription_service.notify_bot_role_earned') as earned, \
             patch('trophies.services.discord_roles.notify_bot_role_removed') as lost, \
             django_capture_on_commit_callbacks(execute=True):
-        SubscriptionService.deactivate_subscription(user, 'stripe')
+        SubscriptionService.deactivate_subscription(user, 'stripe', ending=ENDING)
 
     assert [c.args[1] for c in earned.call_args_list] == added
     assert [c.args[1] for c in lost.call_args_list] == removed
@@ -172,7 +178,7 @@ def test_a_mark_left_behind_gives_no_premium_back():
     user.save()
     user.profile.update_profile_premium(False)
 
-    SubscriptionService.deactivate_subscription(user, 'stripe', 'customer.subscription.deleted')
+    SubscriptionService.deactivate_subscription(user, 'stripe', 'customer.subscription.deleted', ending=ENDING)
 
     user.refresh_from_db()
     user.profile.refresh_from_db()

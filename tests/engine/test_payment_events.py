@@ -4,7 +4,6 @@ Both providers go through their real webhook. Faked: the two signature checks, a
 when they are asked. What two deliveries do to each other at the same moment is in `test_payment_event_races.py`,
 and what each PayPal event means for a membership is in `test_paypal_activation.py`.
 """
-import json
 from datetime import timedelta
 from decimal import Decimal
 from html.parser import HTMLParser
@@ -17,121 +16,19 @@ from django.core.cache import cache
 from django.db import OperationalError
 from django.urls import reverse
 from django.utils import timezone
-from djstripe.models import Customer, Event as StripeMirrorEvent, Subscription
+from djstripe.models import Event as StripeMirrorEvent, Subscription
 
 from core.models import EmailLog
 from fundraiser.models import Donation, Fundraiser
 from tests.factories import ProfileFactory, UserFactory
-from users.constants import PAYPAL_LADDER_PLANS
+from tests.payment_providers import paypal, provider, via_stripe  # noqa: F401 - fixtures
 from users.models import CustomUser, PaymentEvent
 from users.services import payment_events
 from users.services.membership_reconciliation import Report, _report_open_events
 from users.services.paypal_service import PayPalService
 from users.services.subscription_service import SubscriptionService
 
-pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now')]
-
-SECRET = 'whsec_test_events'
-PLAN = PAYPAL_LADDER_PLANS['live']['backer']['monthly']
-
-
-class Provider:
-    """One member who pays through this provider, and the events about their subscription."""
-
-    def __init__(self, client):
-        self.client = client
-        self.user = ProfileFactory().user
-        self.status = 'active'      # what the provider says the subscription is NOW
-        self.asked = 0
-        self.error = None
-
-    def answer(self):
-        self.asked += 1
-        if self.error:
-            raise self.error
-
-    def membership(self):
-        self.user.refresh_from_db()
-        self.user.profile.refresh_from_db()
-        return self.user.premium_tier, self.user.subscription_provider, self.user.profile.user_is_premium
-
-
-class ViaPayPal(Provider):
-    name = 'paypal'
-
-    def read(self, sub_id):
-        self.answer()
-        return {'id': sub_id, 'status': self.status.upper(), 'plan_id': PLAN, 'create_time': '2026-12-01T00:00:00Z'}
-
-    def start(self, event_id='evt-1'):
-        return self.send('BILLING.SUBSCRIPTION.ACTIVATED', event_id)
-
-    def end(self, event_id='evt-end'):
-        self.status = 'expired'
-        return self.send('BILLING.SUBSCRIPTION.EXPIRED', event_id)
-
-    def send(self, event_type, event_id, resource=None, **headers):
-        body = {'id': event_id, 'event_type': event_type, 'resource': resource or {
-            'id': 'I-A', 'custom_id': str(self.user.pk), 'plan_id': PLAN}}
-        return self.client.post(reverse('paypal_webhook'), data=json.dumps(body), content_type='application/json',
-                                **headers).status_code
-
-
-class ViaStripe(Provider):
-    name = 'stripe'
-
-    def __init__(self, client):
-        super().__init__(client)
-        Customer.objects.create(id='cus_a', livemode=False)
-        CustomUser.objects.filter(pk=self.user.pk).update(stripe_customer_id='cus_a')
-
-    def refresh_the_copy(self, *args):
-        """What dj-stripe does when an event comes in: read the subscription and save it."""
-        self.answer()
-        Subscription.objects.update_or_create(id='sub_a', defaults={
-            'customer_id': 'cus_a', 'livemode': False, 'stripe_data': {'id': 'sub_a', 'status': self.status}})
-
-    def start(self, event_id='evt-1'):
-        return self.send('customer.subscription.created', event_id)
-
-    def end(self, event_id='evt-end'):
-        self.status = 'canceled'
-        return self.send('customer.subscription.deleted', event_id)
-
-    def send(self, event_type, event_id, resource=None):
-        body = json.dumps({
-            'id': event_id, 'object': 'event', 'api_version': '2025-12-15.clover', 'created': 1792112577,
-            'livemode': False, 'pending_webhooks': 1, 'request': None, 'type': event_type,
-            'data': {'object': resource or {'id': 'sub_a', 'object': 'subscription', 'customer': 'cus_a',
-                                            'status': self.status}}})
-        signature = stripe.WebhookSignature.generate_signature_header(body, SECRET)
-        return self.client.post(reverse('stripe_webhook'), data=body, content_type='application/json',
-                                HTTP_STRIPE_SIGNATURE=signature).status_code
-
-
-@pytest.fixture
-def paypal(client):
-    fake = ViaPayPal(client)
-    with patch.object(PayPalService, 'get_subscription_details', side_effect=fake.read), \
-            patch.object(PayPalService, 'verify_webhook_signature', return_value=True), \
-            patch('users.services.subscription_service.send_subscription_notification'):
-        yield fake
-
-
-@pytest.fixture
-def via_stripe(client, settings):
-    settings.DJSTRIPE_WEBHOOK_SECRET = SECRET
-    fake = ViaStripe(client)
-    with patch('djstripe.models.Account.get_or_retrieve_for_api_key', return_value=None), \
-            patch.object(StripeMirrorEvent, 'invoke_webhook_handlers', side_effect=fake.refresh_the_copy), \
-            patch.object(SubscriptionService, 'get_tier_from_product_id', return_value='backer'), \
-            patch('users.services.subscription_service.send_subscription_notification'):
-        yield fake
-
-
-@pytest.fixture(params=['paypal', 'via_stripe'])
-def provider(request):
-    return request.getfixturevalue(request.param)
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now', 'ending_rule_settled')]
 
 
 def emails(user, kind='subscription_welcome'):

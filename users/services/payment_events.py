@@ -20,9 +20,12 @@ from django.utils import timezone
 from djstripe.models import Event as StripeMirrorEvent, Subscription
 
 from users.models import CustomUser, PaymentEvent
-from users.services.access_rule import STRIPE_LIVE
-from users.services.paypal_service import ACTIVATED, Facts, PayPalService
-from users.services.subscription_service import MEMBERSHIP_FIELDS, Replacement, SubscriptionService, Unsettled
+from users.services.access_rule import END, STRIPE_LIVE
+from users.services.paypal_service import ACTIVATED, PAID, Facts, PayPalService
+from users.services.stripe_evidence import StripeStanding, still_collecting, stripe_standing
+from users.services.subscription_service import (
+    MEMBERSHIP_FIELDS, STRIPE_STARTS, Replacement, SubscriptionService, Unsettled, decides_membership,
+)
 
 logger = logging.getLogger('psn_api')
 
@@ -37,7 +40,9 @@ class MembershipChanged(Exception):
 class StripeFacts(NamedTuple):
     """What was found out before anything was locked."""
     goes_on: bool                               # our copy has a live subscription for this customer
-    replacement: Optional[Replacement] = None   # looked for only when it has none
+    standing: Optional[StripeStanding] = None   # asked for only when it has none: what was paid for
+    replacement: Optional[Replacement] = None   # looked for only when the paid time is over
+    collecting: bool = False                    # asked for only when a member's payment failed
 
 
 class StripeEvent:
@@ -80,15 +85,23 @@ class StripeEvent:
     def prepare(self, member: Optional[CustomUser]) -> StripeFacts:
         self.refresh()
         goes_on = self._goes_on()
-        if goes_on or member is None or member.subscription_provider != 'stripe':
+        if self.type == 'invoice.payment_failed':
+            return StripeFacts(goes_on, collecting=bool(
+                member is not None and member.premium_tier and member.subscription_provider == 'stripe'
+                and still_collecting(self.resource['customer'], self.subscription_id)))
+        if goes_on or member is None or member.subscription_provider == 'paypal' or not decides_membership(self.type):
             return StripeFacts(goes_on)
-        return StripeFacts(goes_on, PayPalService.find_replacement(member))
+        standing = stripe_standing(member)
+        ends = (standing.verdict.answer == END and member.subscription_provider == 'stripe'
+                and self.type not in STRIPE_STARTS)
+        return StripeFacts(goes_on, standing, PayPalService.find_replacement(member) if ends else None)
 
     def apply(self, facts: StripeFacts) -> bool:
         if self.is_donation:
             from fundraiser.services.donation_service import DonationService
             return DonationService.handle_stripe_payment_completed(self.resource)
-        handled = SubscriptionService.handle_webhook_event(self.type, self.resource, facts.replacement)
+        handled = SubscriptionService.handle_webhook_event(
+            self.type, self.resource, facts.standing, facts.replacement, facts.collecting)
         if self._goes_on() != facts.goes_on:
             # Another event refreshed the copy, and the change may already rest on that. If the membership ended by
             # it, nobody has looked for a replacement. Compared last, and raising undoes the change.
@@ -195,7 +208,7 @@ def _unlinked_by(event, member: Optional[CustomUser], linked: Optional[str], han
     if member is None:
         return ''
     now_linked = CustomUser.objects.values_list('paypal_subscription_id', flat=True).get(pk=member.pk)
-    if event.type == ACTIVATED and not handled and event.subscription_id != now_linked:
+    if event.type in (ACTIVATED, PAID) and not handled and event.subscription_id != now_linked:
         return event.subscription_id
     if linked and linked not in (now_linked, event.subscription_id):
         return linked
