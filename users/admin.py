@@ -4,7 +4,7 @@ from django.contrib.auth.admin import UserAdmin
 from django.utils import timezone
 from allauth.account.models import EmailAddress
 from allauth.account.admin import EmailAddressAdmin as BaseEmailAddressAdmin
-from .models import CustomUser, PaymentEvent, SubscriptionPeriod
+from .models import CustomUser, MembershipEnding, PaymentEvent, SubscriptionPeriod
 from .forms import AdminAddUserForm, StaffPasswordChangeForm
 from .services.subscription_service import MEMBERSHIP_FIELDS, SubscriptionService
 
@@ -55,7 +55,7 @@ class CustomUserAdmin(UserAdmin):
                            'dismissal, so it may not reappear instantly on the browser it was closed on. '
                            'The zone itself is what months are bucketed by.',
         }),
-        ('Subscription', {'fields': ('gifted_tier', 'subscription_provider', 'stripe_customer_id', 'paypal_subscription_id', 'paypal_cancel_at')}),
+        ('Subscription', {'fields': ('gifted_tier', 'subscription_provider', 'stripe_customer_id', 'paypal_subscription_id', 'paypal_cancel_at', 'stripe_access_until')}),
         ('Email Preferences', {'fields': ('email_preferences',)}),
         ('Permissions', {
             'fields': ('role', 'is_active', 'is_staff', 'is_superuser', 'groups', 'user_permissions'),
@@ -91,7 +91,7 @@ class CustomUserAdmin(UserAdmin):
     def formfield_for_dbfield(self, db_field, request, **kwargs):
         """The page remembers what each membership field held when it was opened, so that only a field somebody
         changed on it counts as changed (see `save_model`)."""
-        if db_field.name == 'paypal_cancel_at':
+        if db_field.name in ('paypal_cancel_at', 'stripe_access_until'):
             # One input instead of the admin's date and time pair. When a page comes back with an error, Django
             # loses what a pair held at first, and the next save would drop the change without a word.
             kwargs |= {'form_class': forms.DateTimeField, 'widget': forms.DateTimeInput}
@@ -192,6 +192,33 @@ class PaymentEventAdmin(admin.ModelAdmin):
         closed = queryset.filter(completed_at__isnull=True).update(
             completed_at=timezone.now(), result=PaymentEvent.CLOSED)
         self.message_user(request, f"Closed {closed} event(s). Their membership was not changed.")
+
+
+@admin.register(MembershipEnding)
+class MembershipEndingAdmin(admin.ModelAdmin):
+    """Read only, except for sending a farewell email that did not go out."""
+    list_display = ('id', 'user', 'provider', 'tier', 'paid_through', 'ended_at', 'evidence', 'farewell')
+    list_select_related = ('user',)
+    list_filter = ('farewell', 'provider')
+    search_fields = ('=id', 'subscription_id', 'user__email')
+    date_hierarchy = 'ended_at'
+    actions = ['send_farewell']
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.action(description="Send the farewell email, if it did not go out")
+    def send_farewell(self, request, queryset):
+        """Not to somebody who has premium again: it would tell them they lost it."""
+        due = queryset.filter(farewell=MembershipEnding.DUE, user__isnull=False, user__premium_tier__isnull=True)
+        settled = sum(SubscriptionService.say_farewell(ending) for ending in due.select_related('user'))
+        self.message_user(request, f"{settled} farewell(s) settled. The others had nothing to send, or it failed.")
 
 
 # Override allauth's default EmailAddress admin to add resend action

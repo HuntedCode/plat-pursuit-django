@@ -66,7 +66,7 @@ def handled(stripe_offline, monkeypatch):
     calls = []
     monkeypatch.setattr(
         SubscriptionService, 'handle_webhook_event',
-        staticmethod(lambda event_type, obj, replacement: calls.append((event_type, obj)) or True),
+        staticmethod(lambda event_type, obj, *_: calls.append((event_type, obj)) or True),
     )
     return calls
 

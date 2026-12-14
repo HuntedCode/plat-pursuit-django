@@ -20,9 +20,9 @@ from djstripe.models import Customer, Subscription
 
 from core.models import EmailLog
 from notifications.models import Notification
-from tests.factories import ProfileFactory
+from tests.factories import ProfileFactory, UserFactory
 from users.constants import PAYPAL_LADDER_PLANS
-from users.models import CustomUser, PaymentEvent, SubscriptionPeriod
+from users.models import CustomUser, MembershipEnding, PaymentEvent, SubscriptionPeriod
 from users.services import membership_reconciliation as reconciliation
 from users.services.paypal_service import PayPalService
 
@@ -160,6 +160,21 @@ def test_a_payment_event_that_was_never_handled_is_in_the_report(providers):
     (finding,) = report().findings
     assert finding.kind == 'event_not_handled' and f'event {event.pk},' in finding.detail
 
+
+def test_a_farewell_that_did_not_go_out_is_in_the_report(providers):
+    """Until it is sent, or the member has premium again. A minute after the ending it is not late yet."""
+    gone, just_now = UserFactory(), UserFactory()
+    back = member('paypal', paypal_subscription_id='I-BACK')
+    providers.paypal_sub('I-BACK')
+    late, *_ = [MembershipEnding.objects.create(user=user, provider='paypal', subscription_id=f'I-{user.pk}',
+                                                farewell=MembershipEnding.DUE) for user in (gone, back, just_now)]
+    MembershipEnding.objects.exclude(user=just_now).update(ended_at=timezone.now() - timedelta(hours=2))
+
+    (finding,) = report().findings
+    assert (finding.kind, finding.user_id) == ('ending_not_told', gone.pk) and f'ending {late.pk},' in finding.detail
+
+    MembershipEnding.objects.filter(pk=late.pk).update(farewell=MembershipEnding.SENT)
+    assert report().findings == []
 
 def test_a_failed_renewal_is_reported_by_the_date_that_was_paid_for(providers):
     user = member('stripe', stripe_customer_id='cus_a')

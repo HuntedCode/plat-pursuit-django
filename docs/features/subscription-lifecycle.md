@@ -24,8 +24,9 @@ The admin dashboard at `/staff/subscriptions/` provides subscriber stats, an att
 |------|---------|
 | `users/services/subscription_service.py` | Core service: activation, deactivation, tier mapping, checkout, payment failure handling, all lifecycle emails, webhook routing |
 | `users/services/email_preference_service.py` | Email preference management: token generation/validation, preference CRUD, send-gate checks |
-| `users/models.py` (CustomUser) | Payment fields: `stripe_customer_id`, `paypal_subscription_id`, `subscription_provider`, `paypal_cancel_at`, `premium_tier`, `email_preferences` |
+| `users/models.py` (CustomUser) | Payment fields: `stripe_customer_id`, `paypal_subscription_id`, `subscription_provider`, `paypal_cancel_at`, `stripe_access_until`, `premium_tier`, `email_preferences` |
 | `users/models.py` (SubscriptionPeriod) | Loyalty tracking: open/close periods for milestone calculations |
+| `users/models.py` (MembershipEnding) | One row per ending, and whether the member was told |
 | `core/models.py` (EmailLog) | Audit trail for all platform emails (sent, suppressed, admin-triggered) |
 | `core/services/email_service.py` | SendGrid email delivery with built-in logging |
 | `users/constants.py` | Tier definitions: STRIPE_PRODUCTS, STRIPE_PRICES, PREMIUM_TIER_DISPLAY, ACTIVE_PREMIUM_TIERS, Discord role tier mappings |
@@ -47,7 +48,8 @@ The admin dashboard at `/staff/subscriptions/` provides subscriber stats, an att
 | `stripe_customer_id` | CharField (nullable) | Stripe Customer ID, set on first checkout |
 | `paypal_subscription_id` | CharField (nullable) | PayPal Subscription ID, set by webhook |
 | `subscription_provider` | CharField (nullable) | "stripe" or "paypal" |
-| `paypal_cancel_at` | DateTimeField (nullable) | When PayPal sub expires after cancellation |
+| `paypal_cancel_at` | DateTimeField (nullable) | The end of the paid time, once PayPal has stopped collecting |
+| `stripe_access_until` | DateTimeField (nullable) | The same for Stripe |
 | `premium_tier` | CharField (nullable) | Internal tier SLUG: one of the six ladder levels (backer ... cornerstone), or one of the three legacy slugs (premium_monthly, premium_yearly, supporter) until their holders are migrated. See Legacy Tier Migration below |
 | `email_preferences` | JSONField | Dict of preference key to boolean |
 
@@ -85,7 +87,7 @@ A DB partial unique constraint prevents duplicate open periods. Total subscripti
 3. `SubscriptionService.activate_subscription(user, tier, provider, event_type)` called
 4. Sets `premium_tier` and `subscription_provider` on user
 5. Updates `profile.update_profile_premium(True)` in a transaction
-6. Opens a `SubscriptionPeriod` (or reopens a recently closed one if within 14-day recovery window)
+6. Opens a `SubscriptionPeriod` (or reopens the one a failed payment paused, within 30 days)
 7. Sends Discord subscription notification (new subscriptions only)
 8. Assigns Discord premium role via `on_commit` callback
 9. Sends welcome email (new subscriptions only, respects email preferences)
@@ -96,9 +98,9 @@ A DB partial unique constraint prevents duplicate open periods. Total subscripti
 1. Stripe `invoice.payment_failed` webhook fires
 2. `handle_payment_failed(user, invoice_data)` extracts `attempt_count` and `next_payment_attempt`
 3. In-app notification sent on every attempt (includes next retry timestamp for dashboard)
-4. Email sent only on first failure and final warning (when `next_payment_attempt` is None)
+4. Email sent only on first failure and final warning (when `next_payment_attempt` is None). No final warning when a gift remains or Stripe no longer pays for the membership
 5. For `past_due` status: premium features stay active, but `SubscriptionPeriod` is closed to stop milestone time accumulation
-6. If Stripe exhausts retries (`unpaid` status): full deactivation via `deactivate_subscription()`
+6. If Stripe exhausts retries (`unpaid` or `canceled`): the membership ends, because the paid time is over
 
 ### 3D Secure / Payment Action Required
 
@@ -109,13 +111,14 @@ A DB partial unique constraint prevents duplicate open periods. Total subscripti
 
 ### Subscription Cancellation
 
-1. Stripe `customer.subscription.deleted` or PayPal `BILLING.SUBSCRIPTION.EXPIRED` webhook fires
-2. `deactivate_subscription(user, provider, event_type)` called
-3. Clears `premium_tier` and `subscription_provider`
-4. Updates `profile.update_profile_premium(False)` in a transaction
-5. Closes any open `SubscriptionPeriod`
-6. Removes Discord premium role via `on_commit` callback
-7. Sends farewell email and creates in-app notification with resubscribe link
+1. An event says that Stripe or PayPal has stopped collecting
+2. The provider is asked what was paid for. With paid time left, `keep_until()` saves the date and nothing else happens. See [When a Membership Ends](../architecture/payment-webhooks.md#when-a-membership-ends)
+3. When that time is over: `deactivate_subscription(user, provider, event_type, replacement, ending)`
+4. Clears `premium_tier` and `subscription_provider`, and updates `profile.update_profile_premium(False)` in the same transaction
+5. Closes any open `SubscriptionPeriod` at the paid-through date
+6. Writes a `MembershipEnding`
+7. Removes Discord premium role via `on_commit` callback
+8. Sends farewell email and creates in-app notification with resubscribe link, once per ending
 
 ### The Membership Page's State Read
 
@@ -127,7 +130,7 @@ during grace (both providers) so the double-subscribe guard lets a cancelled mem
 |---|---|---|
 | `active` | live sub; `cancels_at` set when a cancel is scheduled (`cancel_at_period_end` OR a bare `cancel_at`) | Stripe active/trialing sub, or PayPal with no `paypal_cancel_at` |
 | `past_due` | payment retrying, premium kept | Stripe `past_due` sub |
-| `grace` | cancelled with paid time left (`grace_until`) | Stripe `canceled` + future `current_period_end`, or future `paypal_cancel_at` |
+| `grace` | stopped with paid time left (`grace_until`) | a future `stripe_access_until` or `paypal_cancel_at`. Without a saved date there is none to show |
 | `none` | no membership | everything else |
 
 Ordering guard: an ACTIVE Stripe sub outranks PayPal (a real re-subscribe), but for a
@@ -145,19 +148,8 @@ webhook and the user's own cancel) so the page never hangs on a live PayPal call
 
 ### Successful Renewal Payment
 
-1. Stripe `invoice.paid` webhook fires
-2. `update_user_subscription()` called first to refresh subscription state
-3. `handle_payment_succeeded(user, invoice_data)` called next
-4. Skips initial subscription invoices (`billing_reason == 'subscription_create'`) since welcome email handles those
-5. Skips $0 invoices (prorations, trials)
-6. Sends payment confirmation email with next billing date
-
-### PayPal Cancellation (Pending Expiry)
-
-1. PayPal `BILLING.SUBSCRIPTION.CANCELLED` fires
-2. `mark_subscription_cancelling(user, cancel_at)` stores the expiry date
-3. Premium remains active until `paypal_cancel_at` passes
-4. PayPal `BILLING.SUBSCRIPTION.EXPIRED` fires at expiry, triggering full `deactivate_subscription()`
+- **PayPal** `PAYMENT.SALE.COMPLETED` sends the payment confirmation email.
+- **Stripe** `invoice.paid` confirms access and can give it back, but sends nothing.
 
 ### Double-Subscribe Guard
 
@@ -224,8 +216,7 @@ the tier from the djstripe mirror. Both write `premium_tier` directly and then c
 `reconcile_premium`, the one premium truth-writer, so nothing announces and no Discord role is
 re-pushed on either arm. Each arm has its own reason for avoiding the usual entry points: the Stripe
 arm would otherwise write a payload at the SDK's pinned API version over a mirror whose other rows
-came from webhooks at the account's version, and would expose itself to `update_user_subscription`'s
-four fall-throughs to `deactivate_subscription`, for no gain when the target slug is already known;
+came from webhooks at the account's version, for no gain when the target slug is already known;
 the PayPal arm cannot use `activate_subscription` because it clears `paypal_cancel_at` and would
 resurrect a member who is mid-cancellation.
 
@@ -271,7 +262,7 @@ When `global_unsubscribe` is set to `True`, all other preferences are forced to 
 
 - **Discord roles**: Premium and Supporter tier roles are assigned/removed via `notify_bot_role_earned()` / `notify_bot_role_removed()`, deferred with `transaction.on_commit()` to avoid blocking webhook responses.
 - **Milestone system**: `is_premium` and `subscription_months` milestone criteria are checked on every activation. Subscription months are calculated from accumulated `SubscriptionPeriod` durations.
-- **SubscriptionPeriod and past_due**: When a subscription goes `past_due`, the period is closed to stop time accumulation. On payment recovery (past_due to active), the most recently closed period (within 14 days) is reopened rather than creating a new one.
+- **SubscriptionPeriod and past_due**: When a subscription goes `past_due`, the period is closed to stop time accumulation. On payment recovery (past_due to active), the period closed for it (within 30 days) is reopened rather than creating a new one.
 - **EmailService logging**: Every email (sent or suppressed) is recorded in `EmailLog`. Admin-triggered actions also create EmailLog entries for audit trail.
 - **Profile.update_profile_premium()**: Sets the profile-level premium flag used for feature gating across the platform.
 - **Fundraiser webhooks**: Donation payments (Stripe `checkout.session.completed` with mode=payment, PayPal Orders API) are intercepted BEFORE subscription handlers in the webhook views.
@@ -279,11 +270,11 @@ When `global_unsubscribe` is set to `True`, all other preferences are forced to 
 ## Gotchas and Pitfalls
 
 - **Gifted premium is never ended by a provider**: see [Gifted Premium](../architecture/payment-webhooks.md#gifted-premium). `deactivate_subscription()` returns without doing anything when the member has premium and no provider, unless staff asked for it.
-- **PayPal double-email guard**: PayPal fires both `BILLING.SUBSCRIPTION.ACTIVATED` and `PAYMENT.SALE.COMPLETED` on initial subscription. The welcome email is sent in `activate_subscription()` (from the activation event), and `handle_payment_succeeded()` skips initial invoices by checking `billing_reason`. For PayPal, the payment succeeded email is skipped when the activation was handled in the last 5 minutes (`PaymentEvent`).
-- **past_due keeps premium active**: Unlike `unpaid` which triggers full deactivation, `past_due` preserves premium features. This is intentional: Stripe is still retrying payment, and revoking access during retry would cause a bad user experience. However, `SubscriptionPeriod` is closed to prevent milestone time from accumulating during the unpaid window.
-- **Stripe grace period for canceled subscriptions**: A subscription with status `canceled` may still have paid time remaining. The system checks this before deactivating. **Always read that end date through `SubscriptionService.subscription_period_end`, never `stripe_data['current_period_end']` directly.** Stripe moved the field onto the subscription's ITEMS in the 2025-03-31 API version, so the top-level key is `None` on every payload written since; the five call sites that read it directly failed closed, and three of them revoked premium from members who had paid for time they had not used. The helper reads item-first with the top-level as fallback, so rows written at either API version resolve.
+- **PayPal double-email guard**: PayPal fires both `BILLING.SUBSCRIPTION.ACTIVATED` and `PAYMENT.SALE.COMPLETED` on initial subscription. The welcome email is sent in `activate_subscription()` (from the activation event), and the payment succeeded email is skipped when the activation was handled in the last 5 minutes (`PaymentEvent`).
+- **past_due keeps premium active**: Unlike `unpaid`, where the paid time decides and is normally over, `past_due` preserves premium features. This is intentional: Stripe is still retrying payment, and revoking access during retry would cause a bad user experience. However, `SubscriptionPeriod` is closed to prevent milestone time from accumulating during the unpaid window.
+- **The billing period is not the paid time**: Stripe moves it forward when a renewal is attempted, paid or not, so no ending may rest on it. It only dates the next bill. **Read it through `SubscriptionService.subscription_period_end`, never `stripe_data['current_period_end']` directly**: Stripe moved the field onto the subscription's ITEMS in the 2025-03-31 API version, so the top-level key is `None` on every payload written since. The helper reads item-first with the top-level as fallback, so rows written at either API version resolve.
 - **`django.utils.timezone.utc` does not exist**: it was removed in Django 5.0. Use `from datetime import timezone as dt_timezone` and `dt_timezone.utc`. This has bitten this subsystem four separate times, in three files, and each time it was invisible because `AttributeError` fell outside the surrounding `except` clause: two grace checks raised on every run, the audit command's copy sat unreachable behind the bug above, and `_send_payment_succeeded_email` raised on every renewal, which silently stopped renewal receipts sending entirely.
-- **14-day recovery window**: When reopening a closed `SubscriptionPeriod`, only periods closed within the last 14 days are eligible. This covers Stripe's retry window. Older periods get a fresh start to keep milestone calculations accurate.
+- **Reopening a period**: only for a member whose membership never ended, and only a period closed within the last 30 days. That is a failed payment that recovered. Everybody else gets a new period, so time nobody paid for earns no tenure.
 - **on_commit for Discord calls**: Discord role assignment/removal uses `transaction.on_commit()` to avoid blocking the webhook response with HTTP calls to the Discord bot. If the transaction rolls back, the role change is never sent.
 - **Email suppression logging**: When an email is suppressed due to user preferences, `EmailService.log_suppressed()` creates an EmailLog entry with status "suppressed". This is critical for the admin dashboard to distinguish "user opted out" from "email failed to send".
 - **Token expiration**: Email preference tokens expire after 90 days. After that, users must log in to manage preferences directly. The token is stateless (no database storage), so there is no way to invalidate a specific token early.

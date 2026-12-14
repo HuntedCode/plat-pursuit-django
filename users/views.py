@@ -1188,7 +1188,7 @@ def paypal_cancel_subscription(request):
         # The membership page reads a cached PayPal snapshot; without this bust the member
         # reloads into a stale "Active" for up to 8 hours.
         PayPalService.bust_subscription_snapshot(user.paypal_subscription_id)
-        messages.success(request, "Your subscription has been cancelled. You will retain access until the end of your current billing period.")
+        messages.success(request, "Your subscription has been cancelled. You keep access until the end of the time you have already paid for.")
     else:
         messages.error(request, "Error cancelling subscription. Please try through PayPal directly.")
 

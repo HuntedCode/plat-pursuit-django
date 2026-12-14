@@ -4,7 +4,7 @@ It looks in both directions: premium nobody pays for, and payments that give nob
 messages no member and cancels nothing. What to do about a finding is a person's decision.
 
 It also lists the payment events that were never handled, because nothing else asks for those again once the
-provider has stopped sending them (`payment_events`).
+provider has stopped sending them (`payment_events`), and the members who were never told their membership ended.
 
 Two rules shape it:
   - AN INCOMPLETE ANSWER IS NEVER A CLEAN ONE. Whatever could not be read is named in `Report.problems`. If a
@@ -29,12 +29,13 @@ from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 from djstripe.models import Customer, Subscription
 
-from users.models import CustomUser, PaymentEvent
+from users.models import CustomUser, MembershipEnding, PaymentEvent
 from users.services.access_rule import (
     END, KEEP, PAYPAL_STOPPED, STRIPE_LIVE, STRIPE_NEVER_STARTED, STRIPE_STOPPED, UNKNOWN, Verdict,
     best_verdict, judge_paypal, judge_stripe, moment, paypal_paid_through,
 )
 from users.services.paypal_service import PayPalService
+from users.services.stripe_evidence import stripe_list
 from users.services.subscription_service import SubscriptionService
 
 logger = logging.getLogger('users.services.reconciliation')
@@ -42,7 +43,7 @@ logger = logging.getLogger('users.services.reconciliation')
 #: The longest anybody can pay for at once. An older payment covers nothing, whatever plan it was for.
 LONGEST_CYCLE = timedelta(days=366)
 
-#: An event younger than this may still be handled any moment, so it says nothing yet.
+#: An event younger than this may still be handled any moment, so it says nothing yet. The same goes for an email.
 EVENT_SETTLING_TIME = timedelta(hours=1)
 #: Stripe and PayPal both stop sending an event again about three days after the first time.
 PROVIDER_RETRIES = timedelta(days=3)
@@ -50,6 +51,7 @@ PROVIDER_RETRIES = timedelta(days=3)
 #: Findings a person should look at, in the order they are reported: (kind, heading).
 FINDINGS = [
     ('event_not_handled', 'A payment event we could not handle'),
+    ('ending_not_told', 'A membership ended and the email about it did not go out'),
     ('no_longer_paid', 'Premium, but the paid time is over'),
     ('paid_without_premium', 'Paid for, but no premium'),
     ('gift_without_premium', 'Marked as a gift, but no premium'),
@@ -121,6 +123,7 @@ def reconcile() -> Report:
     members = _read_members()
     _report_flag_differences(report)
     _report_open_events(report, now)
+    _report_untold_endings(report, now)
     _attach_stripe(members, report)
     _attach_paypal(members, report)
     read_everything = report.complete
@@ -177,6 +180,14 @@ def _report_open_events(report, now):
             f'attempts {event.attempts}, {resent}: {event.last_error or "interrupted"}'))
 
 
+def _report_untold_endings(report, now):
+    """Somebody who has premium again has nothing left to be told."""
+    for ending in MembershipEnding.objects.filter(
+            farewell=MembershipEnding.DUE, ended_at__lt=now - EVENT_SETTLING_TIME, user__isnull=False,
+            user__premium_tier__isnull=True).order_by('ended_at'):
+        report.add('ending_not_told', ending.user_id, f'ending {ending.pk}, {ending.ended_at:%Y-%m-%d}')
+
+
 def _failed(report, what, error):
     """Name the failure without its message: provider errors quote ids, keys and addresses."""
     code = getattr(getattr(error, 'response', None), 'status_code', None) or getattr(error, 'http_status', None)
@@ -185,15 +196,9 @@ def _failed(report, what, error):
     report.problems.append(f'{what} ({reason})')
 
 
-def _stripe_list(resource, **params) -> list:
-    """A whole Stripe list as plain dicts. The key is passed explicitly so no stored key can be used."""
-    pages = resource.list(limit=100, api_key=settings.STRIPE_SECRET_KEY, **params)
-    return [row.to_dict() for row in pages.auto_paging_iter()]
-
-
 def _attach_stripe(members, report):
     try:
-        subscriptions = _stripe_list(stripe.Subscription, status='all')
+        subscriptions = stripe_list(stripe.Subscription, status='all')
     except Exception as error:   # noqa: BLE001 - any failure means the same thing: not read
         _failed(report, 'Stripe subscriptions', error)
         return
@@ -298,7 +303,7 @@ def _paid_invoices(member, subscription, report, now):
     if not member.premium and not _stripe_could_cover(subscription, now):
         return None
     try:
-        return _stripe_list(stripe.Invoice, subscription=subscription['id'], status='paid')
+        return stripe_list(stripe.Invoice, subscription=subscription['id'], status='paid')
     except Exception as error:   # noqa: BLE001
         member.unreachable = True
         _failed(report, "a member's paid invoices", error)

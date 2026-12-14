@@ -1,7 +1,8 @@
 """The access rule: does what a member paid for still cover them today?
 
 Pure decisions. Nothing here reads the database, calls a provider or changes anything, so the same answer can
-be given by anything that needs it. The evidence is gathered elsewhere (`membership_reconciliation`).
+be given by anything that needs it: the payment events, the membership report. The evidence is gathered elsewhere
+(`stripe_evidence`, `paypal_service`).
 
 Three answers, and the third matters most. UNKNOWN means the evidence is missing, incomplete or contradicts
 itself. It must never be treated as END: whoever acts on a verdict leaves an UNKNOWN member alone and says so.
@@ -33,6 +34,13 @@ PAYPAL_RENEWAL_MARGIN = timedelta(days=2)
 
 #: Stripe's own retries last two weeks. Beyond this a `past_due` member keeps access but should be looked at.
 STRIPE_RETRY_LONG = timedelta(days=30)
+
+#: Memberships whose paid time was over before this are settled by staff, with their own arrangements for telling
+#: the member. No payment event may end one. A member who pays again has a later date, so the rule applies to them.
+SETTLED_BY_STAFF_BEFORE = datetime(2026, 12, 1, tzinfo=dt_timezone.utc)
+
+#: Since when unpaid time is left out of a member's tenure. Time they could already see before this stays theirs.
+TENURE_RULE_FROM = datetime(2026, 12, 21, tzinfo=dt_timezone.utc)
 
 STRIPE_LIVE = frozenset({'active', 'trialing', 'past_due'})
 STRIPE_STOPPED = frozenset({'canceled', 'unpaid'})
@@ -66,18 +74,26 @@ def moment(value) -> Optional[datetime]:
 def stripe_paid_through(paid_invoices: Optional[Iterable[dict]]) -> Optional[datetime]:
     """The latest period end on these PAID invoices, or None when it cannot be worked out.
 
-    A negative line is a credit for time given back (a plan change), so it covers nothing. An invoice whose
-    lines were cut short could be hiding the date that matters, so the whole answer becomes None.
+    A negative line is a credit: time they had paid for and gave back, by changing plan. It runs from the change to
+    the end of the time that was paid for, so that time ends where the credit begins. An invoice whose lines were
+    cut short could be hiding the date that matters, so the whole answer becomes None.
     """
-    ends = []
+    paid, given_back = [], []
     for invoice in paid_invoices or ():
         lines = invoice.get('lines') or {}
         if lines.get('has_more'):
             return None
         for line in lines.get('data') or ():
-            if (line.get('amount') or 0) >= 0:
-                ends.append(moment((line.get('period') or {}).get('end')))
-    return max((end for end in ends if end), default=None)
+            period = line.get('period') or {}
+            start, end = moment(period.get('start')), moment(period.get('end'))
+            if end:
+                (paid if (line.get('amount') or 0) >= 0 else given_back).append((start, end))
+    ends = []
+    for start, end in paid:
+        # The new plan's line can cover the same time as the credit. It starts with it, so it is not cut short.
+        cuts = [cut for cut, credited_to in given_back if credited_to == end and cut and start and start < cut]
+        ends.append(min([end, *cuts]))
+    return max(ends, default=None)
 
 
 def paypal_paid_through(subscription: dict) -> Optional[datetime]:

@@ -109,6 +109,7 @@ def test_the_grace_hole_is_closed_and_the_guard_is_untouched():
     cancelled member re-subscribe (the one path v1 supports)."""
     user = _stripe_user()
     future_ts = int((timezone.now() + timedelta(days=20)).timestamp())
+    user.stripe_access_until = timezone.now() + timedelta(days=20)
     with _with_subs(_fake_sub(status='canceled', current_period_end=future_ts)):
         ms = SubscriptionService.membership_status(user)
         guard = SubscriptionService.has_active_subscription(user)
@@ -142,10 +143,13 @@ def test_a_scheduled_cancel_at_shows_without_the_period_end_flag():
     assert ms.cancels_at == datetime.fromtimestamp(end_ts, tz=dt_timezone.utc)
 
 
-def test_an_expired_cancel_is_none_not_grace():
+@pytest.mark.parametrize('until', [None, -2])
+def test_a_stopped_membership_without_a_date_to_come_is_none_not_grace(until):
+    """The billing period does not count: it moved on when the renewal was tried, and nobody paid for it."""
     user = _stripe_user()
-    past_ts = int((timezone.now() - timedelta(days=2)).timestamp())
-    with _with_subs(_fake_sub(status='canceled', current_period_end=past_ts)):
+    user.stripe_access_until = until and timezone.now() + timedelta(days=until)
+    future_ts = int((timezone.now() + timedelta(days=20)).timestamp())
+    with _with_subs(_fake_sub(status='canceled', current_period_end=future_ts)):
         ms = SubscriptionService.membership_status(user)
     assert ms.state == 'none'
 
@@ -168,16 +172,6 @@ def test_paypal_grace_both_directions():
     user.paypal_cancel_at = None
     user.save()
     assert SubscriptionService.membership_status(user).state == 'active'
-
-
-def test_the_grace_branch_no_longer_crashes_on_django5():
-    """update_user_subscription's canceled-with-time-left branch used django.utils.timezone.utc,
-    removed in Django 5.0 -- it raised AttributeError every time it actually ran. The call now
-    completes and keeps premium."""
-    user = _stripe_user()
-    future_ts = int((timezone.now() + timedelta(days=20)).timestamp())
-    with _with_subs(_fake_sub(status='canceled', current_period_end=future_ts)):
-        assert SubscriptionService.update_user_subscription(user) is True
 
 
 # ---------------------------------------------------------------------------- tenure ----
@@ -413,6 +407,8 @@ def test_a_grace_member_sees_grace_not_no_membership(client):
     """The headline: a cancelled-but-still-paid Stripe member is a MEMBER on this page."""
     user = _stripe_user()
     ProfileFactory(user=user)
+    user.stripe_access_until = timezone.now() + timedelta(days=20)
+    user.save()
     future_ts = int((timezone.now() + timedelta(days=20)).timestamp())
     response = _page(client, user, _fake_sub(status='canceled', current_period_end=future_ts))
     body = response.content.decode()

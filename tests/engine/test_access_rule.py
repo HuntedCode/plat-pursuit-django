@@ -27,8 +27,9 @@ def iso(when):
     return when.strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def line(end, amount=400):
-    return {'amount': amount, 'period': {'end': int(end.timestamp())}}
+def line(end, amount=400, start=None):
+    period = {'end': int(end.timestamp())}
+    return {'amount': amount, 'period': period | ({'start': int(start.timestamp())} if start else {})}
 
 
 def invoice(*lines, has_more=False):
@@ -64,6 +65,23 @@ def test_the_latest_paid_period_wins_whatever_the_order():
 def test_a_credit_for_time_given_back_covers_nothing():
     """A plan change puts a negative line on the invoice for the unused rest of the old plan."""
     assert stripe_paid_through([invoice(line(days(300), amount=-3000), line(days(20)))]) == days(20)
+
+
+@pytest.mark.parametrize('lines, expected', [
+    # a year, changed to monthly after 60 days: the rest of the year was given back
+    ([line(days(305), start=days(-60)), line(days(305), -3000, days(0)), line(days(30), start=days(0))], 30),
+    # the same, and then the monthly plan is not paid any more
+    ([line(days(305), start=days(-60)), line(days(305), -3000, days(-5))], -5),
+    # a higher tier halfway through the month: the new line covers the very time that was given back
+    ([line(days(15), start=days(-15)), line(days(15), -200, days(0)), line(days(15), 400, days(0))], 15),
+    # a credit for another period says nothing about this one
+    ([line(days(20), start=days(-10)), line(days(5), -200, days(-12))], 20),
+    # without its start a credit cannot be placed, and access is kept
+    ([line(days(20), start=days(-10)), line(days(20), -200)], 20),
+])
+def test_paid_time_ends_where_a_credit_for_it_begins(lines, expected):
+    assert stripe_paid_through([invoice(one) for one in lines]) == days(expected)
+    assert stripe_paid_through([invoice(*reversed(lines))]) == days(expected)
 
 
 def test_a_line_list_that_was_cut_short_gives_no_date():

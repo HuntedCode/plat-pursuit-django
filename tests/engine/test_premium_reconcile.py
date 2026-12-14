@@ -14,10 +14,10 @@ import pytest
 from django.utils import timezone
 
 from users.models import SubscriptionPeriod
-from users.services.subscription_service import SubscriptionService
+from users.services.subscription_service import Ending, SubscriptionService
 from tests.factories import ProfileFactory
 
-pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now')]
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now', 'ending_rule_settled')]
 
 
 def _subscriber(tier='patron'):
@@ -43,7 +43,7 @@ def test_deactivation_clears_the_denorm_and_closes_the_period():
     user, profile = _subscriber()
     SubscriptionService.activate_subscription(user, 'patron', 'stripe')
 
-    SubscriptionService.deactivate_subscription(user, 'stripe')
+    SubscriptionService.deactivate_subscription(user, 'stripe', ending=Ending('sub_a', timezone.now(), 'stopped'))
 
     profile.refresh_from_db()
     user.refresh_from_db()
@@ -54,7 +54,7 @@ def test_deactivation_clears_the_denorm_and_closes_the_period():
 
 
 def test_payment_recovery_reopens_the_recent_period_rather_than_minting_a_new_one():
-    """The 14-day reopen keeps milestone tenure honest across Stripe's retry window: a failed
+    """Their membership never ended, only the period was paused across Stripe's retry window: a failed
     payment that recovers should read as one continuous period, not two fragments."""
     user, profile = _subscriber()
     SubscriptionService.activate_subscription(user, 'patron', 'stripe')

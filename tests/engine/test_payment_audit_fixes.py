@@ -5,17 +5,21 @@ classes: the storefront POST trusting the placeholder flag in live mode (accepti
 GET refused to render), and both webhooks re-running side effects on provider redeliveries.
 The redeliveries are covered in `test_payment_events.py`.
 """
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 import pytest
 from django.db import IntegrityError
 from django.urls import reverse
+from django.utils import timezone
+from djstripe.models import Customer, Subscription
 
 from users.models import SubscriptionPeriod
+from users.services.access_rule import END, Verdict
+from users.services.stripe_evidence import StripeStanding
 from users.services.subscription_service import SubscriptionService
 from tests.factories import ProfileFactory, UserFactory
 
-pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now')]
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now', 'ending_rule_settled')]
 
 
 def _subscriber(tier='patron', provider='stripe'):
@@ -116,15 +120,11 @@ def test_a_stale_stripe_event_cannot_end_a_paypal_subscribers_premium():
     user.stripe_customer_id = 'cus_long_dead'
     user.save(update_fields=['paypal_subscription_id', 'stripe_customer_id'])
 
-    with patch('users.services.subscription_service.Subscription') as sub_model:
-        sub_model.objects.filter.return_value.exists.return_value = False
-        sub_model.objects.filter.return_value.first.return_value = None
-        result = SubscriptionService.update_user_subscription(
-            user, 'customer.subscription.deleted')
+    over = StripeStanding(Verdict(END, 'paid_time_over', timezone.now()), {'id': 'sub_dead', 'status': 'canceled'})
+    SubscriptionService.update_user_subscription(user, 'customer.subscription.deleted', over)
 
     user.refresh_from_db()
     profile.refresh_from_db()
-    assert result is True
     assert user.premium_tier == 'patron', 'the stale Stripe event ended a PayPal subscription'
     assert profile.user_is_premium is True
     assert SubscriptionPeriod.objects.filter(user=user, ended_at__isnull=True).exists()
@@ -137,16 +137,13 @@ def test_a_trialing_subscription_activates_instead_of_falling_off_the_cliff():
     user, profile = _subscriber(tier=None)
     user.stripe_customer_id = 'cus_trial'
     user.save(update_fields=['stripe_customer_id'])
-    trial_sub = MagicMock()
-    trial_sub.stripe_data = {'status': 'trialing',
-                             'plan': {'product': 'prod_ThqljWr4cvnFFF', 'id': 'price_x'}}
+    Subscription.objects.create(
+        id='sub_trial', customer=Customer.objects.create(id='cus_trial'),
+        stripe_data={'status': 'trialing', 'plan': {'product': 'prod_ThqljWr4cvnFFF', 'id': 'price_x'}})
 
-    with patch('users.services.subscription_service.Subscription') as sub_model:
-        sub_model.objects.filter.return_value.first.return_value = trial_sub
-        result = SubscriptionService.update_user_subscription(user, 'customer.subscription.updated')
+    SubscriptionService.update_user_subscription(user, 'customer.subscription.updated')
 
     user.refresh_from_db()
-    assert result is True
     assert user.premium_tier == 'premium_monthly', 'the trialing subscriber was not activated'
 
 
@@ -160,16 +157,13 @@ def test_an_unknown_product_falls_back_to_the_ladder_price_map():
     user.stripe_customer_id = 'cus_ladder'
     user.save(update_fields=['stripe_customer_id'])
     price_id = STRIPE_LADDER_PRICES['test']['patron']['monthly']
-    sub = MagicMock()
-    sub.stripe_data = {'status': 'active',
-                       'plan': {'product': 'prod_NOT_IN_ANY_MAP', 'id': price_id}}
+    Subscription.objects.create(
+        id='sub_ladder', customer=Customer.objects.create(id='cus_ladder'),
+        stripe_data={'status': 'active', 'plan': {'product': 'prod_NOT_IN_ANY_MAP', 'id': price_id}})
 
-    with patch('users.services.subscription_service.Subscription') as sub_model:
-        sub_model.objects.filter.return_value.first.return_value = sub
-        result = SubscriptionService.update_user_subscription(user, 'customer.subscription.created')
+    SubscriptionService.update_user_subscription(user, 'customer.subscription.created')
 
     user.refresh_from_db()
-    assert result is True
     assert user.premium_tier == 'patron', 'the ladder price did not rescue the unknown product'
 
 
