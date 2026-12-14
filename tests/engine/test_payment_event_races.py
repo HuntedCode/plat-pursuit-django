@@ -149,8 +149,26 @@ def test_an_ending_and_a_new_membership_at_once_leave_the_new_membership(paypal,
     assert not PaymentEvent.objects.filter(completed_at=None).exists()
 
 
-def test_a_change_by_staff_waits_for_an_event_and_does_not_work_from_the_old_state(paypal, hold):
+def test_an_older_subscription_does_not_replace_one_that_starts_at_the_same_moment(paypal, hold):
+    """PayPal was asked about the older one while they had no membership yet, and by that it may give access."""
     user = ProfileFactory().user
+    paypal['I-OLD'], paypal['I-NEW'] = ('ACTIVE', 1), ('ACTIVE', 10)
+
+    assert at_once(hold, event(user, 'ACTIVATED', 'I-NEW', 'evt-new', 'patron'),
+                   event(user, 'ACTIVATED', 'I-OLD', 'evt-old')) == (True, True)
+
+    assert membership(user) == ('patron', 'I-NEW')
+    assert PaymentEvent.objects.get(event_id='evt-old').unlinked_subscription_id == 'I-OLD'
+
+
+def test_a_change_by_staff_waits_for_an_event_and_does_not_work_from_the_old_state(paypal, hold, monkeypatch):
+    """From the old state they had no tier, so nobody would take the Discord role away again."""
+    taken_away = []
+    monkeypatch.setattr('users.services.subscription_service.notify_bot_role_earned', lambda profile, role: None)
+    monkeypatch.setattr('trophies.services.discord_roles.notify_bot_role_removed',
+                        lambda profile, role: taken_away.append(role))
+    monkeypatch.setattr(SubscriptionService, '_discord_role_for_tier', staticmethod(lambda tier: tier))
+    user = ProfileFactory(is_discord_verified=True, discord_id=1).user
     paypal['I-A'] = ('ACTIVE', 1)
     as_read_before = type(user).objects.get(pk=user.pk)
     held, release = hold(event(user, 'ACTIVATED', 'I-A', 'evt-1'))
@@ -164,6 +182,7 @@ def test_a_change_by_staff_waits_for_an_event_and_does_not_work_from_the_old_sta
 
     assert membership(user) == (None, None)
     assert not SubscriptionPeriod.objects.filter(user=user, ended_at=None).exists()
+    assert taken_away == ['backer']
 
 
 def test_a_worker_killed_after_saving_but_before_answering_has_lost_nothing(paypal):
