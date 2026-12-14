@@ -209,3 +209,11 @@ def test_an_email_that_fails_after_saving_does_not_fail_the_event(paypal):
     with patch.object(SubscriptionService, '_send_subscription_welcome_email', side_effect=RuntimeError):
         assert process(event(user, 'ACTIVATED', 'I-A', 'evt-1')) is True
     assert membership(user) == ('backer', 'I-A')
+
+
+def test_one_message_that_fails_does_not_stop_the_next(paypal):
+    user = ProfileFactory().user
+    paypal['I-A'] = ('ACTIVE', 1)
+    with patch('users.services.subscription_service.send_subscription_notification', side_effect=RuntimeError):
+        assert process(event(user, 'ACTIVATED', 'I-A', 'evt-1')) is True
+    assert EmailLog.objects.filter(user=user, email_type='subscription_welcome').exists()
