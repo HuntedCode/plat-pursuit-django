@@ -422,6 +422,9 @@ the member is linked instead, and they are not told that anything ended.
 - When a PayPal membership ends, Stripe is asked as well. A live or still paid Stripe subscription under the customer id we
   have is linked. One we cannot link by ourselves gives a 503, and access stays until somebody has looked.
 - Only subscriptions that lost their link since `PaymentEvent` exists are known this way.
+- A stopped PayPal one whose last payment came after the stop is not linked, because that payment may settle an old debt.
+  If nothing else covers the member, the ending gets a 503 and waits for staff. Access stays, and both events stay in
+  the report.
 - An ignored activation is logged as an error, because PayPal may be charging twice. Nothing is cancelled for them.
 
 ### People Are Told After the Commit

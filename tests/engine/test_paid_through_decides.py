@@ -813,6 +813,31 @@ def test_cancelling_does_not_settle_a_payment_that_staff_have_to_look_at(paypal)
     assert open_reason('evt-cancelled') == open_reason('evt-pay') == 'a payment for a subscription that PayPal has stopped'
 
 
+def test_a_stop_that_was_never_settled_does_not_take_a_later_payment_for_paid_time(paypal):
+    """PayPal could not be read when the stop came in, so there is no date yet to compare that payment with."""
+    paypal.start('evt-0')
+    paypal.error = requests.ConnectionError()
+    assert paypal.stop('suspended', paid_days_ago=10) == 503
+    paypal.error, paypal.paid = None, timezone.now()
+
+    paypal.status = 'cancelled'
+    assert paypal.send('BILLING.SUBSCRIPTION.CANCELLED', 'evt-cancelled') == 503
+
+    assert paypal.membership() == ('backer', 'paypal', True) and date_shown(paypal.user) is None
+    assert open_reason('evt-cancelled') == 'a payment for a subscription that PayPal has stopped'
+
+
+def test_cancelling_after_a_renewed_subscription_shows_the_paid_time(paypal):
+    """Suspended once, and going on since. That old stop says nothing about the payments after it."""
+    paypal.start('evt-0')
+    paypal.stop('suspended', paid_days_ago=10)
+    paypal.status, paypal.paid = 'active', timezone.now()
+    assert pay(paypal) == 200 and date_shown(paypal.user) is None
+    paypal.status = 'cancelled'
+    assert paypal.send('BILLING.SUBSCRIPTION.CANCELLED', 'evt-cancelled') == 200
+    assert days_left(paypal.user) >= 27
+
+
 def test_cancelling_after_a_suspension_changes_nothing(paypal):
     paypal.start('evt-0')
     paypal.stop('suspended', paid_days_ago=10)
@@ -924,6 +949,33 @@ def test_paid_time_at_paypal_takes_over_when_stripe_ends(paypal, via_stripe, sta
     assert paypal.membership() == ('backer', 'paypal', True)
     assert paypal.user.paypal_subscription_id == 'I-A' and paypal.user.paypal_cancel_at
     assert told(paypal.user) == [] and not MembershipEnding.objects.exists()
+
+
+@pytest.mark.parametrize('heard', ['both', 'only the stop', 'only the payment'])
+def test_a_debt_paid_at_paypal_does_not_take_over_when_stripe_ends(paypal, via_stripe, heard):
+    """It came after the stop, so nobody knows what it was for. The ending waits, and staff see why."""
+    both_of_one_member(paypal, via_stripe)
+    if heard != 'only the payment':
+        assert paypal.stop('suspended', paid_days_ago=40, event_id='evt-stop') == 200
+    paypal.status, paypal.paid = 'suspended', timezone.now()
+    if heard != 'only the stop':
+        assert pay(paypal) == 503
+
+    assert via_stripe.stop('canceled', paid_days_ago=40) == 503
+    assert pay(paypal) == 503, 'PayPal sends it again'
+
+    assert paypal.membership() == ('backer', 'stripe', True)
+    assert paypal.user.paypal_subscription_id is None
+    assert open_reason('evt-end') == open_reason('evt-pay') == 'a payment for a subscription that PayPal has stopped'
+    assert told(paypal.user) == [] and not MembershipEnding.objects.exists()
+
+
+@pytest.mark.parametrize('paid_days_ago, outcome', [(5, ('backer', 'paypal', True)), (40, (None, None, False))])
+def test_paid_time_from_before_the_stop_takes_over_and_nothing_older(paypal, via_stripe, paid_days_ago, outcome):
+    both_of_one_member(paypal, via_stripe)
+    assert paypal.stop('suspended', paid_days_ago=paid_days_ago, event_id='evt-stop') == 200
+    assert via_stripe.stop('canceled', paid_days_ago=40) == 200
+    assert paypal.membership() == outcome
 
 
 @pytest.mark.parametrize('stripe_status, customer, paid, outcome', [

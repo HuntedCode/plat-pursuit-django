@@ -369,7 +369,8 @@ class PayPalService:
         expired = event_type == 'BILLING.SUBSCRIPTION.EXPIRED' and verdict.until <= now + PAYPAL_RENEWAL_MARGIN
         if verdict.answer == KEEP and not expired:
             shown = user.paypal_cancel_at
-            if shown and verdict.until > shown + PAYPAL_RENEWAL_MARGIN:
+            if (shown and verdict.until > shown + PAYPAL_RENEWAL_MARGIN) or PayPalService._is_unclear(
+                    subscription_id, subscription, completed_at=None):
                 raise Unsettled(PAID_AFTER_THE_STOP)   # cancelling does not make clear what that payment was for
             return Facts(cancel_at=verdict.until)
         paid_at = moment(subscription['billing_info']['last_payment']['time'])
@@ -462,6 +463,19 @@ class PayPalService:
         return given is not None and (paid is None or paid <= given + timedelta(days=1))
 
     @staticmethod
+    def _is_unclear(subscription_id: str, subscription: dict, **stops) -> bool:
+        """Whether staff have to look at the last payment, because it came after PayPal had stopped.
+
+        `stops` says which earlier stops count. For the linked subscription only those still open: one that was
+        handled left a date, or was followed by a new start.
+        """
+        from users.models import PaymentEvent
+        events = PaymentEvent.objects.filter(provider='paypal', subscription_id=subscription_id)
+        paid = moment(subscription['billing_info']['last_payment']['time'])
+        return (events.filter(event_type__in=STOPS, received_at__lt=paid, **stops).exists()
+                or events.filter(event_type=PAID, completed_at=None, last_error=PAID_AFTER_THE_STOP).exists())
+
+    @staticmethod
     def _paid_time_left(subscription: dict) -> Optional[datetime]:
         """When the paid time of a stopped subscription ends, or None when it is already over."""
         verdict = judge_paypal(subscription, timezone.now())
@@ -518,11 +532,14 @@ class PayPalService:
 
         Asked just before a membership ends. Somebody can hold two subscriptions, and only one can be linked.
         Reads PayPal, so it has to be called before anything is locked.
+
+        A stopped one whose last payment came after the stop proves nothing. Linking it would also close the open
+        payment event, so nobody would look at it any more. The ending waits for staff instead, and access stays.
         """
         from users.models import PaymentEvent
         unlinked = PaymentEvent.objects.filter(user=user).exclude(
             unlinked_subscription_id__in=['', besides]).values_list('unlinked_subscription_id', flat=True)
-        found, unknown_plan = [], False
+        found, unclear = [], ''
         for subscription_id in set(unlinked):
             subscription = PayPalService._read_now(subscription_id) or {}
             status = subscription.get('status')
@@ -531,13 +548,16 @@ class PayPalService:
                 cancel_at = PayPalService._paid_time_left(subscription)
             if status != 'ACTIVE' and not cancel_at:
                 continue
+            if cancel_at and PayPalService._is_unclear(subscription_id, subscription):
+                unclear = PAID_AFTER_THE_STOP
+                continue
             tier = PayPalService.get_tier_from_plan_id(subscription.get('plan_id'))
             if not tier:
-                unknown_plan = True
+                unclear = 'another subscription of this member has a plan we do not know'
                 continue
             found.append(Replacement(subscription_id, tier, cancel_at))
-        if unknown_plan and not found:
-            raise Unsettled('another subscription of this member has a plan we do not know')
+        if unclear and not found:
+            raise Unsettled(unclear)
         # One that goes on (no end date) before one that was cancelled, and then the one that lasts longest.
         return max(found, default=None, key=lambda one: (one.cancel_at is None, one.cancel_at or timezone.now()))
 
