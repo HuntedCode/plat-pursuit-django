@@ -98,9 +98,9 @@ A DB partial unique constraint prevents duplicate open periods. Total subscripti
 1. Stripe `invoice.payment_failed` webhook fires
 2. `handle_payment_failed(user, invoice_data)` extracts `attempt_count` and `next_payment_attempt`
 3. In-app notification sent on every attempt (includes next retry timestamp for dashboard)
-4. Email sent only on first failure and final warning (when `next_payment_attempt` is None). No final warning when a gift remains or Stripe no longer pays for the membership
+4. Email sent only on first failure and final warning (when `next_payment_attempt` is None). No final warning when a gift remains, and no message at all once Stripe has stopped trying
 5. For `past_due` status: premium features stay active, but `SubscriptionPeriod` is closed to stop milestone time accumulation
-6. If Stripe exhausts retries (`unpaid` or `canceled`): the membership ends, because the paid time is over
+6. If Stripe exhausts retries (`unpaid` or `canceled`): the membership ends if the paid time is over, which it is after a failed renewal
 
 ### 3D Secure / Payment Action Required
 

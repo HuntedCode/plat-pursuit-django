@@ -22,7 +22,7 @@ from djstripe.models import Event as StripeMirrorEvent, Subscription
 from users.models import CustomUser, PaymentEvent
 from users.services.access_rule import END, STRIPE_LIVE
 from users.services.paypal_service import ACTIVATED, PAID, Facts, PayPalService
-from users.services.stripe_evidence import StripeStanding, stripe_standing
+from users.services.stripe_evidence import StripeStanding, still_collecting, stripe_standing
 from users.services.subscription_service import (
     MEMBERSHIP_FIELDS, STRIPE_STARTS, Replacement, SubscriptionService, Unsettled, decides_membership,
 )
@@ -42,6 +42,7 @@ class StripeFacts(NamedTuple):
     goes_on: bool                               # our copy has a live subscription for this customer
     standing: Optional[StripeStanding] = None   # asked for only when it has none: what was paid for
     replacement: Optional[Replacement] = None   # looked for only when the paid time is over
+    collecting: bool = False                    # asked for only when a member's payment failed
 
 
 class StripeEvent:
@@ -84,6 +85,10 @@ class StripeEvent:
     def prepare(self, member: Optional[CustomUser]) -> StripeFacts:
         self.refresh()
         goes_on = self._goes_on()
+        if self.type == 'invoice.payment_failed':
+            return StripeFacts(goes_on, collecting=bool(
+                member is not None and member.premium_tier and member.subscription_provider == 'stripe'
+                and still_collecting(self.resource['customer'], self.subscription_id)))
         if goes_on or member is None or member.subscription_provider == 'paypal' or not decides_membership(self.type):
             return StripeFacts(goes_on)
         standing = stripe_standing(member)
@@ -96,7 +101,7 @@ class StripeEvent:
             from fundraiser.services.donation_service import DonationService
             return DonationService.handle_stripe_payment_completed(self.resource)
         handled = SubscriptionService.handle_webhook_event(
-            self.type, self.resource, facts.standing, facts.replacement)
+            self.type, self.resource, facts.standing, facts.replacement, facts.collecting)
         if self._goes_on() != facts.goes_on:
             # Another event refreshed the copy, and the change may already rest on that. If the membership ended by
             # it, nobody has looked for a replacement. Compared last, and raising undoes the change.

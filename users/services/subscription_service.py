@@ -16,7 +16,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.conf import settings
 from django.db import IntegrityError, transaction
-from django.db.models import F, Value
+from django.db.models import F, Q, Value
 from django.db.models.functions import Greatest
 from djstripe.models import Subscription, Customer, Price
 from users.constants import (
@@ -351,10 +351,20 @@ class SubscriptionService:
         return min(timezone.now(), max(paid_through, TENURE_RULE_FROM))
 
     @staticmethod
+    def _saved_end(user) -> Optional[datetime]:
+        """The end of the paid time that we saved when the provider stopped, or None while it goes on."""
+        return user.paypal_cancel_at if user.subscription_provider == 'paypal' else user.stripe_access_until
+
+    @staticmethod
     def _close_periods(user, ended_at: datetime = None) -> None:
+        """Close what is open. A failed payment can have closed the latest one already, on the day we heard of it.
+        That is later than the end of the paid time, so it is brought back to it."""
         from users.models import SubscriptionPeriod
-        SubscriptionPeriod.objects.filter(user=user, ended_at__isnull=True).update(
-            ended_at=Greatest(F('started_at'), Value(ended_at or timezone.now())))
+        ended_at = ended_at or timezone.now()
+        theirs = SubscriptionPeriod.objects.filter(user=user)
+        latest = theirs.order_by('-started_at', '-pk').values_list('pk', flat=True).first()
+        theirs.filter(Q(ended_at__isnull=True) | Q(pk=latest, ended_at__gt=ended_at)).update(
+            ended_at=Greatest(F('started_at'), Value(ended_at)))
 
     @staticmethod
     @transaction.atomic
@@ -394,7 +404,7 @@ class SubscriptionService:
             logger.warning(f"User {user.pk} held premium with no provider; kept it as a gift before activating")
 
         never_ended = bool(user.premium_tier) and user.subscription_provider == provider
-        lapsed_at = user.paypal_cancel_at if user.subscription_provider == 'paypal' else user.stripe_access_until
+        lapsed_at = SubscriptionService._saved_end(user)
         if lapsed_at and lapsed_at < timezone.now():
             # Nothing ended it when the paid time ran out. What starts now is a new membership, and the time in
             # between was not paid for.
@@ -507,6 +517,9 @@ class SubscriptionService:
         # Only somebody who HAS premium can return to a gift. With none, a mark left behind grants nothing.
         gifted_tier = (original_tier and user.gifted_tier) or None
         ended_subscription = ending.subscription_id if ending else user.paypal_subscription_id or ''
+        paid_through = ending.paid_through if ending else SubscriptionService._saved_end(user)
+        if paid_through and by_staff and paid_through > timezone.now():
+            paid_through = None   # staff end it before the paid time is over
 
         user.premium_tier = gifted_tier
         user.subscription_provider = None
@@ -518,7 +531,7 @@ class SubscriptionService:
             update_fields += ['paypal_subscription_id', 'paypal_cancel_at']
 
         user.save(update_fields=update_fields)
-        tenure_until = SubscriptionService._tenure_end(ending.paid_through) if ending else None
+        tenure_until = SubscriptionService._tenure_end(paid_through) if paid_through else None
         # The truth-writer, not an unconditional flip. (A post_save signal on Profile handles
         # cascading side effects of a real premium transition, e.g. deactivating premium-only
         # showcases.)
@@ -543,14 +556,13 @@ class SubscriptionService:
         if not original_tier:
             return
         farewell = MembershipEnding.NOT_NEEDED if by_staff or gifted_tier else MembershipEnding.DUE
-        details = dict(user=user, tier=original_tier, event_type=event_type or '', farewell=farewell)
-        if by_staff:
-            MembershipEnding.objects.create(provider=provider, subscription_id=ended_subscription,
-                                            evidence='ended by staff', **details)
+        details = dict(user=user, tier=original_tier, event_type=event_type or '', farewell=farewell,
+                       evidence=ending.evidence[:200] if ending else 'ended by staff')
+        episode = dict(provider=provider, subscription_id=ended_subscription, paid_through=paid_through)
+        if paid_through is None:
+            MembershipEnding.objects.create(**episode, **details)   # only staff, and there is no date to tell by
             return
-        record, is_new = MembershipEnding.objects.get_or_create(
-            provider=provider, subscription_id=ended_subscription, paid_through=ending.paid_through,
-            defaults=dict(evidence=ending.evidence[:200], **details))
+        record, is_new = MembershipEnding.objects.get_or_create(**episode, defaults=details)
         if is_new and farewell == MembershipEnding.DUE:
             after_commit(lambda: SubscriptionService.say_farewell(record))
             after_commit(lambda: SubscriptionService._send_ended_notification(user, original_tier))
@@ -588,13 +600,11 @@ class SubscriptionService:
             logger.exception(f"Failed to create cancellation notification for {user.email}")
 
     @staticmethod
-    @transaction.atomic
     def keep_until(user, provider: str, until: datetime) -> None:
         """The subscription has stopped, and there is paid time left. Access stays, and the page shows the date.
 
-        Nothing here ends it on that date.
+        Nothing here ends it on that date. The caller has locked the member.
         """
-        SubscriptionService.lock_member(user)
         field = 'paypal_cancel_at' if provider == 'paypal' else 'stripe_access_until'
         setattr(user, field, until)
         user.save(update_fields=[field])
@@ -697,6 +707,10 @@ class SubscriptionService:
         from users.models import SubscriptionPeriod
 
         now = timezone.now()
+        saved_end = SubscriptionService._saved_end(user)
+        # Nothing ends a membership on its date, but what comes after it was not paid for, so it does not count.
+        lapsed = saved_end is not None and SETTLED_BY_STAFF_BEFORE <= saved_end < now
+        open_until = SubscriptionService._tenure_end(saved_end) if lapsed else now
         member_since = None
         current_started = None
         total_days = 0
@@ -704,7 +718,7 @@ class SubscriptionService:
                 'started_at', 'ended_at'):
             if not started:
                 continue
-            total_days += max(((ended or now) - started).days, 0)
+            total_days += max(((ended or open_until) - started).days, 0)
             if member_since is None or started < member_since:
                 member_since = started
             if ended is None:
@@ -1173,14 +1187,14 @@ class SubscriptionService:
         attempt_count = invoice_data.get('attempt_count', 1)
         next_attempt = invoice_data.get('next_payment_attempt')
         is_first = (attempt_count == 1)
-        is_final = (next_attempt is None and attempt_count > 1)
+        is_final = next_attempt is None
 
         logger.info(
             f"Payment failed for {user.email}: attempt {attempt_count}, "
             f"next_attempt={'none' if next_attempt is None else 'scheduled'}"
         )
-        if is_final and (user.gifted_tier or not user.premium_tier or user.subscription_provider != 'stripe'):
-            logger.info(f"No final warning for user {user.pk}: this payment does not put their access at risk")
+        if is_final and user.gifted_tier:
+            logger.info(f"No final warning for user {user.pk}: they keep the premium they were given")
             return
 
         # In-app notification on every attempt (includes next retry timestamp for dashboard)
@@ -1460,7 +1474,7 @@ class SubscriptionService:
 
     @staticmethod
     def handle_webhook_event(event_type: str, event_data: dict, standing=None,
-                             replacement: Optional[Replacement] = None) -> bool:
+                             replacement: Optional[Replacement] = None, collecting: bool = False) -> bool:
         """
         Process Stripe webhook events.
 
@@ -1468,7 +1482,7 @@ class SubscriptionService:
         - checkout.session.completed
         - customer.subscription.* (every kind)
         - invoice.paid (gives or confirms access, never ends it, and sends nothing)
-        - invoice.payment_failed
+        - invoice.payment_failed (says so, if the member's access depends on it and Stripe has not given up)
         - invoice.payment_action_required
 
         Errors are the caller's: the webhook has to know that an event was not handled. Nothing here calls Stripe
@@ -1479,6 +1493,7 @@ class SubscriptionService:
             event_data: Event data from Stripe
             standing: What Stripe says was paid for, if nothing in our copy is live
             replacement: A PayPal subscription that takes over if this event ends the membership
+            collecting: Whether Stripe still tries to collect the payment that failed, for a member of ours
 
         Returns:
             bool: False when there was nothing to do, because it is another kind of event or names no member
@@ -1509,7 +1524,9 @@ class SubscriptionService:
         if decides_membership(event_type):
             SubscriptionService.update_user_subscription(user, event_type, standing, replacement)
             logger.info(f"Updated subscription for user {user.email} from webhook {event_type}")
-        if event_type in notices:
+        if event_type == 'invoice.payment_failed' and not collecting:
+            logger.info(f"No message to user {user.pk} about a failed payment: nobody is collecting it any more")
+        elif event_type in notices:
             after_commit(lambda: notices[event_type](user, event_data))
         return True
 

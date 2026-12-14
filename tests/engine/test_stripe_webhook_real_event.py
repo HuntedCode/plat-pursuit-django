@@ -100,7 +100,9 @@ def test_a_redelivered_event_is_not_handled_twice(client, handled):
 def test_a_failed_payment_runs_our_real_handler(client, stripe_offline, monkeypatch):
     """The whole subscription path, unstubbed down to the outgoing notification and email:
     handle_webhook_event finds the user and handle_payment_failed reads the invoice's fields."""
-    user = UserFactory(stripe_customer_id='cus_test_failed')
+    user = UserFactory(stripe_customer_id='cus_test_failed', premium_tier='backer', subscription_provider='stripe')
+    monkeypatch.setattr('users.services.stripe_evidence.stripe_list',
+                        lambda *args, **kwargs: [{'id': 'sub_test_failed', 'status': 'past_due'}])
     sent = []
     monkeypatch.setattr(SubscriptionService, '_send_payment_failed_notification',
                         staticmethod(lambda *args, **kwargs: sent.append(('notification', args, kwargs))))
@@ -109,6 +111,7 @@ def test_a_failed_payment_runs_our_real_handler(client, stripe_offline, monkeypa
     invoice = {
         'id': 'in_test_1', 'object': 'invoice', 'customer': 'cus_test_failed',
         'attempt_count': 1, 'next_payment_attempt': 1792500000,
+        'parent': {'subscription_details': {'subscription': 'sub_test_failed'}},
     }
 
     response = _deliver(client, _event('evt_test_real_4', event_type='invoice.payment_failed', obj=invoice))

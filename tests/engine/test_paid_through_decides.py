@@ -107,6 +107,7 @@ def test_access_ends_once_with_a_record_and_one_email(stopping):
 
     assert member.membership() == (None, None, False)
     assert member.user.paypal_subscription_id is None and date_shown(member.user) is None
+    assert member.user.paypal_cancel_at is None and member.user.stripe_access_until is None
     ending = MembershipEnding.objects.get()
     assert (ending.user, ending.provider, ending.tier, ending.farewell) == (member.user, member.name, 'backer', 'sent')
     assert ending.subscription_id == ('I-A' if member.name == 'paypal' else 'sub_a')
@@ -167,6 +168,19 @@ def test_the_same_ending_again_takes_access_away_without_a_second_email(ended_by
 
     assert member.membership() == (None, None, False)
     assert MembershipEnding.objects.count() == 1 and len(told(member.user)) == 1
+
+
+def test_nobody_is_told_before_the_ending_is_saved(ended_by):
+    """Whatever still goes wrong after the ending was worked out undoes it, so nothing may have been sent yet."""
+    member, status = ended_by
+    mail.outbox.clear()
+    with patch('users.services.payment_events._unlinked_by', side_effect=RuntimeError):
+        assert member.stop(status, paid_days_ago=40) == 503
+    assert member.membership() == ('backer', member.name, True)
+    assert mail.outbox == [] and not Notification.objects.exists() and not MembershipEnding.objects.exists()
+
+    assert member.stop(status, paid_days_ago=40) == 200
+    assert len(mail.outbox) == 1
 
 
 def test_a_gift_remains_and_nobody_is_told_they_lost_anything(stopping):
@@ -251,9 +265,7 @@ def test_a_gap_that_nobody_paid_for_earns_no_tenure(ended_by):
     member, status = ended_by
     member.stop(status, paid_days_ago=10)
     SubscriptionPeriod.objects.update(started_at=timezone.now() - timedelta(days=100))
-    lapsed = timezone.now() - timedelta(days=25)
-    CustomUser.objects.filter(pk=member.user.pk).update(
-        **{'paypal_cancel_at' if member.name == 'paypal' else 'stripe_access_until': lapsed})
+    lapsed = lapse(member, days_ago=25)
 
     member.status = 'active'
     member.start('evt-again')
@@ -261,6 +273,85 @@ def test_a_gap_that_nobody_paid_for_earns_no_tenure(ended_by):
     old, new = SubscriptionPeriod.objects.order_by('started_at')
     assert old.ended_at == lapsed and new.ended_at is None
     assert timezone.now() - new.started_at < timedelta(minutes=5)
+
+
+def lapse(member, days_ago):
+    """The date we saved has passed, and nothing ended the membership."""
+    date = timezone.now() - timedelta(days=days_ago)
+    CustomUser.objects.filter(pk=member.user.pk).update(
+        **{'paypal_cancel_at' if member.name == 'paypal' else 'stripe_access_until': date})
+    member.user.refresh_from_db()
+    return date
+
+
+def test_time_after_the_saved_date_does_not_count_and_staff_end_it_there(ended_by):
+    member, status = ended_by
+    member.stop(status, paid_days_ago=10)
+    SubscriptionPeriod.objects.update(started_at=timezone.now() - timedelta(days=100))
+    assert SubscriptionService.premium_tenure(member.user)['total_days'] == 100, 'the paid time is still running'
+
+    lapsed = lapse(member, days_ago=25)
+    assert SubscriptionService.premium_tenure(member.user)['total_days'] in (74, 75)
+
+    SubscriptionService.deactivate_subscription(member.user, member.name, 'admin_manual')
+    ending = MembershipEnding.objects.get()
+    assert SubscriptionPeriod.objects.get().ended_at == ending.paid_through == lapsed
+    assert (ending.farewell, ending.evidence) == ('not_needed', 'ended by staff')
+    assert SubscriptionService.premium_tenure(member.user)['total_days'] in (74, 75)
+
+
+def test_staff_can_end_one_before_the_paid_time_is_over(ended_by):
+    member, status = ended_by
+    member.stop(status, paid_days_ago=10)
+    member.user.refresh_from_db()
+    SubscriptionService.deactivate_subscription(member.user, member.name, 'admin_manual')
+    assert SubscriptionPeriod.objects.get().ended_at <= timezone.now()
+    assert MembershipEnding.objects.get().paid_through is None
+
+
+def test_tenure_of_a_membership_that_staff_settle_stays_as_it_is(ended_by, monkeypatch):
+    member, _ = ended_by
+    SubscriptionPeriod.objects.update(started_at=timezone.now() - timedelta(days=100))
+    lapse(member, days_ago=25)
+    monkeypatch.setattr('users.services.subscription_service.SETTLED_BY_STAFF_BEFORE', timezone.now())
+    assert SubscriptionService.premium_tenure(member.user)['total_days'] == 100
+
+
+def test_a_period_that_a_failed_payment_closed_late_ends_with_the_paid_time_too(via_stripe):
+    """We can hear about a failed payment days after the paid time ran out. Only the latest period is corrected."""
+    via_stripe.start('evt-0')
+    now = timezone.now()
+    earlier = SubscriptionPeriod.objects.create(user=via_stripe.user, provider='stripe', started_at=now - timedelta(days=200),
+                                                ended_at=now - timedelta(days=2))
+    SubscriptionPeriod.objects.filter(ended_at=None).update(started_at=now - timedelta(days=100))
+    via_stripe.status = 'past_due'
+    via_stripe.send('customer.subscription.updated', 'evt-due')
+
+    via_stripe.stop('canceled', paid_days_ago=40)
+
+    latest = SubscriptionPeriod.objects.exclude(pk=earlier.pk).get()
+    assert latest.ended_at == MembershipEnding.objects.get().paid_through
+    assert SubscriptionPeriod.objects.get(pk=earlier.pk).ended_at == earlier.ended_at
+
+
+def test_an_old_stripe_subscription_says_nothing_about_tenure_elsewhere(via_stripe):
+    """Their membership was at PayPal, and it is over. A late Stripe event ends nothing and changes no period."""
+    user, now = via_stripe.user, timezone.now()
+    period = SubscriptionPeriod.objects.create(
+        user=user, provider='paypal', started_at=now - timedelta(days=100), ended_at=now - timedelta(days=5))
+    assert via_stripe.stop('canceled', paid_days_ago=90) == 200
+    assert SubscriptionPeriod.objects.get().ended_at == period.ended_at
+
+
+def test_a_date_saved_meanwhile_is_not_overlooked(provider):
+    """`lock_member` reads it again, so a change that began with an older copy of the member still sees it."""
+    provider.start('evt-0')
+    provider.user.refresh_from_db()
+    older_copy = CustomUser.objects.get(pk=provider.user.pk)
+    SubscriptionPeriod.objects.update(started_at=timezone.now() - timedelta(days=100))
+    lapsed = lapse(provider, days_ago=25)
+    SubscriptionService.activate_subscription(older_copy, 'backer', provider.name)
+    assert SubscriptionPeriod.objects.order_by('started_at').first().ended_at == lapsed
 
 
 def test_a_failed_payment_pauses_tenure_and_a_recovery_continues_it(via_stripe):
@@ -526,26 +617,39 @@ def test_stripe_events_leave_a_paypal_member_alone(via_stripe):
     user = via_stripe.user
     user.refresh_from_db()
     SubscriptionService.activate_subscription(user, 'patron', 'paypal', paypal_subscription_id='I-A')
-    for n, event in enumerate(['invoice.paid', 'customer.subscription.deleted']):
-        via_stripe.status, via_stripe.paid = 'canceled', timezone.now()
-        assert via_stripe.send(event, f'evt-{n}') == 200
+    with patch('users.services.stripe_evidence.stripe_list', side_effect=AssertionError):      # nor is Stripe asked
+        for n, event in enumerate(['invoice.paid', 'customer.subscription.deleted']):
+            via_stripe.status, via_stripe.paid = 'canceled', timezone.now()
+            assert via_stripe.send(event, f'evt-{n}') == 200
     assert via_stripe.membership() == ('patron', 'paypal', True)
 
 
-@pytest.mark.parametrize('now, warned', [
-    ({}, True),
-    ({'gifted_tier': 'backer'}, False),                                    # the gift stays, whatever the payment does
-    ({'premium_tier': None, 'subscription_provider': None}, False),        # already over
-    ({'subscription_provider': 'paypal'}, False),                          # somebody else collects now
+RETRYING, GIVEN_UP = (1, 1792500000), (4, None)
+
+
+@pytest.mark.parametrize('attempt, status, now, message', [
+    (RETRYING, 'past_due', {}, 'payment_failed'),
+    (GIVEN_UP, 'past_due', {}, 'payment_failed_final'),
+    ((1, None), 'past_due', {}, 'payment_failed_final'),                         # no retry is planned, so none is promised
+    (RETRYING, 'past_due', {'gifted_tier': 'backer'}, 'payment_failed'),
+    (GIVEN_UP, 'past_due', {'gifted_tier': 'backer'}, None),                     # the gift stays, whatever happens
+    (RETRYING, 'canceled', {}, None),                                            # nobody is trying again
+    (GIVEN_UP, 'canceled', {}, None),                                            # the farewell follows
+    (RETRYING, 'past_due', {'premium_tier': None, 'subscription_provider': None}, None),    # already over
+    (RETRYING, 'past_due', {'subscription_provider': 'paypal'}, None),           # somebody else collects now
 ])
-def test_the_last_warning_goes_only_to_a_member_whose_access_is_at_risk(via_stripe, now, warned):
+def test_a_failed_payment_is_only_announced_while_it_matters(via_stripe, attempt, status, now, message):
+    """The emails say that access goes on and the payment is tried again, or that access is at risk."""
     via_stripe.start('evt-0')
     CustomUser.objects.filter(pk=via_stripe.user.pk).update(**now)
-    bill = {'id': 'in_1', 'object': 'invoice', 'customer': 'cus_a', 'next_payment_attempt': None, 'attempt_count': 4}
+    via_stripe.status = status
+    via_stripe.others = [({'id': 'sub_b', 'customer': 'cus_a', 'status': 'active'}, [])]     # not what this bill is for
+    bill = {'id': 'in_1', 'object': 'invoice', 'customer': 'cus_a', 'attempt_count': attempt[0],
+            'next_payment_attempt': attempt[1], 'parent': {'subscription_details': {'subscription': 'sub_a'}}}
     with patch('stripe.billing_portal.Session.create', side_effect=stripe.APIConnectionError('x')):
         assert via_stripe.send('invoice.payment_failed', 'evt-f', bill) == 200
-    assert told(via_stripe.user) == (['payment_failed_final'] if warned else [])
-    assert Notification.objects.filter(recipient=via_stripe.user).count() == warned
+    assert told(via_stripe.user) == ([message] if message else [])
+    assert Notification.objects.filter(recipient=via_stripe.user).count() == bool(message)
 
 
 # ── PayPal ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -572,7 +676,8 @@ def test_a_paypal_answer_that_settles_nothing_keeps_access(paypal, status, answe
         assert paypal.send(paypal.stopped_by[status], 'evt-1') == 503
     assert paypal.membership() == ('backer', 'paypal', True)
     assert paypal.user.paypal_cancel_at is None, 'and no date is made up'
-    assert open_reason('evt-1')
+    assert open_reason('evt-1') == ('PayPal says it has no such subscription' if answer == 'gone'
+                                    else f'PayPal says {status.upper()}, with no usable payment date')
 
 
 def test_a_yearly_paypal_member_who_stops_keeps_the_year(paypal):
@@ -645,8 +750,10 @@ def test_a_payment_while_the_end_date_is_still_to_come(paypal):
     shown = date_shown(paypal.user)
     assert shown
 
+    PaymentEvent.objects.update(completed_at=timezone.now() - timedelta(days=10))
     assert pay(paypal, 'evt-late') == 200, 'the payment that this date rests on'
     assert date_shown(paypal.user) == shown
+    assert told(paypal.user) == [], 'the email about a payment announces the next one, and there is none'
 
     paypal.paid = timezone.now()
     assert pay(paypal, 'evt-new') == 503, 'a new one, and PayPal does not say what for'
@@ -657,6 +764,24 @@ def test_a_payment_while_the_end_date_is_still_to_come(paypal):
     assert pay(paypal, 'evt-new') == 200
     assert paypal.membership() == ('backer', 'paypal', True)
     assert date_shown(paypal.user) is None, 'it goes on'
+
+
+def test_a_payment_is_looked_at_when_paypal_stopped_before_and_we_have_no_date(paypal, monkeypatch):
+    """For one that staff settle, no date is saved. Neither is one while the event about the stop is still open."""
+    paypal.start('evt-0')
+    monkeypatch.setattr('users.services.subscription_service.SETTLED_BY_STAFF_BEFORE', timezone.now())
+    paypal.stop('suspended', paid_days_ago=40)
+    PaymentEvent.objects.update(completed_at=timezone.now() - timedelta(days=10))
+    assert paypal.membership() == ('backer', 'paypal', True) and date_shown(paypal.user) is None
+
+    paypal.paid = timezone.now()
+    assert pay(paypal) == 503
+    assert open_reason('evt-pay') == 'a payment for a subscription that PayPal has stopped'
+    assert told(paypal.user) == []
+
+    paypal.status = 'active'
+    assert pay(paypal) == 200
+    assert paypal.membership() == ('backer', 'paypal', True) and told(paypal.user) == ['payment_succeeded']
 
 
 def test_a_payment_does_not_replace_a_stripe_membership_and_is_remembered(paypal, via_stripe):

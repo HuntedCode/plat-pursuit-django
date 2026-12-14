@@ -393,20 +393,23 @@ class PayPalService:
 
     @staticmethod
     def _facts_for_payment(user, subscription_id: str) -> Facts:
-        """What a payment changes. For somebody who is paying as usual, nothing.
+        """What a payment changes. For somebody who is paying as usual, nothing, and PayPal is not even asked.
 
         Somebody whose membership had ended gets it back when PayPal says the subscription goes on. When PayPal
         has stopped it, PayPal does not say which time a late payment is for, so staff decide.
         """
         if not PayPalService._is_current(user, subscription_id):
             return PayPalService._facts_for_activation(user, subscription_id, by_payment=True)
-        if not user.paypal_cancel_at:
+        from users.models import PaymentEvent
+        shown = user.paypal_cancel_at
+        if not shown and not PaymentEvent.objects.filter(
+                provider='paypal', event_type__in=STOPS, subscription_id=subscription_id).exists():
             return Facts()
         subscription = PayPalService._read_now(subscription_id) or {}
         if subscription.get('status') == 'ACTIVE':
-            return Facts(plan_id=subscription.get('plan_id') or 'missing')
+            return Facts(plan_id=subscription.get('plan_id') or 'missing') if shown else Facts()
         until = judge_paypal(subscription, timezone.now()).until
-        if until and until <= user.paypal_cancel_at + PAYPAL_RENEWAL_MARGIN:
+        if shown and until and until <= shown + PAYPAL_RENEWAL_MARGIN:
             return Facts()   # the payment that the date we already show rests on
         raise Unsettled('a payment for a subscription that PayPal has stopped')
 
@@ -623,7 +626,7 @@ class PayPalService:
                 provider='paypal', event_type=ACTIVATED, subscription_id=subscription_id,
                 result=PaymentEvent.HANDLED, completed_at__gte=timezone.now() - timedelta(minutes=5),
             ).exists()
-            if not just_welcomed:
+            if not just_welcomed and not user.paypal_cancel_at:   # it announces the next payment
                 tier_name = SubscriptionService.get_tier_display_name(user.premium_tier) if user.premium_tier else 'Premium'
                 after_commit(lambda: SubscriptionService._send_payment_succeeded_email(user, tier_name))
             logger.info(f"PayPal renewal payment for user {user.email}")

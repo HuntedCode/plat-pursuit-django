@@ -226,7 +226,9 @@ What either of them does to access is in [When a Membership Ends](#when-a-member
 
 ### Payment Failure & Retry
 
-**Stripe:** `invoice.payment_failed` fires on each failed attempt. `handle_payment_failed()` sends an in-app notification on every attempt (with `next_payment_attempt` timestamp stored in metadata for the admin dashboard). Email is sent only on the first failure and the final warning (when `next_payment_attempt` is None). The final warning is left out when a gift remains or Stripe no longer pays for the membership. During `past_due` status, premium features remain active but the `SubscriptionPeriod` is closed to stop milestone time accumulation. If Stripe gives up (status becomes `unpaid` or `canceled`), the membership ends, because the paid time was over when the first attempt was made.
+**Stripe:** `invoice.payment_failed` fires on each failed attempt. Stripe is asked first whether it still tries to collect for that subscription. If not, or if the member's access does not come from Stripe, they get no message: the texts say that the payment is tried again, or can still be put right. Otherwise `handle_payment_failed()` sends an in-app notification on every attempt (with `next_payment_attempt` timestamp stored in metadata for the admin dashboard), and an email on the first failure and the final warning (no next attempt is planned). Somebody with a gift gets no final warning.
+
+During `past_due` status, premium features remain active but the `SubscriptionPeriod` is closed to stop milestone time accumulation. When Stripe gives up (`unpaid` or `canceled`), what was paid for decides. After a failed renewal that time is already over, so the membership ends.
 
 **PayPal:** PayPal retries by itself, and the subscription stays `ACTIVE` while it does. Access stays. When PayPal gives up it fires `BILLING.SUBSCRIPTION.SUSPENDED`. No warning is sent then, because the warning promises that the payment can still be put right: access either ends, with the farewell email, or stays until the paid time is over.
 
@@ -246,7 +248,7 @@ What either of them does to access is in [When a Membership Ends](#when-a-member
 | Keep, and it goes on | As usual. Any end date is taken away |
 | Keep, but the provider has stopped | Access stays. The end date is saved (`stripe_access_until`, `paypal_cancel_at`) and the membership page shows it |
 | End | Another subscription that still covers them is linked. Otherwise `deactivate_subscription()` |
-| Unknown, or the provider cannot be read | Nothing changes, 503, and the event stays visible |
+| Unknown, or the provider cannot be read | Nothing changes, 503, and the event stays visible. Somebody without a Stripe membership has nothing to lose, so for them only `invoice.paid` is kept open |
 
 - **`deactivate_subscription()` refuses to work without evidence** (`Ending`), unless staff end the membership.
 - **No date ends anybody by itself.** Somebody who is kept until a date keeps premium after it until an event ends it. The
@@ -255,8 +257,12 @@ What either of them does to access is in [When a Membership Ends](#when-a-member
   a stopped subscription with paid time left gives access until that time is over. An old invoice paid late gives nothing.
 - **Memberships whose paid time was over before 2026-12-01 are settled by staff.** No event ends one
   (`SETTLED_BY_STAFF_BEFORE`). When such a member pays again, their date is later and the rule applies.
-- **Tenure** ends with the paid time, not with the day we heard about it, and never before `TENURE_RULE_FROM`. Existing
-  periods were not changed.
+- **Tenure** ends with the paid time, not with the day we heard about it, and never before `TENURE_RULE_FROM`. That also goes
+  for a period that a failed payment had closed, for an ending by staff after the saved date, and for a membership whose
+  saved date has passed while nothing has ended it yet (`premium_tenure()` stops counting there). Existing periods were not
+  changed, and neither is the tenure of a membership that staff settle.
+- **A farewell can go out twice** only if the process dies between sending it and saving that it was sent. It then still
+  reads "Not sent yet". Look at the member's email log before sending it again.
 
 **Who is told what:**
 
@@ -266,7 +272,8 @@ What either of them does to access is in [When a Membership Ends](#when-a-member
 | The provider has stopped, and there is paid time left | None. The membership page shows the date |
 | A gift remains | None |
 | Staff end it | None |
-| Stripe gives up on a payment | The final warning, only if the member's access really depends on it |
+| A Stripe payment fails | As described under [Payment Failure & Retry](#payment-failure--retry), only while Stripe still tries to collect it |
+| A PayPal payment comes in | The confirmation email. Not while an end date is shown, because the email announces the next payment |
 
 ### activate_subscription() Side Effects
 
@@ -400,7 +407,8 @@ An event describes a moment that can be days old, so it is only the reason to lo
 
 | Whose payment | Result |
 |---|---|
-| A member who goes on as usual | The confirmation email. PayPal is not asked |
+| A member who goes on as usual | The confirmation email. PayPal is only asked if it ever told us that it had stopped |
+| A member whose end date is shown, and it is the payment that this date rests on | Nothing |
 | A member whose end date is shown, and PayPal says active | The date is taken away |
 | Somebody whose membership ended (found through the subscription's earlier events), and PayPal says active | Gives access again |
 | The same, cancelled since, with a new payment | Gives the time that payment covers |
@@ -498,10 +506,9 @@ amount changes, and cancel-and-resubscribe would fire the farewell email and ris
 member over a one-cent difference. So the legacy PayPal holders keep their plan and their price, and
 `LEGACY_PLAN_ADOPTION` in `users/constants.py` makes those two plan ids resolve to `backer`.
 
-That map is a **drift guard**: nothing in the PayPal path re-derives a tier on its own
-(`PAYMENT.SALE.COMPLETED` only emails, and the audit command's PayPal arm never reads the plan)
-except `BILLING.SUBSCRIPTION.ACTIVATED`, which fires on re-activation after a suspension and would
-otherwise hand those members their legacy slug straight back.
+That map is a **drift guard**: the PayPal path re-derives a tier when a membership starts or comes back
+(`BILLING.SUBSCRIPTION.ACTIVATED`, or a payment after it had stopped), and that would otherwise hand
+those members their legacy slug straight back. An ordinary renewal does not touch the tier.
 
 ⚠ Do not deactivate the two legacy PayPal plans and do not clean their entries out of
 `PAYPAL_PLANS`. They bill live subscriptions.

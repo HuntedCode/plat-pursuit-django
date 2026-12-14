@@ -356,9 +356,8 @@ for _mode_plans in PAYPAL_LADDER_PLANS.values():
 # price, and the plan is simply read as Backer from here on.
 #
 # THIS MAP IS A DRIFT GUARD and that is the whole reason it exists. Nothing in the PayPal path
-# re-derives a tier on its own: PAYMENT.SALE.COMPLETED only sends an email, and the audit command's
-# PayPal arm checks presence and expiry but never the plan. The one exception is
-# BILLING.SUBSCRIPTION.ACTIVATED, which fires on re-activation after a suspension and would
+# re-derives a tier on an ordinary renewal. When a membership starts or comes back it does
+# (BILLING.SUBSCRIPTION.ACTIVATED, or a payment after it had stopped), and that would
 # otherwise hand these users their legacy slug back.
 #
 # The INTERVAL rides along because `describe_billing` needs it: after adoption the slug is `backer`,

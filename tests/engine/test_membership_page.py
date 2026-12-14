@@ -414,7 +414,7 @@ def test_a_grace_member_sees_grace_not_no_membership(client):
     body = response.content.decode()
     assert response.status_code == 200
     assert 'No active membership' not in body
-    assert "You&#x27;ve cancelled" in body or "You've cancelled" in body
+    assert "Your membership won't renew" in body
     assert 'Re-subscribe' in body
 
 
@@ -534,7 +534,7 @@ def test_paypal_grace_has_a_working_door_back(client):
     client.force_login(user)
     response = client.get(reverse('subscription_management'))
     body = response.content.decode()
-    assert "You&#x27;ve cancelled" in body or "You've cancelled" in body
+    assert "Your membership won't renew" in body
     assert 'Re-subscribe' in body
     assert 'View the subscription on PayPal' in body
 
@@ -573,7 +573,7 @@ def test_the_state_preview_is_staff_gated_and_fabricated(client, settings):
 
     response = client.get(reverse('subscription_management') + '?preview=grace')
     body = response.content.decode()
-    assert "You&#x27;ve cancelled" in body or "You've cancelled" in body
+    assert "Your membership won't renew" in body
     assert 'Previewing state:' in body
 
     response = client.get(reverse('subscription_management') + '?preview=past-due')

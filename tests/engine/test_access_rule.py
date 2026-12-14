@@ -75,7 +75,7 @@ def test_a_credit_for_time_given_back_covers_nothing():
     # a higher tier halfway through the month: the new line covers the very time that was given back
     ([line(days(15), start=days(-15)), line(days(15), -200, days(0)), line(days(15), 400, days(0))], 15),
     # a credit for another period says nothing about this one
-    ([line(days(20), start=days(-10)), line(days(5), -200, days(-12))], 20),
+    ([line(days(20), start=days(-10)), line(days(5), -200, days(-5))], 20),
     # without its start a credit cannot be placed, and access is kept
     ([line(days(20), start=days(-10)), line(days(20), -200)], 20),
 ])

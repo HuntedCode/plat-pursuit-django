@@ -12,7 +12,7 @@ from django.conf import settings
 from django.utils import timezone
 from djstripe.models import Customer
 
-from users.services.access_rule import STRIPE_NEVER_STARTED, STRIPE_STOPPED, Verdict, best_verdict, judge_stripe
+from users.services.access_rule import STRIPE_LIVE, STRIPE_NEVER_STARTED, STRIPE_STOPPED, Verdict, best_verdict, judge_stripe
 
 
 class StripeStanding(NamedTuple):
@@ -24,6 +24,13 @@ def stripe_list(resource, **params) -> list:
     """A whole Stripe list as plain dicts. The key is passed explicitly so no stored key can be used."""
     pages = resource.list(limit=100, api_key=settings.STRIPE_SECRET_KEY, **params)
     return [row.to_dict() for row in pages.auto_paging_iter()]
+
+
+def still_collecting(customer_id: str, subscription_id: str) -> bool:
+    """Whether Stripe goes on trying to collect for this subscription. When it has stopped, a payment that failed is
+    nothing a member can still put right."""
+    return any(subscription['id'] == subscription_id and subscription.get('status') in STRIPE_LIVE
+               for subscription in stripe_list(stripe.Subscription, customer=customer_id, status='all'))
 
 
 def stripe_standing(user) -> StripeStanding:
