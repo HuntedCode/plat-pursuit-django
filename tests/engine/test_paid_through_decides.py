@@ -12,6 +12,7 @@ import stripe
 from django.contrib.messages import get_messages
 from django.core import mail
 from django.db import IntegrityError, transaction
+from django.db.models import F
 from django.urls import reverse
 from django.utils import timezone
 from djstripe.models import Customer, Subscription
@@ -838,6 +839,78 @@ def test_cancelling_after_a_renewed_subscription_shows_the_paid_time(paypal):
     assert days_left(paypal.user) >= 27
 
 
+CANCELLED = 'BILLING.SUBSCRIPTION.CANCELLED'
+
+
+def age(days):
+    """Every event so far came in this much earlier."""
+    PaymentEvent.objects.update(received_at=F('received_at') - timedelta(days=days),
+                                completed_at=F('completed_at') - timedelta(days=days))
+
+
+@pytest.mark.parametrize('overlap', [False, True], ids=['the stop failed once', 'both at once'])
+def test_paying_and_cancelling_at_once_shows_the_paid_time(paypal, overlap):
+    """The payment came before the stop, so neither event may keep the other one open."""
+    paypal.start('evt-0')
+    age(30)
+    paypal.status, paypal.paid = 'cancelled', timezone.now() - timedelta(minutes=2)
+    if overlap:
+        read, answers = paypal.read, []
+
+        def paid_meanwhile(sub_id):
+            if not answers:
+                answers.append(None)
+                answers[0] = pay(paypal)
+            return read(sub_id)
+        with patch.object(PayPalService, 'get_subscription_details', side_effect=paid_meanwhile):
+            paypal.send(CANCELLED, 'evt-cancelled')
+        assert answers == [200]
+    else:
+        paypal.error = requests.ConnectionError()
+        assert paypal.send(CANCELLED, 'evt-cancelled') == 503
+        paypal.error = None
+        assert pay(paypal) == 200
+
+    assert paypal.send(CANCELLED, 'evt-cancelled') == 200
+    assert paypal.membership() == ('backer', 'paypal', True) and days_left(paypal.user) >= 27
+    assert told(paypal.user) == [] and not PaymentEvent.objects.filter(completed_at=None).exists()
+
+
+@pytest.mark.parametrize('paid_days_ago', [10, 40], ids=['with a date shown', 'after the ending'])
+def test_an_old_unclear_payment_does_not_hold_up_a_later_cancellation(paypal, paid_days_ago):
+    """Restarted at PayPal, and paid for since. Staff never closed the old event."""
+    paypal.start('evt-0')
+    paypal.stop('suspended', paid_days_ago=paid_days_ago)
+    paypal.paid = timezone.now()
+    assert pay(paypal) == 503
+    age(5)
+    paypal.status = 'active'
+    assert paypal.start('evt-again') == 200
+    age(60)
+    paypal.paid = timezone.now()
+    assert pay(paypal, 'evt-renewal') == 200
+
+    paypal.status = 'cancelled'
+    assert paypal.send(CANCELLED, 'evt-cancelled') == 200
+    assert days_left(paypal.user) >= 27
+
+
+@pytest.mark.parametrize('order', ['stop first', 'payment first'])
+def test_a_debt_gives_no_date_to_a_membership_that_staff_settle(paypal, monkeypatch, order):
+    """Their stop was handled without saving a date, so there is none to compare the payment with."""
+    paypal.start('evt-0')
+    monkeypatch.setattr('users.services.subscription_service.SETTLED_BY_STAFF_BEFORE', timezone.now())
+    paypal.stop('suspended', paid_days_ago=40)
+    age(10)
+    paypal.paid = timezone.now()
+    if order == 'payment first':
+        assert pay(paypal) == 503
+    paypal.status = 'cancelled'
+    assert paypal.send(CANCELLED, 'evt-cancelled') == 503
+    assert pay(paypal) == 503
+    assert paypal.membership() == ('backer', 'paypal', True) and date_shown(paypal.user) is None
+
+
 def test_cancelling_after_a_suspension_changes_nothing(paypal):
     paypal.start('evt-0')
     paypal.stop('suspended', paid_days_ago=10)
@@ -961,6 +1034,10 @@ def test_a_debt_paid_at_paypal_does_not_take_over_when_stripe_ends(paypal, via_s
     if heard != 'only the stop':
         assert pay(paypal) == 503
 
+        paypal.error = requests.ConnectionError()
+        assert pay(paypal) == 503, 'and the reason we noted for it changes'
+        paypal.error = None
+
     assert via_stripe.stop('canceled', paid_days_ago=40) == 503
     assert pay(paypal) == 503, 'PayPal sends it again'
 
@@ -968,6 +1045,39 @@ def test_a_debt_paid_at_paypal_does_not_take_over_when_stripe_ends(paypal, via_s
     assert paypal.user.paypal_subscription_id is None
     assert open_reason('evt-end') == open_reason('evt-pay') == 'a payment for a subscription that PayPal has stopped'
     assert told(paypal.user) == [] and not MembershipEnding.objects.exists()
+
+
+def test_stripe_ends_while_an_unclear_payment_is_tried_again(paypal, via_stripe):
+    both_of_one_member(paypal, via_stripe)
+    paypal.status, paypal.paid = 'suspended', timezone.now()
+    assert pay(paypal) == 503
+    read, answers = paypal.read, []
+
+    def ended_meanwhile(sub_id):
+        if not answers:
+            answers.append(None)
+            answers[0] = via_stripe.stop('canceled', paid_days_ago=40)
+        return read(sub_id)
+    with patch.object(PayPalService, 'get_subscription_details', side_effect=ended_meanwhile):
+        assert pay(paypal) == 503
+    assert answers == [503] and paypal.membership() == ('backer', 'stripe', True)
+
+
+def test_a_subscription_that_was_restarted_takes_over_with_its_paid_time(paypal, via_stripe):
+    """Suspended long ago, going on since, and cancelled when they moved to Stripe."""
+    CustomUser.objects.filter(pk=via_stripe.user.pk).update(stripe_customer_id=None)
+    CustomUser.objects.filter(pk=paypal.user.pk).update(stripe_customer_id='cus_a')
+    paypal.start('evt-0')
+    paypal.stop('suspended', paid_days_ago=10)
+    age(100)
+    paypal.status, paypal.paid = 'active', timezone.now() - timedelta(days=5)
+    assert paypal.start('evt-again') == 200
+    paypal.status = 'cancelled'
+    assert paypal.send(CANCELLED, 'evt-cancelled') == 200
+    via_stripe.start('evt-s')
+
+    assert via_stripe.stop('canceled', paid_days_ago=40) == 200
+    assert paypal.membership() == ('backer', 'paypal', True) and days_left(paypal.user) >= 22
 
 
 @pytest.mark.parametrize('paid_days_ago, outcome', [(5, ('backer', 'paypal', True)), (40, (None, None, False))])

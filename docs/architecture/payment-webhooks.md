@@ -399,7 +399,7 @@ An event describes a moment that can be days old, so it is only the reason to lo
 | What PayPal says now | Result |
 |---|---|
 | Stopped, with paid time left | Access stays, and the date is saved. For `EXPIRED`, up to 2 days left still counts as over, because our date and PayPal's can differ by that much |
-| Stopped, but paid again after the date we already show | 503, for staff. See the payments below. The shown date stays |
+| Stopped, but the last payment came after an earlier stop, or its event is still open | 503. See the payments below. Access and the shown date stay as they are |
 | Stopped, and the paid time is over | The membership ends |
 | Active | Ignored, the event is out of date. **An active subscription never ends here**, however long its payment has been failing. After a `CANCELLED` it contradicts the event: 503 |
 | Anything else, no such subscription, no payment date, or no answer | 503, and access is kept |
@@ -411,6 +411,7 @@ An event describes a moment that can be days old, so it is only the reason to lo
 | A member who goes on as usual | The confirmation email. PayPal is only asked if it ever told us that it had stopped |
 | A member whose end date is shown, and it is the payment that this date rests on | Nothing |
 | A member whose end date is shown, and PayPal says active | The date is taken away |
+| A member whose subscription was stopped after this payment, and that stop is not settled yet | Nothing. The stop's own event saves the date |
 | Somebody whose membership ended (found through the subscription's earlier events), and PayPal says active | Gives access again |
 | A subscription PayPal has stopped, in whichever way | 503, and it stays in the report for staff. PayPal does not say which time a late payment is for. Access stays as it is |
 
@@ -423,8 +424,12 @@ the member is linked instead, and they are not told that anything ended.
   have is linked. One we cannot link by ourselves gives a 503, and access stays until somebody has looked.
 - Only subscriptions that lost their link since `PaymentEvent` exists are known this way.
 - A stopped PayPal one whose last payment came after the stop is not linked, because that payment may settle an old debt.
-  If nothing else covers the member, the ending gets a 503 and waits for staff. Access stays, and both events stay in
-  the report.
+  The same goes while the event about that payment is open. If no other PayPal subscription covers the member, the ending
+  gets a 503 and waits for staff. Access stays, and what is open stays in the report.
+
+**How we know that a payment came after the stop** (`_paid_after_a_stop`): a stop had come in before that payment, and no
+new start was handled since. If PayPal tells us about the stop late or never, we cannot know it, and the payment counts as
+an ordinary one.
 - An ignored activation is logged as an error, because PayPal may be charging twice. Nothing is cancelled for them.
 
 ### People Are Told After the Commit

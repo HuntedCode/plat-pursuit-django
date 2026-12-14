@@ -369,8 +369,9 @@ class PayPalService:
         expired = event_type == 'BILLING.SUBSCRIPTION.EXPIRED' and verdict.until <= now + PAYPAL_RENEWAL_MARGIN
         if verdict.answer == KEEP and not expired:
             shown = user.paypal_cancel_at
-            if (shown and verdict.until > shown + PAYPAL_RENEWAL_MARGIN) or PayPalService._is_unclear(
-                    subscription_id, subscription, completed_at=None):
+            if ((shown and verdict.until > shown + PAYPAL_RENEWAL_MARGIN)
+                    or PayPalService._paid_after_a_stop(subscription_id, subscription, restarts=(ACTIVATED, PAID))
+                    or PayPalService._payment_is_open(subscription_id, subscription)):
                 raise Unsettled(PAID_AFTER_THE_STOP)   # cancelling does not make clear what that payment was for
             return Facts(cancel_at=verdict.until)
         paid_at = moment(subscription['billing_info']['last_payment']['time'])
@@ -414,8 +415,13 @@ class PayPalService:
         subscription = PayPalService._read_now(subscription_id) or {}
         if subscription.get('status') == 'ACTIVE':
             return Facts(plan_id=subscription.get('plan_id') or 'missing') if shown else Facts()
+        if subscription.get('status') not in PAYPAL_STOPPED or PayPalService._paid_after_a_stop(
+                subscription_id, subscription, restarts=(ACTIVATED, PAID)):
+            raise Unsettled(PAID_AFTER_THE_STOP)
+        if not shown:
+            return Facts(out_of_date=True)   # paid before the stop, whose own event says until when
         until = judge_paypal(subscription, timezone.now()).until
-        if shown and until and until <= shown + PAYPAL_RENEWAL_MARGIN:
+        if until and until <= shown + PAYPAL_RENEWAL_MARGIN:
             return Facts()   # the payment that the date we already show rests on
         raise Unsettled(PAID_AFTER_THE_STOP)
 
@@ -459,21 +465,37 @@ class PayPalService:
         given = PaymentEvent.objects.filter(
             provider='paypal', event_type=ACTIVATED, subscription_id=subscription_id,
             result=PaymentEvent.HANDLED).aggregate(last=Max('completed_at'))['last']
-        paid = moment(((subscription.get('billing_info') or {}).get('last_payment') or {}).get('time'))
+        paid = PayPalService._last_paid(subscription)
         return given is not None and (paid is None or paid <= given + timedelta(days=1))
 
     @staticmethod
-    def _is_unclear(subscription_id: str, subscription: dict, **stops) -> bool:
-        """Whether staff have to look at the last payment, because it came after PayPal had stopped.
+    def _paid_after_a_stop(subscription_id: str, subscription: dict, restarts=(ACTIVATED,)) -> bool:
+        """Whether PayPal had already stopped when the last payment was made. It can be an old debt then.
 
-        `stops` says which earlier stops count. For the linked subscription only those still open: one that was
-        handled left a date, or was followed by a new start.
+        Shown by a stop that came in before that payment, without a new start after it. `restarts` are the events that
+        count as a new start once they are handled.
         """
         from users.models import PaymentEvent
+        paid = PayPalService._last_paid(subscription)
+        if paid is None:
+            return True
         events = PaymentEvent.objects.filter(provider='paypal', subscription_id=subscription_id)
-        paid = moment(subscription['billing_info']['last_payment']['time'])
-        return (events.filter(event_type__in=STOPS, received_at__lt=paid, **stops).exists()
-                or events.filter(event_type=PAID, completed_at=None, last_error=PAID_AFTER_THE_STOP).exists())
+        heard = events.filter(event_type__in=STOPS, received_at__lt=paid).aggregate(last=Max('received_at'))['last']
+        return heard is not None and not events.filter(
+            event_type__in=restarts, result=PaymentEvent.HANDLED, received_at__gt=heard).exists()
+
+    @staticmethod
+    def _payment_is_open(subscription_id: str, subscription: dict) -> bool:
+        """Whether the event about the last payment still waits to be settled, by a retry or by staff. One from before
+        that payment says nothing about it."""
+        from users.models import PaymentEvent
+        return PaymentEvent.objects.filter(
+            provider='paypal', event_type=PAID, subscription_id=subscription_id, completed_at=None,
+            received_at__gte=PayPalService._last_paid(subscription)).exists()
+
+    @staticmethod
+    def _last_paid(subscription: dict) -> Optional[datetime]:
+        return moment(((subscription.get('billing_info') or {}).get('last_payment') or {}).get('time'))
 
     @staticmethod
     def _paid_time_left(subscription: dict) -> Optional[datetime]:
@@ -548,7 +570,8 @@ class PayPalService:
                 cancel_at = PayPalService._paid_time_left(subscription)
             if status != 'ACTIVE' and not cancel_at:
                 continue
-            if cancel_at and PayPalService._is_unclear(subscription_id, subscription):
+            if cancel_at and (PayPalService._paid_after_a_stop(subscription_id, subscription)
+                              or PayPalService._payment_is_open(subscription_id, subscription)):
                 unclear = PAID_AFTER_THE_STOP
                 continue
             tier = PayPalService.get_tier_from_plan_id(subscription.get('plan_id'))
