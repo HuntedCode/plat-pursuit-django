@@ -257,7 +257,8 @@ During `past_due` status, premium features remain active but the `SubscriptionPe
 - **`deactivate_subscription()` refuses to work without evidence** (`Ending`), unless staff end the membership.
 - **Nobody loses access before the date they were shown**, or the date staff gave them, unless staff end it. A saved date
   that is still to come is never brought forward either. One exception: our date and the provider's can differ by a day or two,
-  so when the provider's own answer says that the paid time is over, up to two days before our date, it ends.
+  so when the provider's own answer says that the paid time is over, up to two days before our date, it ends. That never
+  applies to the date staff gave with `--give-back`, which is exact. A date typed on the account page is a saved date.
 - **No date ends anybody by itself.** Somebody who is kept until a date keeps premium after it until an event or
   [the nightly check](#the-nightly-check) ends it. The nightly check is report only for now, so it lists them.
 - **`invoice.paid`, `checkout.session.completed` and `customer.subscription.created` never end a membership.** They can give one:

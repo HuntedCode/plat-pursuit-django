@@ -106,12 +106,14 @@ def run(report) -> Night:
     return night
 
 
-def look(user_id: int, hold: str = '') -> Outcome:
-    """What would happen to this member now. Changes nothing. `hold` is the report's reason to leave them alone: it
-    knows every subscription of theirs, while the second look asks about those we have a record of."""
+def look(user_id: int, hold: Optional[str] = None) -> Outcome:
+    """What would happen to this member now. Changes nothing. `hold` is the report's reason to leave them alone, ''
+    when it has none, and None without a report. Only the report knows every subscription of theirs, while the second
+    look asks about those we have a record of."""
     if hold:
         return Outcome(user_id, HELD, hold)
-    return _outcome(user_id, lambda: (WOULD_END, _describe(_examine(CustomUser.objects.get(pk=user_id)))))
+    in_report = hold is not None
+    return _outcome(user_id, lambda: (WOULD_END, _describe(_examine(CustomUser.objects.get(pk=user_id), in_report))))
 
 
 def end(user_id: int, by: str, record: Optional[Callable] = None) -> Outcome:
@@ -161,8 +163,9 @@ def _describe(plan: Plan) -> str:
     return f'paid until {plan.ending.paid_through:%Y-%m-%d}. {plan.ending.evidence}'
 
 
-def _examine(user) -> Plan:
-    """The evidence for ending this membership now. Raises Held or Unsettled if it must not end. Asks the provider."""
+def _examine(user, in_report: bool = False) -> Plan:
+    """The evidence for ending this membership now. Raises Held or Unsettled if it must not end. Asks the provider.
+    Without the report, a provider could still bill them, so nobody is told to end it by hand."""
     _hold_by_what_we_know(user)
     if user.subscription_provider == 'paypal':
         facts = PayPalService.look_for_ending(user)
@@ -181,7 +184,7 @@ def _examine(user) -> Plan:
     if plan.ending is None:
         raise Held(f'there is paid time left, until {until:%Y-%m-%d}')
     if not plan.replacement and settled_by_staff(plan.ending.paid_through):
-        raise Held(SubscriptionService.given_time_over(user.pk)
+        raise Held(in_report and SubscriptionService.given_time_over(user.pk)
                    or 'staff settle this one, with its own arrangements for telling the member')
     return plan
 

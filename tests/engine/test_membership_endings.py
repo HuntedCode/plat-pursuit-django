@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 import requests
 import stripe
+from dateutil.relativedelta import relativedelta
 from django.conf import settings as project_settings
 from django.core import mail
 from django.core.management import CommandError, call_command
@@ -659,6 +660,7 @@ def test_given_time_that_nothing_may_end_says_what_to_do(providers, switched_on,
     out, _ = night()
     says = f'the access that staff gave them was until {over:%Y-%m-%d}, so end it with force deactivate'
     assert f'user {user.pk}: held. {says}' in out and has_access(user)
+    assert says in correct(user, '--end')[0] and says not in correct(user)[0], 'only with every subscription in view'
 
     providers.subscriptions.clear()     # and one whose provider shows nothing at all
     out, _ = night()
@@ -703,6 +705,29 @@ def test_given_access_survives_the_events_of_the_old_subscription(provider):
         assert provider.membership() == ('backer', provider.name, True)
     assert SubscriptionService.membership_status(provider.user).grace_until == until
     assert MembershipEnding.objects.count() == farewells() == 1
+
+
+@pytest.mark.parametrize('hours', [1, 47])
+def test_the_date_staff_gave_is_exact(provider, hours):
+    """Our paid-until date and the provider's can differ by two days. The date that staff gave is our own, so that
+    never applies to it, however close the two are."""
+    now = timezone.now()
+    month = timedelta(days=30) if provider.name == 'stripe' else now - (now - relativedelta(months=1))
+    paid_days_ago = (month + timedelta(minutes=10)) / timedelta(days=1)     # so the paid time ended minutes ago
+    _, until = given_after_an_ending(provider, paid_days_ago, hours / 24)
+    for status in provider.stopped_by:
+        assert provider.stop(status, paid_days_ago, event_id=f'evt-again-{status}') == 200
+        assert provider.membership() == ('backer', provider.name, True)
+    ending = MembershipEnding.objects.get()
+    sooner = Replacement('I-B', 'patron', until - timedelta(minutes=30))
+    SubscriptionService.deactivate_subscription(
+        provider.user, provider.name, 'an event', sooner, Ending('x', ending.paid_through, 'e'))
+    assert provider.membership() == ('backer', provider.name, True)
+    assert SubscriptionService.given_until(provider.user) == until
+
+    MembershipEnding.objects.update(given_back_until=timezone.now() - timedelta(seconds=1))
+    assert provider.stop(status, paid_days_ago, event_id='evt-after') == 200
+    assert provider.membership() == (None, None, False)
 
 
 def test_given_access_outlasts_a_new_subscription_that_ends_sooner(provider):
