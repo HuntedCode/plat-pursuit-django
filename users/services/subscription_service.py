@@ -705,7 +705,7 @@ class SubscriptionService:
                 metadata={'previous_tier': tier},
             )
         except Exception:
-            logger.exception(f"Failed to create cancellation notification for {user.email}")
+            logger.exception(f"Failed to create cancellation notification for user {user.pk}")
 
     @staticmethod
     def keep_until(user, provider: str, until: datetime) -> None:
@@ -1253,7 +1253,7 @@ class SubscriptionService:
         subject = "We're sorry to see you go"
 
         if not EmailPreferenceService.should_send_email(user, 'subscription_notifications'):
-            logger.info(f"Skipping cancellation email for {user.email}: preference disabled")
+            logger.info(f"Skipping cancellation email for user {user.pk}: preference disabled")
             EmailService.log_suppressed('subscription_cancelled', user, subject, triggered_by)
             return False
 
@@ -1280,8 +1280,9 @@ class SubscriptionService:
             if sent:
                 logger.info(f"Sent subscription cancelled email to user {user.pk}")
             return sent > 0
-        except Exception:
-            logger.exception(f"Failed to send cancellation email to {user.email}")
+        except Exception as error:
+            # By name only: the text of a mail error quotes the address.
+            logger.error(f"Failed to send cancellation email to user {user.pk}: {type(error).__name__}")
             return False
 
     @staticmethod

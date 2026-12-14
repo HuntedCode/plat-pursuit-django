@@ -256,8 +256,8 @@ During `past_due` status, premium features remain active but the `SubscriptionPe
 
 - **`deactivate_subscription()` refuses to work without evidence** (`Ending`), unless staff end the membership.
 - **Nobody loses access before the date they were shown**, or the date staff gave them, unless staff end it. A saved date
-  that is still to come is never brought forward either. One exception: our date and PayPal's can differ by a day or two,
-  so when PayPal's own answer says that the paid time is over, up to two days before our date, it ends.
+  that is still to come is never brought forward either. One exception: our date and the provider's can differ by a day or two,
+  so when the provider's own answer says that the paid time is over, up to two days before our date, it ends.
 - **No date ends anybody by itself.** Somebody who is kept until a date keeps premium after it until an event or
   [the nightly check](#the-nightly-check) ends it. The nightly check is report only for now, so it lists them.
 - **`invoice.paid`, `checkout.session.completed` and `customer.subscription.created` never end a membership.** They can give one:
@@ -505,7 +505,8 @@ runs on. Leave that unset unless the founder has decided otherwise.
 When it is switched on, **nobody at all** is ended if:
 - the run is incomplete, for the report or for the second look at any member on the list;
 - more than three members are on the list. Held members count too. Each member counts once;
-- somebody pays for a live subscription that belongs to no member we know, because it could be theirs;
+- somebody pays for a live subscription that belongs to no member we know, because it could be theirs. The
+  report lists it. Put the customer on the right account, or cancel the subscription at the provider;
 - `AUDIT_REPORT_EMAIL` is not set, because then nobody would hear of it.
 
 **A member on the list is held if:**
@@ -516,7 +517,7 @@ When it is switched on, **nobody at all** is ended if:
 | Their page shows a date that is still to come, or staff gave them one | We promised it |
 | PayPal still calls a subscription of theirs active, also one we had no link to | PayPal is still trying to collect. However long that takes, this check ends nobody for it |
 | We heard of a later payment than PayPal shows | One of the two is wrong |
-| Our copy says that Stripe still collects | The checkout believes the copy, so they could not subscribe again. Send the last event for that subscription again from Stripe's dashboard, which renews the copy |
+| Our copy says that Stripe still collects | The checkout believes the copy, so they could not subscribe again. Renew the copy: in the admin, under dj-stripe *Subscriptions*, select that one subscription and use "Re-Sync Selected Instances" (never "Sync All") |
 | The paid time was over before 2026-12-01 | Staff settle those, also when a date that staff gave them has passed |
 
 The ending goes the same way as one by an event: ask the provider again, lock the member, check that nothing changed
@@ -547,8 +548,7 @@ date it ends like any other, without a second farewell email. Two kinds do not e
 nightly check switched on: members whose paid time was over before 2026-12-01, and members for whom the provider shows
 nothing at all. The report then names the date and says to use "force deactivate".
 
-**To change the date**, use "force deactivate" and then `--give-back` with the new one. "Force deactivate", or clearing
-*Premium tier* on the account page, takes the given time away at once.
+**To change the date**, use "force deactivate" and then `--give-back` with the new one.
 
 No email goes out when something is given back.
 

@@ -493,6 +493,25 @@ def test_outside_live_mode_the_nightly_step_fails(providers, settings, switched_
     assert error.startswith('Refused') and has_access(user) and not mail.outbox
 
 
+@pytest.mark.parametrize('trouble', ['the email fails', 'they want no such email', 'the notification fails'])
+def test_no_address_is_logged_when_the_farewell_does_not_go_out(providers, switched_on, trouble, caplog):
+    user = expired(providers)
+    caplog.set_level('INFO')
+    broken = OSError(f'550 {user.email}')
+    path = {'the email fails': 'core.services.email_service.EmailService.send_html_email',
+            'they want no such email':
+                'users.services.email_preference_service.EmailPreferenceService.should_send_email',
+            'the notification fails':
+                'notifications.services.notification_service.NotificationService.create_notification'}[trouble]
+    with patch(path, **({'return_value': False} if 'want' in trouble else
+                        {'side_effect': broken if 'email' in trouble else RuntimeError('no')})):
+        night()
+    said = 'Skipping cancellation email for' if 'want' in trouble else 'Failed to'
+    assert not has_access(user) and said in caplog.text
+    ours = ' '.join(r.getMessage() for r in caplog.records if r.name != 'core.services.email_service')
+    assert user.email not in ours and (trouble == 'the notification fails' or user.email not in caplog.text)
+
+
 @pytest.mark.parametrize('trouble', [False, True])
 def test_nothing_personal_is_printed_mailed_or_logged(providers, switched_on, trouble, caplog):
     users = [expired(providers, 'stripe', n=1), expired(providers, 'paypal', n=2)]
@@ -645,6 +664,11 @@ def test_given_time_that_nothing_may_end_says_what_to_do(providers, switched_on,
     out, _ = night()
     assert f'user {user.pk}: no subscription; no subscription found; {says}' in out
 
+    providers.paypal_sub('I-X', 'ACTIVE', paid=-60, custom_id=str(user.pk))      # nor one whom PayPal still bills
+    out, _ = night()
+    assert 'PayPal ACTIVE; active but paid time over' in out and says not in out
+    providers.paypal.clear()
+
     SubscriptionPeriod.objects.create(user=user, provider='stripe', started_at=timezone.now())
     assert says not in night()[0], 'they have paid again since'
 
@@ -725,6 +749,13 @@ def test_clearing_the_tier_on_the_account_page_takes_given_time_away_too(provide
     client.force_login(UserFactory(is_staff=True, is_superuser=True))
     save_page(client, provider.user, opened_page(client, provider.user), premium_tier=[''])
     assert provider.membership()[0] is None and SubscriptionService.given_until(provider.user) is None
+
+
+def test_it_can_be_given_back_when_the_account_page_left_the_provider_behind(providers):
+    user = expired(providers)
+    night_ended(user)
+    CustomUser.objects.filter(pk=user.pk).update(subscription_provider='stripe')
+    assert give_back(user)[1] is None and has_access(user)
 
 
 @pytest.mark.parametrize('via, status', [('stripe', 'active'), ('stripe', 'canceled'),

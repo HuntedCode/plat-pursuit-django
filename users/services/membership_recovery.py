@@ -58,7 +58,7 @@ def offer(user, until: Optional[datetime]) -> Offer:
     ending = last_ending(user)
     if ending is None:
         raise NotPossible('no ending is recorded for this member. Use their account page in the admin')
-    if user.subscription_provider:
+    if user.premium_tier and user.subscription_provider:
         raise NotPossible('they have a membership')
     try:
         paid = _paid_for(user, ending)

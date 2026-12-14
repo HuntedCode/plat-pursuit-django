@@ -351,7 +351,8 @@ def _judge(member, report, now):
         report.add('no_longer_paid', member.id, detail,
                    'PayPal still calls a subscription of theirs active' if live_paypal else '')
     else:
-        given = SubscriptionService.given_time_over(member.id)
+        # Nobody should end a member whom a provider still bills, however unclear the rest is.
+        given = '' if live_stripe or live_paypal else SubscriptionService.given_time_over(member.id)
         report.add('unknown', member.id, detail + (f'; {given}' if given else ''))
 
 
