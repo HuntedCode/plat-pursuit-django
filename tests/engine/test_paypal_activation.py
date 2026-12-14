@@ -724,6 +724,20 @@ def test_the_subscription_that_goes_on_is_chosen_over_one_that_was_cancelled(cli
     assert PayPalService.find_replacement(user, besides='I-4').subscription_id == 'I-1', 'one we do know is there'
 
 
+def test_another_subscription_on_a_plan_we_do_not_know_keeps_access_until_somebody_looks(client, settings, paypal):
+    """They still pay for something, so the membership is not ended as if nothing were left."""
+    user = ProfileFactory().user
+    paypal.has('I-OLD', began=-60)
+    deliver(client, settings, user, 'I-OLD')
+    paypal.has('I-NEW', began=-2)
+    deliver(client, settings, user, 'I-NEW', event_id='evt-2')
+    paypal.subscriptions['I-OLD']['plan_id'] = 'P-UNKNOWN'
+    paypal.has('I-NEW', 'EXPIRED', began=-2)
+
+    assert deliver(client, settings, user, 'I-NEW', 'BILLING.SUBSCRIPTION.EXPIRED', 'evt-3') == 503
+    assert membership(user) == ('backer', 'paypal', 'I-NEW')
+
+
 @pytest.mark.parametrize('other', ['EXPIRED', 'SUSPENDED', 'gone', 'cancelled and over'])
 def test_a_subscription_that_covers_nothing_takes_over_nothing(client, settings, paypal, other):
     user = ProfileFactory().user

@@ -22,7 +22,7 @@ from core.models import EmailLog
 from notifications.models import Notification
 from tests.factories import ProfileFactory
 from users.constants import PAYPAL_LADDER_PLANS
-from users.models import CustomUser, SubscriptionPeriod
+from users.models import CustomUser, PaymentEvent, SubscriptionPeriod
 from users.services import membership_reconciliation as reconciliation
 from users.services.paypal_service import PayPalService
 
@@ -152,6 +152,13 @@ def test_members_who_are_paying_need_no_attention(providers):
     assert result.complete and result.findings == []
     assert result.counts['paying'] == result.counts['premium'] == 2
     assert providers.invoice_requests == [], 'a paying member costs no extra request'
+
+
+def test_a_payment_event_that_was_never_handled_is_in_the_report(providers):
+    event = PaymentEvent.objects.create(provider='paypal', event_id='evt-1', event_type='BILLING.SUBSCRIPTION.EXPIRED')
+    PaymentEvent.objects.update(received_at=timezone.now() - timedelta(days=4))
+    (finding,) = report().findings
+    assert finding.kind == 'event_not_handled' and f'event {event.pk},' in finding.detail
 
 
 def test_a_failed_renewal_is_reported_by_the_date_that_was_paid_for(providers):

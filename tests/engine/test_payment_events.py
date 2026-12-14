@@ -393,11 +393,12 @@ def test_a_paypal_subscription_left_behind_takes_over_when_stripe_ends(paypal, v
     assert emails(paypal.user, 'subscription_cancelled') == 0
 
 
-@pytest.mark.parametrize('owner, step', [
-    (payment_events.StripeEvent, 'prepare'),            # just before the lock
-    (SubscriptionService, 'lock_member'),               # and while it is held
+@pytest.mark.parametrize('owner, step, when', [
+    (payment_events.StripeEvent, 'prepare', 'after'),                   # just before the lock
+    (SubscriptionService, 'update_user_subscription', 'before'),        # and at the last moment, under the lock
 ])
-def test_an_ending_seen_by_another_event_still_looks_for_the_other_subscription(paypal, via_stripe, owner, step):
+def test_an_ending_seen_by_another_event_still_looks_for_the_other_subscription(
+        paypal, via_stripe, owner, step, when):
     """An ordinary update reads "active", so it does not ask PayPal about anything. Before it changes anything, the
     ending has refreshed our copy. It must not end the membership on that, with nobody having asked PayPal."""
     CustomUser.objects.filter(pk=via_stripe.user.pk).update(stripe_customer_id=None)
@@ -406,10 +407,16 @@ def test_an_ending_seen_by_another_event_still_looks_for_the_other_subscription(
     via_stripe.start('evt-s')
     real = getattr(owner, step)
 
-    def the_ending_refreshes_meanwhile(*args):
-        answer = real(*args)
+    def refresh():
         via_stripe.status = 'canceled'
         via_stripe.refresh_the_copy()
+
+    def the_ending_refreshes_meanwhile(*args):
+        if when == 'before':
+            refresh()
+        answer = real(*args)
+        if when == 'after':
+            refresh()
         return answer
 
     with patch.object(owner, step, the_ending_refreshes_meanwhile):
