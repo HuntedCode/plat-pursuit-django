@@ -180,12 +180,13 @@ class DonationService:
         """
         Handle checkout.session.completed for donation payments.
 
-        Called from stripe_webhook when mode='payment' and type='fundraiser_donation'.
+        Called for a webhook event with mode='payment' and type='fundraiser_donation'.
+        Returns True if a pending donation was found and completed, False otherwise.
         """
         donation_id = session_data.get('metadata', {}).get('donation_id')
         if not donation_id:
             logger.warning("Stripe donation webhook missing donation_id in metadata")
-            return
+            return False
 
         try:
             donation = Donation.objects.select_related('fundraiser', 'profile', 'user').get(
@@ -193,9 +194,10 @@ class DonationService:
             )
         except Donation.DoesNotExist:
             logger.info(f"Donation {donation_id} not found or already completed")
-            return
+            return False
 
         DonationService.complete_donation(donation)
+        return True
 
     @staticmethod
     def handle_paypal_capture_completed(resource):

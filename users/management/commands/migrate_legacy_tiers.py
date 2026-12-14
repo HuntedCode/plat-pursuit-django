@@ -232,10 +232,10 @@ class Command(BaseCommand):
             ))
         self.stdout.write('')
 
-    def _report_changed(self, user, label, was, results):
+    def _report_changed(self, user, label, was, results, note=''):
         """A payment event got there first, so what this run decided no longer fits. Never write over it."""
         self.stdout.write(self.style.ERROR(
-            f'  [CHANGED] {label} - had {was} when this run started and has {user.premium_tier!r} now. Left alone.'
+            f'  [CHANGED] {label} - had {was} when this run started and has {user.premium_tier!r} now. {note}Their tier was left alone.'
         ))
         results['errors'] += 1
 
@@ -430,7 +430,7 @@ class Command(BaseCommand):
         with transaction.atomic():
             SubscriptionService.lock_member(user)
             if user.premium_tier not in (was, target_slug):
-                self._report_changed(user, label, was, results)
+                self._report_changed(user, label, was, results, 'The price HAS moved. ')
                 return
             user.premium_tier = target_slug
             user.save(update_fields=['premium_tier'])

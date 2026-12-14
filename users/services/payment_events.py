@@ -12,7 +12,7 @@ the provider sends the event again (Stripe and PayPal both do so for about three
 stays in the table and the membership report lists it. Nothing here retries by itself.
 """
 import logging
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from django.db import transaction
 from django.db.models import F
@@ -21,13 +21,23 @@ from djstripe.models import Event as StripeMirrorEvent, Subscription
 
 from users.models import CustomUser, PaymentEvent
 from users.services.access_rule import STRIPE_LIVE
-from users.services.paypal_service import ACTIVATED, Facts, PayPalService, Unsettled
-from users.services.subscription_service import MEMBERSHIP_FIELDS, Replacement, SubscriptionService
+from users.services.paypal_service import ACTIVATED, Facts, PayPalService
+from users.services.subscription_service import MEMBERSHIP_FIELDS, Replacement, SubscriptionService, Unsettled
 
 logger = logging.getLogger('psn_api')
 
 #: How often to start over when the membership changed between asking the provider and taking the lock.
 ROUNDS = 3
+
+
+class MembershipChanged(Exception):
+    """Things changed while the provider was being asked, so the answer may no longer fit."""
+
+
+class StripeFacts(NamedTuple):
+    """What was found out before anything was locked."""
+    goes_on: bool                               # our copy has a live subscription for this customer
+    replacement: Optional[Replacement] = None   # looked for only when it has none
 
 
 class StripeEvent:
@@ -55,26 +65,33 @@ class StripeEvent:
             return None
         return CustomUser.objects.filter(stripe_customer_id=customer_id).first()
 
-    def prepare(self, member: Optional[CustomUser]) -> Optional[Replacement]:
+    def refresh(self) -> None:
         """Bring our copy of Stripe's data up to date, which is what the change is worked out from."""
         seen_before = StripeMirrorEvent.objects.filter(id=self.id).exists()
         stored = StripeMirrorEvent.process(self.payload)
         if seen_before:
             # dj-stripe only refreshes the copy the first time it sees an event, and this is a later attempt.
             stored.invoke_webhook_handlers()
-        if member is None or member.subscription_provider != 'stripe':
-            return None
-        if Subscription.objects.filter(customer__id=member.stripe_customer_id,
-                                       stripe_data__status__in=STRIPE_LIVE).exists():
-            return None
-        return PayPalService.find_replacement(member)
 
-    def apply(self, replacement: Optional[Replacement]) -> bool:
+    def _goes_on(self) -> bool:
+        return Subscription.objects.filter(customer__id=self.resource.get('customer') or '',
+                                           stripe_data__status__in=STRIPE_LIVE).exists()
+
+    def prepare(self, member: Optional[CustomUser]) -> StripeFacts:
+        self.refresh()
+        goes_on = self._goes_on()
+        if goes_on or member is None or member.subscription_provider != 'stripe':
+            return StripeFacts(goes_on)
+        return StripeFacts(goes_on, PayPalService.find_replacement(member))
+
+    def apply(self, facts: StripeFacts) -> bool:
         if self.is_donation:
             from fundraiser.services.donation_service import DonationService
-            DonationService.handle_stripe_payment_completed(self.resource)
-            return True
-        return SubscriptionService.handle_webhook_event(self.type, self.resource, replacement)
+            return DonationService.handle_stripe_payment_completed(self.resource)
+        if self._goes_on() != facts.goes_on:
+            # Another event refreshed the copy. If the membership ends by it, nobody has looked for a replacement.
+            raise MembershipChanged("our copy of Stripe's data kept changing at the same moment")
+        return SubscriptionService.handle_webhook_event(self.type, self.resource, facts.replacement)
 
 
 class PayPalEvent:
@@ -93,6 +110,9 @@ class PayPalEvent:
     def member(self) -> Optional[CustomUser]:
         return PayPalService.member_for(self.type, self.resource)
 
+    def refresh(self) -> None:
+        """Nothing to do: we keep no copy of PayPal's data."""
+
     def prepare(self, member: Optional[CustomUser]) -> Facts:
         return PayPalService.gather_facts(self.type, self.resource)
 
@@ -104,10 +124,6 @@ class PayPalEvent:
             from fundraiser.services.donation_service import DonationService
             return DonationService.handle_paypal_capture_completed(self.resource)
         return PayPalService.handle_webhook_event(self.type, self.resource, facts)
-
-
-class MembershipChanged(Exception):
-    """The membership changed while the provider was being asked, so the answer may no longer fit it."""
 
 
 def process(event) -> bool:
@@ -124,7 +140,9 @@ def process(event) -> bool:
         PaymentEvent.objects.filter(pk=record.pk).update(attempts=F('attempts') + 1, last_error='')
         for attempt in range(1, ROUNDS + 1):
             try:
-                _handle(event, record.pk)
+                if not _handle(event, record.pk):
+                    # Our refresh may have saved an older state than the delivery that finished had read.
+                    event.refresh()
                 return True
             except MembershipChanged:
                 if attempt == ROUNDS:
@@ -135,7 +153,8 @@ def process(event) -> bool:
         return record is not None and _completed_after_all(record.pk, error)
 
 
-def _handle(event, record_id: int) -> None:
+def _handle(event, record_id: int) -> bool:
+    """One attempt. False when another delivery of the same event has finished it."""
     member = event.member()
     before = _membership(member)
     if member is not None:
@@ -144,7 +163,7 @@ def _handle(event, record_id: int) -> None:
     with transaction.atomic():
         record = PaymentEvent.objects.select_for_update().get(pk=record_id)
         if record.completed_at:
-            return   # the same event was delivered twice at once, and the other one has just finished
+            return False
         member = event.member()
         if member is not None:
             SubscriptionService.lock_member(member)
@@ -156,9 +175,9 @@ def _handle(event, record_id: int) -> None:
         record.user = member
         record.result = PaymentEvent.HANDLED if handled else PaymentEvent.IGNORED
         record.unlinked_subscription_id = _unlinked_by(event, member, linked, handled)
-        record.last_error = ''
         record.completed_at = timezone.now()
         record.save()
+    return True
 
 
 def _membership(member: Optional[CustomUser]) -> Optional[tuple]:

@@ -16,12 +16,14 @@ from typing import NamedTuple, Optional
 from django.conf import settings
 from django.core.cache import cache
 from django.db import transaction
+from django.db.models import Max
 from django.utils import timezone
 from users.constants import PAYPAL_PLANS, PAYPAL_PLAN_TO_TIER
 from users.services.access_rule import (
-    END, KEEP, PAYPAL_STOPPED, STRIPE_LIVE, STRIPE_NEVER_STARTED, UNKNOWN, judge_paypal, moment,
+    END, KEEP, PAYPAL_RENEWAL_MARGIN, PAYPAL_STOPPED, STRIPE_LIVE, STRIPE_NEVER_STARTED, UNKNOWN, judge_paypal,
+    moment,
 )
-from users.services.subscription_service import Replacement, SubscriptionService, after_commit
+from users.services.subscription_service import Replacement, SubscriptionService, Unsettled, after_commit
 
 logger = logging.getLogger('psn_api')
 
@@ -30,13 +32,6 @@ PAYPAL_TOKEN_CACHE_KEY = f'paypal_access_token:{settings.PAYPAL_MODE}'
 ACTIVATED = 'BILLING.SUBSCRIPTION.ACTIVATED'
 #: The events that end access.
 ENDINGS = frozenset({'BILLING.SUBSCRIPTION.SUSPENDED', 'BILLING.SUBSCRIPTION.EXPIRED'})
-
-
-class Unsettled(Exception):
-    """What an event should do cannot be settled right now. Nothing has been changed, so it should be sent again.
-
-    The message is stored with the event for staff to read, so it never names a person or a provider's id.
-    """
 
 
 class Facts(NamedTuple):
@@ -302,14 +297,15 @@ class PayPalService:
 
     @staticmethod
     def member_for(event_type: str, resource: dict):
-        """The member this event is about, or None. Only an activation may use the id we stamped on the
-        subscription (`custom_id`): until it is handled, nothing else links the two."""
+        """The member this event is about, or None. Until an activation is handled, only the id we stamped on the
+        subscription (`custom_id`) links the two. The other events use it too: one that comes in while the
+        activation is being worked on has to be noticed there (`payment_events._membership`)."""
         from users.models import CustomUser
         subscription_id = PayPalService.subscription_of(event_type, resource)
         if not subscription_id:
             return None
         user = CustomUser.objects.filter(paypal_subscription_id=subscription_id).first()
-        if user is None and event_type == ACTIVATED:
+        if user is None and event_type.startswith('BILLING.SUBSCRIPTION.'):
             try:
                 user = CustomUser.objects.filter(pk=int(resource.get('custom_id') or '')).first()
             except (TypeError, ValueError):
@@ -332,12 +328,28 @@ class PayPalService:
         if event_type == ACTIVATED:
             return PayPalService._facts_for_activation(user, resource['id'])
         if event_type in ENDINGS and PayPalService._is_current(user, resource['id']):
-            subscription = PayPalService._read_now(resource['id'])
-            if (subscription or {}).get('status') == 'ACTIVE':
-                logger.error(f"PayPal {event_type} ignored for user {user.pk}: the subscription is active now")
+            if not PayPalService._has_ended(event_type, PayPalService._read_now(resource['id'])):
+                logger.error(f"PayPal {event_type} ignored for user {user.pk}: the subscription goes on, or it was "
+                             f"cancelled and there is paid time left")
                 return Facts(out_of_date=True)
             return Facts(replacement=PayPalService.find_replacement(user, besides=resource['id']))
         return Facts()
+
+    @staticmethod
+    def _has_ended(event_type: str, subscription: Optional[dict]) -> bool:
+        """Whether an ending still holds, by what PayPal says now."""
+        status = (subscription or {}).get('status')
+        if subscription is None or status in ('SUSPENDED', 'EXPIRED'):
+            return True
+        if status == 'ACTIVE':
+            return False
+        if status != 'CANCELLED':
+            raise Unsettled(f'PayPal says {status or "nothing about the state"}')
+        # Paid, or paid again, and then cancelled: that time is theirs. Our date and PayPal's can differ by a day
+        # or two, so when PayPal itself says the time has expired, so little is no contradiction.
+        until = PayPalService._paid_time_left(subscription)
+        margin = PAYPAL_RENEWAL_MARGIN if event_type == 'BILLING.SUBSCRIPTION.EXPIRED' else timedelta(0)
+        return until is None or until <= timezone.now() + margin
 
     @staticmethod
     def _is_current(user, subscription_id: str) -> bool:
@@ -355,7 +367,7 @@ class PayPalService:
         subscription = PayPalService._read_now(subscription_id)
         status = (subscription or {}).get('status')
         cancel_at = None
-        if status == 'CANCELLED' and not PayPalService._was_activated(user, subscription_id):
+        if status == 'CANCELLED' and not PayPalService._was_given(user, subscription_id, subscription):
             cancel_at = PayPalService._paid_time_left(subscription)
         if status in PAYPAL_STOPPED and not cancel_at:
             logger.error(f"PayPal activation ignored for user {user.pk}: the subscription is {status} now")
@@ -366,12 +378,20 @@ class PayPalService:
         return Facts(out_of_date=not newest, cancel_at=cancel_at)
 
     @staticmethod
-    def _was_activated(user, subscription_id: str) -> bool:
-        """Whether this subscription has given the member access before, so that its end was a real end."""
+    def _was_given(user, subscription_id: str, subscription: dict) -> bool:
+        """Whether an activation has already given the member what the last payment paid for.
+
+        A payment well after the last one we handled is a new one: the membership failed, and they paid again.
+        The payment that belongs to an activation can be dated slightly after it, hence the day in between.
+        """
+        if PayPalService._is_current(user, subscription_id):
+            return True
         from users.models import PaymentEvent
-        return PayPalService._is_current(user, subscription_id) or PaymentEvent.objects.filter(
+        given = PaymentEvent.objects.filter(
             provider='paypal', event_type=ACTIVATED, subscription_id=subscription_id,
-            result=PaymentEvent.HANDLED).exists()
+            result=PaymentEvent.HANDLED).aggregate(last=Max('completed_at'))['last']
+        paid = moment(((subscription.get('billing_info') or {}).get('last_payment') or {}).get('time'))
+        return given is not None and (paid is None or paid <= given + timedelta(days=1))
 
     @staticmethod
     def _paid_time_left(subscription: dict) -> Optional[datetime]:
@@ -434,7 +454,8 @@ class PayPalService:
         from users.models import PaymentEvent
         unlinked = PaymentEvent.objects.filter(user=user).exclude(
             unlinked_subscription_id__in=['', besides]).values_list('unlinked_subscription_id', flat=True)
-        for subscription_id in sorted(set(unlinked)):
+        found = []
+        for subscription_id in set(unlinked):
             subscription = PayPalService._read_now(subscription_id) or {}
             status = subscription.get('status')
             cancel_at = None
@@ -445,8 +466,9 @@ class PayPalService:
             tier = PayPalService.get_tier_from_plan_id(subscription.get('plan_id'))
             if not tier:
                 raise Unsettled('another subscription of this member has a plan we do not know')
-            return Replacement(subscription_id, tier, cancel_at)
-        return None
+            found.append(Replacement(subscription_id, tier, cancel_at))
+        # One that goes on (no end date) before one that was cancelled, and then the one that lasts longest.
+        return max(found, default=None, key=lambda one: (one.cancel_at is None, one.cancel_at or timezone.now()))
 
     @staticmethod
     def _read_now(subscription_id: str) -> Optional[dict]:
@@ -532,6 +554,8 @@ class PayPalService:
                     cancel_at = datetime.fromisoformat(next_billing.replace('Z', '+00:00'))
                 except (ValueError, AttributeError):
                     logger.warning(f"Failed to parse next_billing_time '{next_billing}' for user {user.email}")
+            elif user.paypal_cancel_at:
+                cancel_at = user.paypal_cancel_at   # known already, and better than the guess below
             else:
                 # No expiry date from PayPal, so show a guess of 30 days. It never ends premium: only the
                 # EXPIRED event does, and the membership report lists the member if that never arrives.
@@ -547,8 +571,10 @@ class PayPalService:
             if not facts.replacement:
                 # Payment failed (no retry cycle for PayPal). Always uses is_final_warning=True so the email
                 # shows the urgent/final tone, not the first-warning copy that mentions Stripe-specific retry
-                # behavior.
-                after_commit(lambda: SubscriptionService._send_payment_failed_email(user, is_final_warning=True))
+                # behavior. By the time it is sent they no longer have the tier it is about.
+                failed_tier = user.premium_tier
+                after_commit(lambda: SubscriptionService._send_payment_failed_email(
+                    user, is_final_warning=True, tier=failed_tier))
                 after_commit(lambda: SubscriptionService._send_payment_failed_notification(
                     user, attempt_count=1, is_final=True))
             SubscriptionService.deactivate_subscription(user, 'paypal', event_type, facts.replacement)
@@ -560,19 +586,20 @@ class PayPalService:
 
         elif event_type == 'PAYMENT.SALE.COMPLETED':
             # Send payment succeeded email for renewals (skip if just activated).
-            # PayPal fires ACTIVATED then SALE.COMPLETED in quick succession on
-            # first payment, so check if a welcome email was logged in the last
-            # 5 minutes to avoid double-emailing.
-            from core.models import EmailLog
-            recent_welcome = EmailLog.objects.filter(
-                user=user,
-                email_type='subscription_welcome',
-                created_at__gte=timezone.now() - timedelta(minutes=5),
+            # PayPal fires ACTIVATED then SALE.COMPLETED in quick succession on the first payment, and the
+            # activation sends a welcome email.
+            from users.models import PaymentEvent
+            just_activated = PaymentEvent.objects.filter(
+                provider='paypal', event_type=ACTIVATED, subscription_id=subscription_id,
+                result=PaymentEvent.HANDLED, completed_at__gte=timezone.now() - timedelta(minutes=5),
             ).exists()
-            if not recent_welcome:
+            if not just_activated:
                 tier_name = SubscriptionService.get_tier_display_name(user.premium_tier) if user.premium_tier else 'Premium'
                 after_commit(lambda: SubscriptionService._send_payment_succeeded_email(user, tier_name))
             logger.info(f"PayPal renewal payment for user {user.email}")
+
+        else:
+            return False   # another kind of event, and nothing to do for it
         return True
 
     @staticmethod

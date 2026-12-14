@@ -162,11 +162,12 @@ def _report_flag_differences(report):
 # ── What the providers say ───────────────────────────────────────────────────────────────────────────────
 
 def _report_open_events(report, now):
-    """Events we did not finish, unless a later one of the same kind for that subscription was finished."""
+    """Events we did not finish, unless a later one of the same kind for that subscription was. One that staff
+    closed says nothing about the others."""
     finished_later = PaymentEvent.objects.filter(
         provider=OuterRef('provider'), event_type=OuterRef('event_type'),
         subscription_id=OuterRef('subscription_id'), received_at__gt=OuterRef('received_at'),
-        completed_at__isnull=False).exclude(subscription_id='')
+        completed_at__isnull=False).exclude(subscription_id='').exclude(result=PaymentEvent.CLOSED)
     for event in PaymentEvent.objects.filter(
             ~Exists(finished_later), completed_at__isnull=True, received_at__lt=now - EVENT_SETTLING_TIME,
     ).order_by('received_at'):

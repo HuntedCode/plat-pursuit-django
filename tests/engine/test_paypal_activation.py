@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 import requests
+from django.core import mail
 from django.core.cache import cache
 from django.urls import reverse
 from django.utils import timezone
@@ -21,8 +22,8 @@ from core.models import EmailLog
 from tests.factories import ProfileFactory
 from users.constants import PAYPAL_LADDER_PLANS
 from users.models import PaymentEvent, SubscriptionPeriod
-from users.services.paypal_service import Facts, PayPalService, Unsettled
-from users.services.subscription_service import SubscriptionService
+from users.services.paypal_service import Facts, PayPalService
+from users.services.subscription_service import Replacement, SubscriptionService, Unsettled
 
 pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now')]
 
@@ -225,8 +226,9 @@ def test_a_late_activation_does_not_bring_back_an_ended_membership(client, setti
     user = ProfileFactory().user
     paypal.has('I-A')
     deliver(client, settings, user, 'I-A')
-    paypal.has('I-A', status)
+    paypal.has('I-A', 'EXPIRED')
     deliver(client, settings, user, 'I-A', 'BILLING.SUBSCRIPTION.EXPIRED', 'evt-2')
+    paypal.has('I-A', status)
 
     assert deliver(client, settings, user, 'I-A', event_id='evt-late') == 200
 
@@ -472,13 +474,63 @@ def test_a_cancelled_subscription_with_no_payment_date_is_not_guessed_at(client,
 def test_paid_time_is_not_given_twice(client, settings, paypal):
     """It gave access before and that ended, so a late copy of its activation must not bring it back."""
     user = ProfileFactory().user
-    paypal.has('I-A')
-    deliver(client, settings, user, 'I-A')
+    suspended_member(client, settings, paypal, user)
     cancelled(paypal, 'I-A', paid=-3)
-    deliver(client, settings, user, 'I-A', 'BILLING.SUBSCRIPTION.EXPIRED', 'evt-2')
 
     assert deliver(client, settings, user, 'I-A', event_id='evt-late') == 200
     assert membership(user) == (None, None, None)
+
+
+def test_a_payment_after_the_membership_failed_gives_its_time_even_when_cancelled_at_once(client, settings, paypal):
+    """Suspended, paid again, and cancelled before the second activation was handled. They paid for a month."""
+    user = ProfileFactory().user
+    suspended_member(client, settings, paypal, user)
+    PaymentEvent.objects.update(completed_at=timezone.now() - timedelta(days=40))
+    cancelled(paypal, 'I-A', paid=-3, began=-40)
+
+    assert deliver(client, settings, user, 'I-A', event_id='evt-again') == 200
+    assert membership(user) == ('backer', 'paypal', 'I-A')
+    assert user.paypal_cancel_at > timezone.now() + timedelta(days=20)
+
+
+def suspended_member(client, settings, paypal, user):
+    paypal.has('I-A')
+    deliver(client, settings, user, 'I-A')
+    paypal.has('I-A', 'SUSPENDED')
+    deliver(client, settings, user, 'I-A', 'BILLING.SUBSCRIPTION.SUSPENDED', 'evt-2')
+    assert membership(user) == (None, None, None)
+
+
+def test_a_cancellation_that_comes_in_while_the_activation_is_worked_on_is_not_lost(client, settings, paypal):
+    """It changes nothing itself, because nothing is linked yet. The activation has to notice it and ask again."""
+    user = ProfileFactory().user
+    paypal.has('I-A')
+
+    def cancelled_meanwhile(sub_id):
+        answer = dict(paypal.read(sub_id))
+        if len(paypal.asked) == 1:
+            cancelled(paypal, 'I-A', paid=-1)
+            assert deliver(client, settings, user, 'I-A', 'BILLING.SUBSCRIPTION.CANCELLED', 'evt-c') == 200
+        return answer
+
+    with patch.object(PayPalService, 'get_subscription_details', side_effect=cancelled_meanwhile):
+        assert deliver(client, settings, user, 'I-A') == 200
+
+    assert membership(user) == ('backer', 'paypal', 'I-A')
+    assert user.paypal_cancel_at, 'it looks like a membership that goes on'
+
+
+def test_a_cancellation_without_a_date_keeps_the_date_we_know(client, settings, paypal):
+    user = ProfileFactory().user
+    cancelled(paypal, 'I-A', paid=-3)
+    deliver(client, settings, user, 'I-A')
+    user.refresh_from_db()
+    known = user.paypal_cancel_at
+    assert known
+
+    assert deliver(client, settings, user, 'I-A', 'BILLING.SUBSCRIPTION.CANCELLED', 'evt-c') == 200
+    user.refresh_from_db()
+    assert user.paypal_cancel_at == known
 
 
 def test_a_paid_then_cancelled_subscription_does_not_replace_a_live_one(client, settings, paypal):
@@ -522,6 +574,82 @@ def test_an_ending_that_cannot_be_checked_is_sent_again_and_access_is_kept(clien
     assert membership(user) == (None, None, None)
 
 
+def test_a_late_failure_does_not_take_the_time_they_paid_for_since(client, settings, paypal):
+    """The payment failed, they paid again and then cancelled. Only then does the failure come in."""
+    user = ProfileFactory().user
+    paypal.has('I-A')
+    deliver(client, settings, user, 'I-A')
+    cancelled(paypal, 'I-A', paid=-3)
+    sent = EmailLog.objects.count()
+
+    assert deliver(client, settings, user, 'I-A', 'BILLING.SUBSCRIPTION.SUSPENDED', 'evt-2') == 200
+    assert membership(user) == ('backer', 'paypal', 'I-A')
+    assert EmailLog.objects.count() == sent
+
+
+@pytest.mark.parametrize('ending, paid, ends', [
+    ('BILLING.SUBSCRIPTION.EXPIRED', -29.5, True),       # about a day left by our count: PayPal says it is over
+    ('BILLING.SUBSCRIPTION.EXPIRED', -10, False),        # weeks left: one of the two is wrong, so keep access
+    ('BILLING.SUBSCRIPTION.SUSPENDED', -50, True),
+])
+def test_an_ending_of_a_cancelled_subscription_goes_by_the_paid_time(client, settings, paypal, ending, paid, ends):
+    user = ProfileFactory().user
+    paypal.has('I-A')
+    deliver(client, settings, user, 'I-A')
+    cancelled(paypal, 'I-A', paid=paid)
+
+    assert deliver(client, settings, user, 'I-A', ending, 'evt-2') == 200
+    assert membership(user) == ((None, None, None) if ends else ('backer', 'paypal', 'I-A'))
+
+
+@pytest.mark.parametrize('answer', [{}, {'status': 'APPROVAL_PENDING'}, {'status': 'CANCELLED'}])
+def test_an_ending_that_paypal_does_not_bear_out_keeps_access(client, settings, paypal, answer):
+    user = ProfileFactory().user
+    paypal.has('I-A')
+    deliver(client, settings, user, 'I-A')
+    paypal.subscriptions['I-A'] = answer
+
+    assert deliver(client, settings, user, 'I-A', 'BILLING.SUBSCRIPTION.EXPIRED', 'evt-2') == 503
+    assert membership(user) == ('backer', 'paypal', 'I-A')
+
+
+def test_the_email_about_a_failed_payment_names_the_plan_it_was_for(client, settings, paypal):
+    user = ProfileFactory().user
+    paypal.has('I-A')
+    deliver(client, settings, user, 'I-A', tier='patron')
+    paypal.has('I-A', 'SUSPENDED')
+    mail.outbox.clear()
+
+    deliver(client, settings, user, 'I-A', 'BILLING.SUBSCRIPTION.SUSPENDED', 'evt-2')
+
+    (sent,) = mail.outbox
+    assert 'Patron' in sent.body + ''.join(str(part) for part, _ in sent.alternatives)
+
+
+def test_the_first_payment_sends_no_second_email_and_a_renewal_does(client, settings, paypal):
+    user = ProfileFactory().user
+    paypal.has('I-A')
+    deliver(client, settings, user, 'I-A')
+    EmailLog.objects.all().delete()                       # the welcome email can still be on its way
+
+    def pay(event_id):
+        client.post(reverse('paypal_webhook'), content_type='application/json', data=json.dumps({
+            'id': event_id, 'event_type': 'PAYMENT.SALE.COMPLETED', 'resource': {'billing_agreement_id': 'I-A'}}))
+        return EmailLog.objects.filter(user=user, email_type='payment_succeeded').count()
+
+    assert pay('evt-sale-1') == 0
+    PaymentEvent.objects.update(completed_at=timezone.now() - timedelta(days=30))
+    assert pay('evt-sale-2') == 1
+
+
+def test_another_kind_of_event_is_not_called_handled(client, settings, paypal):
+    user = ProfileFactory().user
+    paypal.has('I-A')
+    deliver(client, settings, user, 'I-A')
+    assert deliver(client, settings, user, 'I-A', 'BILLING.SUBSCRIPTION.UPDATED', 'evt-2') == 200
+    assert PaymentEvent.objects.get(event_id='evt-2').result == 'ignored'
+
+
 # ── two subscriptions at once ────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize('ending', ENDINGS)
@@ -557,6 +685,20 @@ def test_a_subscription_that_was_refused_takes_over_when_the_current_one_ends(cl
 
     assert membership(user) == ('backer', 'paypal', 'I-OLD')
     assert user.paypal_cancel_at > timezone.now()
+
+
+def test_the_subscription_that_goes_on_is_chosen_over_one_that_was_cancelled(client, settings, paypal):
+    user = ProfileFactory().user
+    for n, sub_id in enumerate(['I-1', 'I-2', 'I-3', 'I-4']):
+        paypal.has(sub_id, began=-40 + n)
+        deliver(client, settings, user, sub_id, event_id=f'evt-{sub_id}')
+    cancelled(paypal, 'I-1', paid=-3)
+    cancelled(paypal, 'I-2', paid=-20)
+    paypal.subscriptions['I-3']['plan_id'] = PAYPAL_LADDER_PLANS['live']['patron']['monthly']
+    assert PayPalService.find_replacement(user, besides='I-4') == Replacement('I-3', 'patron')
+
+    paypal.has('I-3', 'EXPIRED')
+    assert PayPalService.find_replacement(user, besides='I-4').subscription_id == 'I-1', 'the one that lasts longest'
 
 
 @pytest.mark.parametrize('other', ['EXPIRED', 'SUSPENDED', 'gone', 'cancelled and over'])

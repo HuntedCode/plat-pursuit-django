@@ -8,8 +8,11 @@ from unittest.mock import patch
 
 import pytest
 from django.db import connection
+from django.utils import timezone
 
 from core.models import EmailLog
+from fundraiser.models import Donation, Fundraiser
+from fundraiser.services.donation_service import DonationService
 from tests import concurrency
 from tests.factories import ProfileFactory
 from users.constants import PAYPAL_LADDER_PLANS
@@ -91,6 +94,41 @@ def test_the_same_event_twice_at_once_is_handled_once(paypal, hold):
     assert membership(user) == ('backer', 'I-A')
     assert PaymentEvent.objects.get().result == 'handled'
     assert EmailLog.objects.filter(user=user, email_type='subscription_welcome').count() == 1
+
+
+def test_the_same_donation_twice_at_once_is_completed_once(monkeypatch):
+    """No member is locked for a donation, so only the event itself keeps the second delivery waiting."""
+    fundraiser = Fundraiser.objects.create(name='Art', slug='art', description='x', start_date=timezone.now())
+    donation = Donation.objects.create(fundraiser=fundraiser, amount=10, provider='paypal', status='pending',
+                                       provider_transaction_id='pending_1')
+    reached, release = threading.Event(), threading.Event()
+    real = DonationService.handle_paypal_capture_completed
+
+    def held(resource):
+        result = real(resource)
+        if threading.current_thread().name == 'held':
+            reached.set()
+            assert release.wait(concurrency.JOIN_SECONDS)
+        return result
+
+    monkeypatch.setattr(DonationService, 'handle_paypal_capture_completed', staticmethod(held))
+    receipts = []
+    monkeypatch.setattr(DonationService, '_send_donation_receipt_email', staticmethod(receipts.append))
+    monkeypatch.setattr(DonationService, '_send_donation_notification', staticmethod(lambda d: None))
+    monkeypatch.setattr(DonationService, '_send_discord_notification', staticmethod(lambda d: None))
+
+    def paid():
+        return process(PayPalEvent({'event_type': 'PAYMENT.CAPTURE.COMPLETED', 'resource': {
+            'id': 'CAP-1', 'custom_id': str(donation.pk)}}, 'evt-d'))
+
+    first = concurrency.start(paid, 'held')
+    assert reached.wait(concurrency.JOIN_SECONDS)
+    second = concurrency.start(paid, 'other')
+    second.wait_until_blocked()
+    release.set()
+
+    assert (first.finish(), second.finish()) == (True, True)
+    assert len(receipts) == 1
 
 
 @pytest.mark.parametrize('first', ['the ending', 'the new membership'])

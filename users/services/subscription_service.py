@@ -72,7 +72,7 @@ class MembershipStatus(NamedTuple):
     stripe_sub: Optional[Subscription] = None  # the djstripe row the state was read from
 
 
-#: Who pays, how, and what it gives them. These change together, so they are only written with the row locked.
+#: Who pays, how, and what it gives them. They change together, so whoever changes a membership locks the row first.
 MEMBERSHIP_FIELDS = ('premium_tier', 'gifted_tier', 'subscription_provider', 'stripe_customer_id',
                      'paypal_subscription_id', 'paypal_cancel_at')
 
@@ -82,6 +82,13 @@ class Replacement(NamedTuple):
     subscription_id: str
     tier: str
     cancel_at: Optional[datetime] = None
+
+
+class Unsettled(Exception):
+    """What an event should do cannot be settled right now. Nothing has been changed, so it should be sent again.
+
+    The message is stored with the event for staff to read, so it never names a person or a provider's id.
+    """
 
 
 def after_commit(fn) -> None:
@@ -795,9 +802,9 @@ class SubscriptionService:
             if tier:
                 return SubscriptionService.activate_subscription(user, tier, 'stripe', event_type)
             else:
-                logger.warning(f"Unknown product ID {product_id} for user {user.email}")
-                SubscriptionService.deactivate_subscription(user, 'stripe', event_type)
-                return False
+                # They are paying for something, so neither end what they have nor call the event handled.
+                logger.error(f"Unknown product ID {product_id} for user {user.pk}")
+                raise Unsettled('the Stripe product is not one of ours')
         else:
             # Check for past_due (payment failing, Stripe still retrying).
             # Keep premium features active but close SubscriptionPeriod
@@ -973,7 +980,8 @@ class SubscriptionService:
     # ── Payment failure and cancellation notifications ───────────────────
 
     @staticmethod
-    def _send_payment_failed_email(user, is_final_warning: bool, triggered_by: str = 'webhook') -> bool:
+    def _send_payment_failed_email(user, is_final_warning: bool, triggered_by: str = 'webhook',
+                                   tier: str = None) -> bool:
         """
         Send payment failure email via EmailService.
 
@@ -981,6 +989,7 @@ class SubscriptionService:
             user: CustomUser instance
             is_final_warning: True for final attempt (premium at risk), False for first warning
             triggered_by: Origin of the email ('webhook', 'admin_manual', etc.)
+            tier: The tier it is about, when the member has already lost it
 
         Returns:
             bool: True if email was sent successfully
@@ -988,6 +997,7 @@ class SubscriptionService:
         from users.services.email_preference_service import EmailPreferenceService
         from core.services.email_service import EmailService
 
+        tier = tier or user.premium_tier
         email_type = 'payment_failed_final' if is_final_warning else 'payment_failed'
         subject = (
             "Action Required: Your PlatPursuit subscription is at risk"
@@ -1012,7 +1022,7 @@ class SubscriptionService:
             except stripe.error.StripeError:
                 logger.exception("Failed to create billing portal session for payment failed email")
 
-        tier_name = SubscriptionService.get_tier_display_name(user.premium_tier) if user.premium_tier else 'Premium'
+        tier_name = SubscriptionService.get_tier_display_name(tier) if tier else 'Premium'
         username = user.profile.psn_username if hasattr(user, 'profile') else user.email.split('@')[0]
 
         context = {

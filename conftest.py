@@ -259,10 +259,38 @@ def profile(db):
 
 
 @pytest.fixture
-def on_commit_now(monkeypatch):
-    """Run `transaction.on_commit` callbacks on the spot. An ordinary test never commits, so without this they
-    never run, and a test that nothing was sent would pass whatever the code does."""
-    monkeypatch.setattr('django.db.transaction.on_commit', lambda fn, using=None, robust=False: fn())
+def on_commit_now(db, monkeypatch):
+    """Run `transaction.on_commit` callbacks when the code under test would really commit: as its outermost
+    `atomic()` ends. An ordinary test sits in a transaction of its own that never commits, so without this they
+    never run, and a test that nothing was sent would pass whatever the code does. Not on the spot either: a
+    callback that reads an object after the change would then see it from before."""
+    from django.db import connection, transaction
+
+    depth = len(connection.savepoint_ids)
+    register, leave = transaction.on_commit, transaction.Atomic.__exit__
+
+    def run_if_committed():
+        if len(connection.savepoint_ids) > depth:
+            return
+        callbacks, connection.run_on_commit = connection.run_on_commit, []
+        for _, fn, robust in callbacks:
+            try:
+                fn()
+            except Exception:
+                if not robust:
+                    raise
+
+    def on_commit(fn, using=None, robust=False):
+        register(fn, using=using, robust=robust)
+        run_if_committed()
+
+    def exit_and_run(self, exc_type, exc_value, traceback):
+        leave(self, exc_type, exc_value, traceback)
+        if exc_type is None:
+            run_if_committed()
+
+    monkeypatch.setattr(transaction, 'on_commit', on_commit)
+    monkeypatch.setattr(transaction.Atomic, '__exit__', exit_and_run)
 
 
 @pytest.fixture

@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import pytest
 import stripe
 from django.contrib import admin
+from django.contrib.auth.models import Permission
 from django.core.cache import cache
 from django.db import OperationalError
 from django.urls import reverse
@@ -235,6 +236,13 @@ def test_a_worker_killed_halfway_leaves_the_event_open(provider):
     assert provider.membership() == (None, None, False)
     event = PaymentEvent.objects.get()
     assert (event.completed_at, event.attempts, event.last_error) == (None, 1, ''), 'empty means interrupted'
+
+    with failing_halfway(RuntimeError()):
+        provider.start()
+    with failing_halfway(SystemExit), pytest.raises(SystemExit):
+        provider.start()
+    event.refresh_from_db()
+    assert (event.attempts, event.last_error) == (3, ''), 'the reason belonged to the attempt before'
     assert provider.start() == 200
     assert provider.membership() == ('backer', provider.name, True)
 
@@ -259,6 +267,67 @@ def test_the_stripe_copy_is_refreshed_again_on_a_later_attempt(via_stripe):
     assert via_stripe.start() == 200
     assert via_stripe.asked == 2
     assert via_stripe.membership() == (None, None, False), 'it went by the copy from the first attempt'
+
+
+def test_an_older_read_of_stripe_that_is_saved_last_does_not_decide(via_stripe):
+    """Two events about one subscription overlap. The ending saves "canceled" in our copy, and then the other one,
+    which had read Stripe earlier, saves "active" over it. So the ending sees a membership that goes on, changes
+    nothing and is done. The other one has to notice that an event was handled meanwhile, and look again."""
+    via_stripe.start()
+    save = via_stripe.refresh_the_copy
+    reads = []
+
+    def overlapping(*args):
+        reads.append(via_stripe.status)
+        if len(reads) == 1:                              # the update: it has read "active", and is slow to save it
+            via_stripe.status = 'canceled'
+            assert via_stripe.send('customer.subscription.deleted', 'evt-end') == 200
+        elif len(reads) == 2:                            # the ending: its "canceled" is overwritten at once
+            via_stripe.status = 'active'
+            save()
+            via_stripe.status = 'canceled'
+        else:
+            save()
+
+    with patch.object(StripeMirrorEvent, 'invoke_webhook_handlers', side_effect=overlapping):
+        assert via_stripe.send('customer.subscription.updated', 'evt-update') == 200
+
+    assert reads == ['active', 'canceled', 'canceled']
+    assert via_stripe.membership() == (None, None, False)
+
+
+def test_two_deliveries_of_one_event_do_not_leave_an_old_copy_behind(via_stripe):
+    """One has read Stripe and is slow. Meanwhile the membership ends and the other delivery finishes. The slow one
+    then saves what it read long ago. Left like that, the copy would say they still have a subscription."""
+    via_stripe.start()
+    save = via_stripe.refresh_the_copy
+    slow = [True]
+
+    def overlapping(*args):
+        if slow:
+            slow.clear()
+            via_stripe.end()
+            assert via_stripe.send('customer.subscription.updated', 'evt-update') == 200
+            via_stripe.status = 'active'
+            save()
+            via_stripe.status = 'canceled'
+        else:
+            save()
+
+    with patch.object(StripeMirrorEvent, 'invoke_webhook_handlers', side_effect=overlapping):
+        assert via_stripe.send('customer.subscription.updated', 'evt-update') == 200
+
+    assert via_stripe.membership() == (None, None, False)
+    assert Subscription.objects.get(id='sub_a').stripe_data['status'] == 'canceled'
+
+
+def test_a_product_we_do_not_know_keeps_access_and_stays_visible(via_stripe):
+    """They are paying for something. It used to end their membership."""
+    via_stripe.start()
+    with patch.object(SubscriptionService, 'get_tier_from_product_id', return_value=None):
+        assert via_stripe.send('customer.subscription.updated', 'evt-update') == 503
+    assert via_stripe.membership() == ('backer', 'stripe', True)
+    assert PaymentEvent.objects.get(event_id='evt-update').last_error == 'the Stripe product is not one of ours'
 
 
 def test_nothing_is_confirmed_while_our_database_is_away(provider):
@@ -316,6 +385,27 @@ def test_a_paypal_subscription_left_behind_takes_over_when_stripe_ends(paypal, v
     assert emails(paypal.user, 'subscription_cancelled') == 0
 
 
+def test_an_ending_seen_by_another_event_still_looks_for_the_other_subscription(paypal, via_stripe):
+    """An ordinary update reads "active", so it does not ask PayPal about anything. Before it takes the lock, the
+    ending has refreshed our copy. It must not end the membership on that, with nobody having asked PayPal."""
+    CustomUser.objects.filter(pk=via_stripe.user.pk).update(stripe_customer_id=None)
+    CustomUser.objects.filter(pk=paypal.user.pk).update(stripe_customer_id='cus_a')
+    paypal.start('evt-p')
+    via_stripe.start('evt-s')
+    real = payment_events.StripeEvent.prepare
+
+    def the_ending_refreshes_meanwhile(event, member):
+        facts = real(event, member)
+        via_stripe.status = 'canceled'
+        via_stripe.refresh_the_copy()
+        return facts
+
+    with patch.object(payment_events.StripeEvent, 'prepare', the_ending_refreshes_meanwhile):
+        assert via_stripe.send('customer.subscription.updated', 'evt-u') == 200
+    assert paypal.membership() == ('backer', 'paypal', True)
+    assert paypal.user.paypal_subscription_id == 'I-A'
+
+
 # ── donations ────────────────────────────────────────────────────────────────────────────────────────────
 
 @pytest.fixture
@@ -348,6 +438,13 @@ def test_a_donation_is_completed_once_and_kept_when_it_fails(provider, donation)
     donation.refresh_from_db()
     assert donation.status == 'completed' and donation.badge_picks_earned == 1
     assert receipt.call_count == 1
+    assert PaymentEvent.objects.get().result == 'handled'
+
+
+def test_a_donation_that_was_completed_already_is_nothing_to_do(provider, donation):
+    Donation.objects.update(status='completed')
+    assert donate(provider, donation) == 200
+    assert PaymentEvent.objects.get().result == 'ignored'
 
 
 # ── the report ───────────────────────────────────────────────────────────────────────────────────────────
@@ -390,6 +487,7 @@ def test_the_report_lists_what_was_never_handled():
     ({'provider': 'stripe'}, True),
     ({'done': False}, True),
     ({'hours_ago': 200}, True),                  # an earlier one says nothing about this one
+    ({'result': 'closed'}, True),                # staff dealt with that one, not with this one
 ])
 def test_a_failure_is_dropped_once_a_later_one_like_it_was_handled(later, still_listed):
     failed = stored('evt-failed', 100)
@@ -503,6 +601,20 @@ def test_staff_can_still_change_a_tier_and_clearing_it_clears_the_gift_mark(staf
     user.refresh_from_db()
     user.profile.refresh_from_db()
     assert (user.premium_tier or None, user.gifted_tier, user.profile.user_is_premium) == (None, None, False)
+
+
+def test_a_date_staff_changed_is_still_saved_after_the_page_came_back_with_an_error(staff, paypal):
+    paypal.start()
+    page = opened_page(staff, paypal.user) | {'paypal_cancel_at': '2027-05-01 12:00:00'}
+    again = staff.post(reverse('admin:users_customuser_change', args=[paypal.user.pk]), page | {'email': 'no'})
+    assert again.status_code == 200
+    form = _FormValues()
+    form.feed(again.content.decode())
+
+    save_page(staff, paypal.user, form.values, email='right@example.com')
+
+    paypal.user.refresh_from_db()
+    assert paypal.user.paypal_cancel_at and paypal.user.paypal_cancel_at.date().isoformat() == '2027-05-01'
 
 
 # ── saving a password ────────────────────────────────────────────────────────────────────────────────────

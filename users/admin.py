@@ -1,3 +1,4 @@
+from django import forms
 from django.contrib import admin, messages
 from django.contrib.auth.admin import UserAdmin
 from django.utils import timezone
@@ -90,6 +91,10 @@ class CustomUserAdmin(UserAdmin):
     def formfield_for_dbfield(self, db_field, request, **kwargs):
         """The page remembers what each membership field held when it was opened, so that only a field somebody
         changed on it counts as changed (see `save_model`)."""
+        if db_field.name == 'paypal_cancel_at':
+            # One input instead of the admin's date and time pair. When a page comes back with an error, Django
+            # loses what a pair held at first, and the next save would drop the change without a word.
+            kwargs |= {'form_class': forms.DateTimeField, 'widget': forms.DateTimeInput}
         field = super().formfield_for_dbfield(db_field, request, **kwargs)
         if db_field.name in MEMBERSHIP_FIELDS:
             field.show_hidden_initial = True
@@ -182,7 +187,7 @@ class PaymentEventAdmin(admin.ModelAdmin):
     def has_delete_permission(self, request, obj=None):
         return False
 
-    @admin.action(description="Close the selected events (dealt with by hand)", permissions=['view'])
+    @admin.action(description="Close the selected events (dealt with by hand)")
     def close_events(self, request, queryset):
         closed = queryset.filter(completed_at__isnull=True).update(
             completed_at=timezone.now(), result=PaymentEvent.CLOSED)

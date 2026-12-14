@@ -65,7 +65,7 @@ Links a `Donation` to a specific `Badge` (tier 1) via a `OneToOneField`, enforci
 
 ### EmailLog (core/models.py)
 
-General-purpose audit trail for all platform emails. Every email sent or suppressed (due to user preferences) is recorded with `email_type`, `user`, `subject`, `triggered_by`, and optional `metadata`. Used by the subscription admin dashboard to detect duplicate emails (e.g., the PayPal double-email guard).
+General-purpose audit trail for all platform emails. Every email sent or suppressed (due to user preferences) is recorded with `email_type`, `user`, `subject`, `triggered_by`, and optional `metadata`. Used by the subscription admin dashboard. It is a record, not a duplicate check.
 
 ## Key Flows
 
@@ -110,8 +110,12 @@ General-purpose audit trail for all platform emails. Every email sent or suppres
 This is the most critical architectural detail. Both webhook endpoints use a "donation-first" routing pattern:
 
 Both views check the signature and hand the event to `payment_events.process()`. They answer **200 once our work for
-the event is saved, and 503 in every other case**, which makes the provider send it again. See
+the event is saved, and 503 when it is not**, which makes the provider send it again. See
 [How an Event Is Processed](#how-an-event-is-processed).
+
+A delivery whose signature cannot be confirmed gets 400 and is **not stored**, because anybody could have sent it. That
+includes a wrong `PAYPAL_WEBHOOK_ID` and PayPal's own check being unreachable. The provider sends it again, but our
+report cannot list it: a lasting 400 shows only in the provider's dashboard and our log.
 
 **Stripe (`StripeEvent`):**
 ```
@@ -162,6 +166,18 @@ the event is saved, and 503 in every other case**, which makes the provider send
 - **No payload is stored**, only ids, the type, dates and the result. The provider keeps the rest.
 - The stored reason is our own text, or only the name of any other error, because its text could hold personal details.
 
+**Limits worth knowing:**
+
+- A PayPal request may take 30 seconds, and so may a web worker. A very slow PayPal can therefore show up as
+  "interrupted" instead of with a reason.
+- An event that was handled before `PaymentEvent` existed has no row. If it is sent again it is handled again: the
+  membership stays right, but an email can repeat.
+- A Stripe customer id that two members share fails every event for that customer, until one of them is corrected.
+- Deleting an account does not look at `unlinked_subscription_id`. If PayPal still charges for such a subscription, the
+  membership report lists it as one without a member.
+- If cancelling a deleted account's subscription fails (`PAYMENT_SELF_HEAL_ENABLED`, off by default), the event counts
+  as done. The membership report lists that subscription too.
+
 **Everyone who changes a membership calls `SubscriptionService.lock_member(user)` first**, inside their transaction.
 Activation, ending and cancelling already do. Without it two changes at the same moment both start from the old state,
 and the last one to save wins. For the same reason:
@@ -185,12 +201,13 @@ itself**. The [membership report](#the-membership-report) lists the event by our
    **Close the selected events**. It changes no membership.
 
 A failed event leaves the report on its own once a later event of the same type for the same subscription was handled.
+Closing that later one by hand does not count.
 
 ### Subscription Renewal
 
 **Stripe:** The `invoice.paid` event fires on each successful renewal. The handler calls both `update_user_subscription()` (to refresh tier/status) and `handle_payment_succeeded()`. The payment succeeded email is only sent for renewals: `billing_reason == 'subscription_create'` and `amount_paid <= 0` invoices are both skipped.
 
-**PayPal:** The `PAYMENT.SALE.COMPLETED` event fires on renewal. The handler sends a payment succeeded email, but checks for a recent `subscription_welcome` `EmailLog` entry (within 5 minutes) to avoid double-emailing on initial subscription. See Gotchas section for details.
+**PayPal:** The `PAYMENT.SALE.COMPLETED` event fires on renewal. The handler sends a payment succeeded email, but not when the activation was handled in the last 5 minutes, to avoid double-emailing on initial subscription. See Gotchas section for details.
 
 ### Subscription Cancellation
 
@@ -276,7 +293,7 @@ nothing overrides it). Webhook payloads come at the version set on the Stripe ac
 
 ### PayPal Double-Email Guard
 
-PayPal fires `BILLING.SUBSCRIPTION.ACTIVATED` and `PAYMENT.SALE.COMPLETED` in rapid succession on initial subscription. The ACTIVATED handler sends a welcome email; the SALE.COMPLETED handler sends a payment-succeeded email. Without a guard, the user would receive both within seconds. The fix: `PAYMENT.SALE.COMPLETED` checks `EmailLog` for a `subscription_welcome` entry within the last 5 minutes. If found, it skips the payment-succeeded email. This is the only place in the codebase that queries `EmailLog` for deduplication, so be careful adding new email types that fire close together.
+PayPal fires `BILLING.SUBSCRIPTION.ACTIVATED` and `PAYMENT.SALE.COMPLETED` in rapid succession on initial subscription. The ACTIVATED handler sends a welcome email; the SALE.COMPLETED handler sends a payment-succeeded email. Without a guard, the user would receive both within seconds. The fix: `PAYMENT.SALE.COMPLETED` skips its email when a `PaymentEvent` shows that this subscription's activation was handled within the last 5 minutes. It does not look at `EmailLog`, because the welcome email is sent after the commit and may not be recorded yet.
 
 ### Webhook Routing Order Is Load-Bearing
 
@@ -293,7 +310,7 @@ Getting these wrong either revokes access the user paid for or grants indefinite
 
 ### Test vs. Live IDs Must Stay Separate
 
-`users/constants.py` has completely separate product/price/plan ID dictionaries for test and live modes. The mode is determined by `settings.STRIPE_MODE` and `settings.PAYPAL_MODE`. If IDs are mixed (e.g., a live price ID in the test dictionary), webhook events will fail to map to tiers, and `update_user_subscription()` will deactivate the user's subscription due to "unknown product ID." PayPal sandbox plan IDs are currently empty strings (unconfigured), which means PayPal is only testable in live mode.
+`users/constants.py` has completely separate product/price/plan ID dictionaries for test and live modes. The mode is determined by `settings.STRIPE_MODE` and `settings.PAYPAL_MODE`. If IDs are mixed (e.g., a live price ID in the test dictionary), webhook events will fail to map to tiers. The event is then answered with 503, the member keeps what they have, and the membership report lists the event. PayPal sandbox plan IDs are currently empty strings (unconfigured), which means PayPal is only testable in live mode.
 
 ### ACTIVE_PREMIUM_TIERS Is Not PREMIUM_TIER_CHOICES
 
@@ -320,16 +337,24 @@ An event describes a moment that can be days old, so it is only the reason to lo
 
 | What it finds | Result |
 |---|---|
-| Suspended or expired, or cancelled after it already gave access | Ignored. It cannot bring an ended membership back |
-| Cancelled before we ever handled it, with paid time left | Gives access, and shows the date it ends |
+| Suspended or expired | Ignored. It cannot bring an ended membership back |
+| Cancelled, and an earlier activation already gave what the last payment paid for | Ignored, for the same reason |
+| Cancelled, with paid time left that we never gave (cancelled at once, or paid again after a failure) | Gives access, and shows the date it ends |
 | The member has a live Stripe membership | Ignored. Checkout refuses PayPal while Stripe is live, so it is never a real switch |
 | The member has another membership that is still valid and began later | Ignored |
 | The other one began earlier, or has stopped and its paid time is over, or there is none | Gives access |
 | The plan is not one of ours | 503, and it stays visible. Somebody paid for something we do not know |
 | PayPal cannot be read, the state is an unexpected one, or there is no date to compare | 503, and nothing changes |
 
-**An ending (`SUSPENDED`, `EXPIRED`):** if PayPal says the subscription is active now, the event is out of date and
-ignored. If PayPal cannot be read, access is kept and the event is sent again.
+**An ending (`SUSPENDED`, `EXPIRED`):**
+
+| What PayPal says now | Result |
+|---|---|
+| Suspended, expired, or no such subscription | The membership ends |
+| Active | Ignored, the event is out of date |
+| Cancelled, with paid time left | Ignored, that time is theirs. For `EXPIRED`, up to 2 days left still counts as over, because our date and PayPal's can differ by that much |
+| Cancelled, and the paid time is over | The membership ends |
+| Anything else, no payment date, or no answer | 503, and access is kept |
 
 **Two subscriptions at once.** A member can only be linked to one, and the other may still be charging. When an event
 leaves a PayPal subscription without a link, the event's row remembers it (`unlinked_subscription_id`). Before a
@@ -345,7 +370,7 @@ Emails, notifications and Discord calls go through `after_commit()`, which is `t
 
 ### PayPal CANCELLED 30-Day Fallback
 
-If the `BILLING.SUBSCRIPTION.CANCELLED` event arrives without a `next_billing_time` (which can happen for certain PayPal edge cases), the handler sets a 30-day fallback expiry. It is a guess. The membership page and the resubscribe check read it, but it never ends premium: only the `EXPIRED` event does. If that never arrives, the membership report lists the member.
+If the `BILLING.SUBSCRIPTION.CANCELLED` event arrives without a `next_billing_time` (which can happen for certain PayPal edge cases), the handler keeps the date that is already known. If there is none, it sets a 30-day fallback expiry. It is a guess. The membership page and the resubscribe check read it, but it never ends premium: only the `EXPIRED` event does. If that never arrives, the membership report lists the member.
 
 ### Gifted Premium
 
