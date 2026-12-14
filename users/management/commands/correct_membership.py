@@ -75,6 +75,7 @@ class Command(BaseCommand):
             self.stdout.write(f'Last ending: {last.pk}, {last.tier} through {last.provider}, {last.ended_at:%Y-%m-%d}, '
                               f'{last.evidence}{given}')
         if user.premium_tier and user.subscription_provider:
+            self.stdout.write('By the subscriptions we have a record of (--end looks at everything first):')
             self._say(membership_expiry.look(user.pk))
 
     def _end(self, user, options):
@@ -82,20 +83,23 @@ class Command(BaseCommand):
         report = reconcile()
         if not report.complete:
             raise CommandError('The report is INCOMPLETE, so nobody can be ended now. Try again later.')
-        if user.pk not in membership_expiry.on_the_list(report):
+        members = membership_expiry.on_the_list(report)
+        if user.pk not in members:
             raise CommandError('The report does not say that the paid time of this member is over.')
-        if not options['apply']:
-            self._say(membership_expiry.look(user.pk))
-            return
+        if membership_expiry.unplaced(report):
+            self.stdout.write(f'Check first that it is not theirs: {membership_expiry.unplaced(report)}.')
 
         def write_down(member, plan):
             membership_recovery.log(
                 member, 'membership_ended', options['reason'].strip(), plan.ending.subscription_id,
                 {'premium_tier': [user.premium_tier, member.premium_tier]},
-                {'paid_through': plan.ending.paid_through, 'evidence': plan.ending.evidence})
-        outcome = membership_expiry.end(user.pk, membership_expiry.BY_COMMAND, write_down)
+                {'paid_through': plan.ending.paid_through, 'evidence': plan.ending.evidence,
+                 'replaced_by': plan.replacement and plan.replacement.subscription_id})
+        outcome = membership_expiry.look(user.pk, members[user.pk])
+        if options['apply'] and outcome.result == membership_expiry.WOULD_END:
+            outcome = membership_expiry.end(user.pk, membership_expiry.BY_COMMAND, write_down)
         self._say(outcome)
-        if outcome.result != membership_expiry.ENDED:
+        if options['apply'] and outcome.result != membership_expiry.ENDED:
             raise CommandError('Nothing was changed.')
 
     def _give_back(self, user, options):

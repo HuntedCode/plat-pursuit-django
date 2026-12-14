@@ -46,6 +46,9 @@ LONGEST_CYCLE = timedelta(days=366)
 
 #: An event younger than this may still be handled any moment, so it says nothing yet. The same goes for an email.
 EVENT_SETTLING_TIME = timedelta(hours=1)
+
+#: A live subscription that we cannot place may be the payment of somebody whose paid time seems to be over.
+SOMEBODY_PAYS = 'somebody is paying for a subscription that belongs to no member we know'
 #: Stripe and PayPal both stop sending an event again about three days after the first time.
 PROVIDER_RETRIES = timedelta(days=3)
 
@@ -79,6 +82,8 @@ class Finding:
     kind: str
     user_id: Optional[int]
     detail: str
+    #: Why nothing may end on the strength of this report: for this member, or for anybody if it names no member.
+    hold: str = ''
 
 
 @dataclass
@@ -91,8 +96,8 @@ class Report:
     def complete(self) -> bool:
         return not self.problems
 
-    def add(self, kind, user_id, detail=''):
-        self.findings.append(Finding(kind, user_id, detail))
+    def add(self, kind, user_id, detail='', hold=''):
+        self.findings.append(Finding(kind, user_id, detail, hold))
 
 
 @dataclass
@@ -220,7 +225,8 @@ def _attach_stripe(members, report):
         owning = [members[pk] for pk in owners.get(customer_id, ()) if pk in members]
         if not owning:
             if status != 'canceled':
-                report.add('no_member', None, f"Stripe, {status}, started {_day(subscription.get('created'))}")
+                report.add('no_member', None, f"Stripe, {status}, started {_day(subscription.get('created'))}",
+                           SOMEBODY_PAYS if status in STRIPE_LIVE else '')
             continue
         for member in owning:
             member.stripe.append(subscription)
@@ -269,7 +275,7 @@ def _attach_paypal(members, report):
         member = _member_named_by(subscription, members)
         detail = f"PayPal, {status}, started {_day(subscription.get('start_time'))}"
         if member is None:
-            report.add('no_member', None, detail)
+            report.add('no_member', None, detail, SOMEBODY_PAYS if status == 'ACTIVE' else '')
             continue
         member.paypal.append(subscription)
         report.add('not_linked', member.id, detail)
@@ -340,9 +346,13 @@ def _judge(member, report, now):
     elif member.unreachable:
         report.counts['not_checked'] += 1
     elif verdict.answer == END:
-        report.add('no_longer_paid', member.id, detail)
+        # The rule says END for an active PayPal subscription whose payment has failed for long. That is for a person
+        # to judge. Only here is every subscription of theirs known, also one that we have no link to.
+        report.add('no_longer_paid', member.id, detail,
+                   'PayPal still calls a subscription of theirs active' if live_paypal else '')
     else:
-        report.add('unknown', member.id, detail)
+        given = SubscriptionService.given_time_over(member.id)
+        report.add('unknown', member.id, detail + (f'; {given}' if given else ''))
 
 
 def _judge_without_premium(member, verdict, detail, report, now):

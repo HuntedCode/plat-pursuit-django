@@ -7,6 +7,7 @@ with the reason. Only then does it end anybody, and only if all of this is true:
   - The report is complete, and so is the second look at every member on the list.
   - There are no more than `MAX_ENDINGS` members on the list. Held ones count too. A long list means that something
     is wrong with the evidence, or that staff have work to do first.
+  - Nobody pays for a live subscription that we cannot place, because it could be theirs.
 
 The ending itself goes the way an event's does: ask the provider again, lock the member, check that nothing changed
 since, end (`SubscriptionService.deactivate_subscription`).
@@ -14,6 +15,7 @@ since, end (`SubscriptionService.deactivate_subscription`).
 A PayPal member whose subscription is still active is never ended here, however long the payment has been failing.
 """
 import logging
+import traceback
 from dataclasses import dataclass, field
 from typing import Callable, NamedTuple, Optional
 
@@ -76,19 +78,27 @@ class Night:
         return not any(outcome.unread for outcome in self.outcomes)
 
 
-def on_the_list(report) -> list:
-    """The members whose paid time is over, each once. An incomplete report names nobody."""
-    return sorted({f.user_id for f in report.findings if f.kind == 'no_longer_paid'}) if report.complete else []
+def on_the_list(report) -> dict:
+    """The members whose paid time is over, each once, with the reason to hold them if the report has one. An
+    incomplete report names nobody."""
+    return {f.user_id: f.hold for f in report.findings if f.kind == 'no_longer_paid'} if report.complete else {}
+
+
+def unplaced(report) -> str:
+    """Whether a payment in the report could be anybody's, in words."""
+    return next((f.hold for f in report.findings if f.hold and not f.user_id), '')
 
 
 def run(report) -> Night:
     """Look at everybody on the list, and end who can be ended if that is switched on and nothing stands in the way."""
     members = on_the_list(report)
-    night = Night(switched_on=settings.MEMBERSHIP_ENDINGS_ENABLED, outcomes=[look(pk) for pk in members])
+    night = Night(switched_on=settings.MEMBERSHIP_ENDINGS_ENABLED, outcomes=[look(pk, hold) for pk, hold in members.items()])
     if not report.complete or not night.complete:
         night.blocked = 'this run is incomplete'
     elif len(members) > MAX_ENDINGS:
         night.blocked = f'{len(members)} members are on the list, and the limit is {MAX_ENDINGS}'
+    elif unplaced(report):
+        night.blocked = unplaced(report)
     elif not settings.AUDIT_REPORT_EMAIL:
         night.blocked = 'nobody would get the report, because AUDIT_REPORT_EMAIL is not set'
     if night.switched_on and not night.blocked:
@@ -96,8 +106,11 @@ def run(report) -> Night:
     return night
 
 
-def look(user_id: int) -> Outcome:
-    """What would happen to this member now. Changes nothing."""
+def look(user_id: int, hold: str = '') -> Outcome:
+    """What would happen to this member now. Changes nothing. `hold` is the report's reason to leave them alone: it
+    knows every subscription of theirs, while the second look asks about those we have a record of."""
+    if hold:
+        return Outcome(user_id, HELD, hold)
     return _outcome(user_id, lambda: (WOULD_END, _describe(_examine(CustomUser.objects.get(pk=user_id)))))
 
 
@@ -117,8 +130,10 @@ def _outcome(user_id: int, work: Callable) -> Outcome:
     except (Held, Unsettled) as reason:
         return Outcome(user_id, HELD, str(reason))
     except Exception as error:   # noqa: BLE001 - one member's trouble must not decide about another
-        # By name only: the text of a provider's error can quote ids and addresses, and this is mailed.
-        logger.exception(f'The membership of user {user_id} could not be checked')
+        # By name and place only: the text of a provider's error can quote ids and addresses.
+        place = traceback.extract_tb(error.__traceback__)[-1]
+        logger.error('The membership of user %s could not be checked: %s in %s, line %s',
+                     user_id, type(error).__name__, place.name, place.lineno)
         return Outcome(user_id, UNREAD, type(error).__name__)
 
 
@@ -166,7 +181,8 @@ def _examine(user) -> Plan:
     if plan.ending is None:
         raise Held(f'there is paid time left, until {until:%Y-%m-%d}')
     if not plan.replacement and settled_by_staff(plan.ending.paid_through):
-        raise Held('staff settle this one, with its own arrangements for telling the member')
+        raise Held(SubscriptionService.given_time_over(user.pk)
+                   or 'staff settle this one, with its own arrangements for telling the member')
     return plan
 
 

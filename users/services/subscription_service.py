@@ -381,6 +381,24 @@ class SubscriptionService:
             user=user, given_back_until__gt=timezone.now()).aggregate(last=Max('given_back_until'))['last']
 
     @staticmethod
+    def given_time_over(user_id: int) -> str:
+        """What staff have to know about a member who still has only the access that was given to them, when that time
+        is over and nothing automatic may end it. Empty for everybody else."""
+        from users.models import MembershipEnding, SubscriptionPeriod
+        last = MembershipEnding.objects.filter(user_id=user_id).aggregate(last=Max('given_back_until'))['last']
+        if last is None or last > timezone.now() or SubscriptionPeriod.objects.filter(
+                user_id=user_id, ended_at=None).exists():
+            return ''
+        return f'the access that staff gave them was until {last:%Y-%m-%d}, so end it with force deactivate'
+
+    @staticmethod
+    def take_back_given_time(user) -> None:
+        """Staff have ended it, so the date must not protect a later membership."""
+        from users.models import MembershipEnding
+        MembershipEnding.objects.filter(user=user, given_back_until__gt=timezone.now()).update(
+            given_back_until=timezone.now())
+
+    @staticmethod
     def _unpaid_since(user) -> Optional[datetime]:
         """The saved date, once it has passed without anything ending the membership. What comes after it was not paid
         for. None for a membership that staff settle, because its tenure stays as it is."""
@@ -511,8 +529,9 @@ class SubscriptionService:
         """
         user.premium_tier = ending.tier
         user.subscription_provider = ending.provider
+        user.gifted_tier = None     # a mark left without premium grants nothing, and would turn this into a gift later
         paid_until = ending.paid_through or ending.ended_at
-        fields = ['premium_tier', 'subscription_provider']
+        fields = ['premium_tier', 'subscription_provider', 'gifted_tier']
         if ending.provider == 'paypal':
             user.paypal_subscription_id, user.paypal_cancel_at = ending.subscription_id or None, paid_until
             fields += ['paypal_subscription_id', 'paypal_cancel_at']
@@ -549,7 +568,8 @@ class SubscriptionService:
 
         SO DOES A MEMBER WHO IS STILL PAYING. With a `replacement` they move to that subscription instead.
 
-        AND NOBODY LOSES ACCESS BEFORE THE DATE THEY WERE SHOWN, or were given by staff. Only staff can do that.
+        AND NOBODY LOSES ACCESS BEFORE THE DATE THEY WERE SHOWN, or were given by staff. Only staff can do that, and
+        the provider by up to `PAYPAL_RENEWAL_MARGIN`.
 
         Args:
             user: CustomUser instance
@@ -606,7 +626,7 @@ class SubscriptionService:
             # Reconcile leaves periods alone while premium stays true, but a gift earns no tenure.
             SubscriptionService._close_periods(user, tenure_until)
 
-        logger.info(f"Deactivated {provider} subscription for user {user.email} ({event_type})")
+        logger.info(f"Deactivated {provider} subscription for user {user.pk} ({event_type})")
 
         # Discord role removal (only the role matching the user's tier)
         if hasattr(user, 'profile') and user.profile.is_discord_verified and user.profile.discord_id:
@@ -622,9 +642,7 @@ class SubscriptionService:
         if not original_tier:
             return
         if by_staff:
-            # What they gave back they can take away, and then the date must not protect a later membership.
-            MembershipEnding.objects.filter(user=user, given_back_until__gt=timezone.now()).update(
-                given_back_until=timezone.now())
+            SubscriptionService.take_back_given_time(user)
         farewell = MembershipEnding.NOT_NEEDED if by_staff or gifted_tier else MembershipEnding.DUE
         details = dict(user=user, tier=original_tier, event_type=event_type or '', farewell=farewell)
         if ending is None:
@@ -1260,7 +1278,7 @@ class SubscriptionService:
                 log_triggered_by=triggered_by,
             )
             if sent:
-                logger.info(f"Sent subscription cancelled email to {user.email}")
+                logger.info(f"Sent subscription cancelled email to user {user.pk}")
             return sent > 0
         except Exception:
             logger.exception(f"Failed to send cancellation email to {user.email}")

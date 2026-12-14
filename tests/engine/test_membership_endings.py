@@ -16,7 +16,7 @@ from django.core import mail
 from django.core.management import CommandError, call_command
 from django.urls import reverse
 from django.utils import timezone
-from djstripe.models import Subscription
+from djstripe.models import Customer, Subscription
 
 from core.management.commands import nightly
 from core.models import AdminAction, EmailLog
@@ -28,7 +28,7 @@ from tests.payment_providers import paypal, provider, via_stripe  # noqa: F401 -
 from users.models import CustomUser, MembershipEnding, PaymentEvent, SubscriptionPeriod
 from users.services import membership_expiry, membership_recovery
 from users.services.paypal_service import PayPalService
-from users.services.subscription_service import SubscriptionService
+from users.services.subscription_service import Ending, Replacement, SubscriptionService
 
 pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now', 'ending_rule_settled')]
 
@@ -341,7 +341,52 @@ def test_members_that_staff_settle_are_held(providers, switched_on, via, monkeyp
 def test_an_active_paypal_subscription_is_held_however_long_the_payment_fails(providers, switched_on, overdue):
     user = member('paypal', paypal_subscription_id='I-1')
     providers.paypal_sub('I-1', 'ACTIVE', paid=-31 - overdue, failed_payments_count=3)
-    assert held(user) == 'PayPal still calls the subscription active'
+    assert held(user) == 'PayPal still calls a subscription of theirs active'
+    again = membership_expiry.end(user.pk, 'nightly check')
+    assert (again.result, again.detail) == ('held', 'PayPal still calls the subscription active'), 'nor the second look'
+
+
+@BOTH
+def test_an_active_paypal_subscription_we_have_no_link_to_holds_them(providers, switched_on, via):
+    """Its payment has failed for longer than the window. Only the report knows of it, through PayPal's list."""
+    user = expired(providers, via)
+    providers.paypal_sub('I-X', 'ACTIVE', paid=-60, failed_payments_count=3, custom_id=str(user.pk))
+    assert held(user) == 'PayPal still calls a subscription of theirs active'
+    assert 'Nothing was changed' in correct(user, '--end', '--apply', *REASON)[1] and has_access(user)
+
+
+@BOTH
+@pytest.mark.parametrize('status, blocks', [('live', True), ('stopped', False)])
+def test_a_live_subscription_that_belongs_to_nobody_blocks_the_night(providers, switched_on, via, status, blocks):
+    """It could be theirs, under a customer or an account that we do not know. Staff can still decide."""
+    user = expired(providers)
+    if via == 'stripe':
+        providers.stripe('sub_x', 'cus_x', 'active' if status == 'live' else 'unpaid')
+    else:
+        providers.paypal_sub('I-X', 'ACTIVE' if status == 'live' else 'SUSPENDED')
+    out, error = night()
+    assert error is None and has_access(user) is blocks
+    assert ('Nobody was ended: somebody is paying for a subscription' in out) is blocks
+    if blocks:
+        out, error = correct(user, '--end', '--apply', *REASON)
+        assert error is None and 'Check first that it is not theirs' in out and not has_access(user)
+
+
+def test_one_that_staff_settle_moves_to_the_subscription_that_covers_them(providers, switched_on, monkeypatch):
+    monkeypatch.setattr('users.services.subscription_service.SETTLED_BY_STAFF_BEFORE', timezone.now())
+    user = expired(providers)
+    providers.paypal_sub('I-B', 'CANCELLED', paid=-3)
+    paid_event(user, 'I-B', days_ago=3, unlinked_subscription_id='I-B')
+    night()
+    assert has_access(user) and user.paypal_subscription_id == 'I-B' and not MembershipEnding.objects.exists()
+
+
+@BOTH
+def test_paid_time_that_is_left_is_kept(providers, via):
+    """The report does not list them. The second look finds the same by itself."""
+    outcome = membership_expiry.end(expired(providers, via, days=-3).pk, 'nightly check')
+    assert outcome.result == 'held' and outcome.detail.startswith('there is paid time left, until ')
+    assert not MembershipEnding.objects.exists()
 
 
 @BOTH
@@ -448,12 +493,19 @@ def test_outside_live_mode_the_nightly_step_fails(providers, settings, switched_
     assert error.startswith('Refused') and has_access(user) and not mail.outbox
 
 
-def test_nothing_personal_is_printed_or_mailed(providers, switched_on):
+@pytest.mark.parametrize('trouble', [False, True])
+def test_nothing_personal_is_printed_mailed_or_logged(providers, switched_on, trouble, caplog):
     users = [expired(providers, 'stripe', n=1), expired(providers, 'paypal', n=2)]
-    out, _ = night()
-    assert MembershipEnding.objects.count() == 2
-    for private in [*(u.email for u in users), *(u.profile.psn_username for u in users), 'cus_', 'sub_', 'I-2']:
-        assert private not in out + report().subject + report().body
+    caplog.set_level('INFO')
+    error = stripe.APIConnectionError(f'cus_1 of {users[0].email}') if trouble else None
+    with patch.object(membership_expiry, 'stripe_standing', side_effect=error, wraps=membership_expiry.stripe_standing):
+        out, _ = night()
+    assert MembershipEnding.objects.count() == (0 if trouble else 2)
+    # The one line per email that the whole site writes about every email is not ours to judge here.
+    logged = ' '.join(r.getMessage() for r in caplog.records if r.name != 'core.services.email_service')
+    assert not trouble or f'user {users[0].pk} could not be checked: APIConnectionError' in logged
+    for private in [*(u.email for u in users), *(u.profile.psn_username for u in users), 'cus_', 'sub_']:
+        assert private not in out + report().subject + report().body + logged
 
 
 # ── staff: look, and end one ─────────────────────────────────────────────────────────────────────────────
@@ -577,6 +629,36 @@ def test_given_access_survives_the_night_and_ends_after_its_date_without_a_secon
     assert not has_access(user) and farewells() == 1 and MembershipEnding.objects.count() == 1
 
 
+def test_given_time_that_nothing_may_end_says_what_to_do(providers, switched_on, monkeypatch):
+    """Staff settle this one, so the night does not end it after the date either."""
+    user = expired(providers)
+    night_ended(user)
+    give_back(user)
+    monkeypatch.setattr('users.services.subscription_service.SETTLED_BY_STAFF_BEFORE', timezone.now())
+    over = timezone.now() - timedelta(days=1)
+    MembershipEnding.objects.update(given_back_until=over)
+    out, _ = night()
+    says = f'the access that staff gave them was until {over:%Y-%m-%d}, so end it with force deactivate'
+    assert f'user {user.pk}: held. {says}' in out and has_access(user)
+
+    providers.subscriptions.clear()     # and one whose provider shows nothing at all
+    out, _ = night()
+    assert f'user {user.pk}: no subscription; no subscription found; {says}' in out
+
+    SubscriptionPeriod.objects.create(user=user, provider='stripe', started_at=timezone.now())
+    assert says not in night()[0], 'they have paid again since'
+
+
+def test_a_mark_left_behind_does_not_turn_given_time_into_a_gift(providers, switched_on):
+    user = expired(providers)
+    night_ended(user)
+    CustomUser.objects.filter(pk=user.pk).update(gifted_tier='backer')
+    give_back(user)
+    MembershipEnding.objects.update(given_back_until=timezone.now() - timedelta(days=1))
+    night()
+    assert not has_access(user) and user.gifted_tier is None
+
+
 def given_after_an_ending(member, paid_days_ago, days):
     """A membership that an event ended, and that staff gave back. Returns how it ends."""
     member.start('evt-0')
@@ -618,11 +700,31 @@ def test_given_access_outlasts_a_new_subscription_that_ends_sooner(provider):
     assert 28 <= second <= 31, 'what was paid for, and not the days that were given'
 
 
+@pytest.mark.parametrize('days, moves', [(None, True), (90, True), (30, False)])
+def test_another_subscription_takes_over_given_access_unless_it_ends_sooner(provider, days, moves):
+    """One that goes on, or that ends after the date we gave, is as good. A shorter one would cost them days."""
+    _, until = given_after_an_ending(provider, 40, 60)
+    ending = MembershipEnding.objects.get()
+    other = Replacement('I-B', 'patron', timezone.now() + timedelta(days=days) if days else None)
+    SubscriptionService.deactivate_subscription(
+        provider.user, provider.name, 'an event', other, Ending('x', ending.paid_through, 'e'))
+    assert provider.membership()[0] == ('patron' if moves else 'backer')
+    if not moves:
+        assert SubscriptionService.membership_status(provider.user).grace_until == until
+
+
 def test_what_staff_gave_staff_can_take_away(provider):
     given_after_an_ending(provider, 40, 60)
     SubscriptionService.deactivate_subscription(provider.user, provider.name, 'admin_manual')
     assert provider.membership() == (None, None, False)
     assert SubscriptionService.given_until(provider.user) is None, 'it must not protect a later membership'
+
+
+def test_clearing_the_tier_on_the_account_page_takes_given_time_away_too(provider, client):
+    given_after_an_ending(provider, 40, 60)
+    client.force_login(UserFactory(is_staff=True, is_superuser=True))
+    save_page(client, provider.user, opened_page(client, provider.user), premium_tier=[''])
+    assert provider.membership()[0] is None and SubscriptionService.given_until(provider.user) is None
 
 
 @pytest.mark.parametrize('via, status', [('stripe', 'active'), ('stripe', 'canceled'),
@@ -674,6 +776,33 @@ def test_when_nothing_can_be_given_back(providers, case, message):
     with patch.object(PayPalService, 'get_tier_from_plan_id', return_value=None if case == 'unknown plan' else 'backer'):
         _, error = correct(user, *args, *(() if case == 'no reason' else REASON))
     assert message in error and everything() == before
+
+
+def test_a_payment_under_another_customer_is_not_linked_by_itself(providers):
+    """Events find the member by the customer on the account, so that has to be put right first."""
+    user = expired(providers)
+    night_ended(user)
+    Customer.objects.create(id='cus_2', livemode=True, subscriber=user)
+    providers.stripe('sub_2', 'cus_2', 'active')
+    with patch.object(SubscriptionService, 'tier_of', return_value='backer'):
+        assert 'customer or a product that we cannot link' in give_back(user, None)[1]
+    assert not has_access(user)
+
+
+def test_giving_back_stops_when_the_membership_changes_meanwhile(providers):
+    user = expired(providers)
+    night_ended(user)
+    real = membership_recovery.stripe_standing
+
+    def subscribes_meanwhile(member):
+        CustomUser.objects.filter(pk=user.pk).update(
+            premium_tier='patron', subscription_provider='paypal', paypal_subscription_id='I-NEW')
+        return real(member)
+    with patch.object(membership_recovery, 'stripe_standing', side_effect=subscribes_meanwhile):
+        assert 'changed at the same moment' in give_back(user)[1]
+    user.refresh_from_db()
+    assert (user.premium_tier, user.paypal_subscription_id) == ('patron', 'I-NEW')
+    assert not AdminAction.objects.exists() and SubscriptionService.given_until(user) is None
 
 
 def test_giving_back_that_cannot_be_written_down_does_not_happen(providers):

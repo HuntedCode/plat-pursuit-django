@@ -140,6 +140,17 @@ def test_nobody_loses_access_before_the_date_they_were_shown(ended_by):
     assert not MembershipEnding.objects.exists() and told(member.user) == []
 
 
+@pytest.mark.parametrize('days, kept', [(1, False), (3, True)])
+def test_the_provider_can_end_it_up_to_two_days_before_the_date_shown(paypal, days, kept):
+    """Our date and PayPal's can differ by that much, and then PayPal's word counts."""
+    paypal.start('evt-0')
+    CustomUser.objects.filter(pk=paypal.user.pk).update(paypal_cancel_at=timezone.now() + timedelta(days=days))
+    paypal.paid = timezone.now() - timedelta(days=30)       # so the paid time is over now, or tomorrow
+    paypal.status = 'expired'
+    assert paypal.send('BILLING.SUBSCRIPTION.EXPIRED', 'evt-1') == 200
+    assert (paypal.membership()[0] == 'backer') is kept
+
+
 def test_the_end_date_goes_with_the_membership(ended_by):
     """Left behind, it would be read as the end of whatever premium they get next."""
     member, status = ended_by

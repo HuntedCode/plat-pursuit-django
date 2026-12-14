@@ -112,6 +112,7 @@ class CustomUserAdmin(UserAdmin):
                 setattr(obj, name, value)
             if 'premium_tier' in typed and not obj.premium_tier:
                 obj.gifted_tier = None   # left behind, the mark could bring the gift back later
+                SubscriptionService.take_back_given_time(obj)
         super().save_model(request, obj, form, change)
         if 'premium_tier' in form.changed_data:
             SubscriptionService.reconcile_premium(obj)

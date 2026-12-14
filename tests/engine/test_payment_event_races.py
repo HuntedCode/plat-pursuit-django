@@ -333,8 +333,8 @@ def test_the_night_ends_nobody_whose_new_membership_is_just_starting(paypal, exp
     assert membership(expired) == ('patron', 'I-NEW') and not MembershipEnding.objects.exists()
 
 
-def test_giving_back_and_an_event_at_once_leave_the_member_with_access(paypal, expired, hold):
-    """The old subscription sends another event at that moment. It ends nothing, and the date stays."""
+def test_giving_back_during_an_event_is_refused_and_works_after_it(paypal, expired, hold):
+    """The old subscription sends another event at that moment."""
     assert membership_expiry.end(expired.pk, 'nightly check').result == 'ended'
     until = timezone.now() + timedelta(days=30)
     held, release = hold(event(expired, 'CANCELLED', 'I-OLD', 'evt-late'))
@@ -343,8 +343,8 @@ def test_giving_back_and_an_event_at_once_leave_the_member_with_access(paypal, e
     staff.wait_until_blocked()
     release.set()
     assert held.finish() is True
-    try:
+    with pytest.raises(membership_recovery.NotPossible, match='changed at the same moment'):
         staff.finish()
-    except membership_recovery.NotPossible:     # it says so when anything moved meanwhile, and staff do it again
-        membership_recovery.give_back(type(expired).objects.get(pk=expired.pk), until, 'Jo: tested')
+    assert membership(expired) == (None, None), 'they look again and do it once more'
+    membership_recovery.give_back(type(expired).objects.get(pk=expired.pk), until, 'Jo: tested')
     assert membership(expired) == ('backer', 'I-OLD') and SubscriptionService.given_until(expired) == until
