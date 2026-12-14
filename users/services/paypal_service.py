@@ -368,17 +368,25 @@ class PayPalService:
         # little is no contradiction.
         expired = event_type == 'BILLING.SUBSCRIPTION.EXPIRED' and verdict.until <= now + PAYPAL_RENEWAL_MARGIN
         if verdict.answer == KEEP and not expired:
+            # Stopping again does not make clear what a payment was for. With a date shown, only a later one matters.
             shown = user.paypal_cancel_at
-            if ((shown and verdict.until > shown + PAYPAL_RENEWAL_MARGIN)
-                    or PayPalService._paid_after_a_stop(subscription_id, subscription, restarts=(ACTIVATED, PAID))
-                    or PayPalService._payment_is_open(subscription_id, subscription)):
-                raise Unsettled(PAID_AFTER_THE_STOP)   # cancelling does not make clear what that payment was for
+            if (verdict.until > shown + PAYPAL_RENEWAL_MARGIN if shown else
+                    PayPalService._paid_after_a_stop(subscription_id, subscription)
+                    or PayPalService._payment_events(subscription_id, subscription).filter(completed_at=None).exists()):
+                raise Unsettled(PAID_AFTER_THE_STOP)
             return Facts(cancel_at=verdict.until)
         paid_at = moment(subscription['billing_info']['last_payment']['time'])
         return Facts(
             ending=Ending(subscription_id, verdict.until, f'PayPal says {status}, last payment {paid_at:%Y-%m-%d}'),
-            replacement=(PayPalService.find_replacement(user, besides=subscription_id)
-                         or PayPalService._stripe_replacement(user)))
+            replacement=PayPalService._any_replacement(user, besides=subscription_id))
+
+    @staticmethod
+    def _any_replacement(user, besides: str) -> Optional[Replacement]:
+        """A live Stripe subscription comes first. Otherwise whatever lasts longest, at either provider."""
+        through_stripe = PayPalService._stripe_replacement(user)
+        if through_stripe and through_stripe.cancel_at is None:
+            return through_stripe
+        return PayPalService._longest([through_stripe, PayPalService.find_replacement(user, besides)])
 
     @staticmethod
     def _stripe_replacement(user) -> Optional[Replacement]:
@@ -415,14 +423,13 @@ class PayPalService:
         subscription = PayPalService._read_now(subscription_id) or {}
         if subscription.get('status') == 'ACTIVE':
             return Facts(plan_id=subscription.get('plan_id') or 'missing') if shown else Facts()
-        if subscription.get('status') not in PAYPAL_STOPPED or PayPalService._paid_after_a_stop(
-                subscription_id, subscription, restarts=(ACTIVATED, PAID)):
-            raise Unsettled(PAID_AFTER_THE_STOP)
-        if not shown:
+        if shown:
+            until = judge_paypal(subscription, timezone.now()).until
+            if until and until <= shown + PAYPAL_RENEWAL_MARGIN:
+                return Facts()   # the payment that the date we already show rests on
+        elif (subscription.get('status') in PAYPAL_STOPPED
+                and not PayPalService._paid_after_a_stop(subscription_id, subscription)):
             return Facts(out_of_date=True)   # paid before the stop, whose own event says until when
-        until = judge_paypal(subscription, timezone.now()).until
-        if until and until <= shown + PAYPAL_RENEWAL_MARGIN:
-            return Facts()   # the payment that the date we already show rests on
         raise Unsettled(PAID_AFTER_THE_STOP)
 
     @staticmethod
@@ -443,6 +450,8 @@ class PayPalService:
         cancel_at = None
         if status in PAYPAL_STOPPED and not PayPalService._was_given(user, subscription_id, subscription):
             cancel_at = PayPalService._paid_time_left(subscription)
+            if cancel_at and PayPalService._restarts_on_an_open_payment(subscription_id, subscription):
+                raise Unsettled(PAID_AFTER_THE_STOP)
         if status in PAYPAL_STOPPED and not cancel_at:
             logger.error(f"PayPal activation ignored for user {user.pk}: the subscription is {status} now")
             return Facts(out_of_date=True)
@@ -469,29 +478,45 @@ class PayPalService:
         return given is not None and (paid is None or paid <= given + timedelta(days=1))
 
     @staticmethod
-    def _paid_after_a_stop(subscription_id: str, subscription: dict, restarts=(ACTIVATED,)) -> bool:
-        """Whether PayPal had already stopped when the last payment was made. It can be an old debt then.
+    def _restarts_on_an_open_payment(subscription_id: str, subscription: dict) -> bool:
+        """Whether this is a second start, and the last payment came in before it and is still open. It may have
+        settled an old debt, and the new start has stopped again without another one."""
+        from users.models import PaymentEvent
+        return (PaymentEvent.objects.filter(provider='paypal', event_type=ACTIVATED, subscription_id=subscription_id,
+                                            result=PaymentEvent.HANDLED).exists()
+                and PayPalService._payment_events(subscription_id, subscription).filter(completed_at=None).exists())
 
-        Shown by a stop that came in before that payment, without a new start after it. `restarts` are the events that
-        count as a new start once they are handled.
-        """
+    @staticmethod
+    def _paid_after_a_stop(subscription_id: str, subscription: dict) -> bool:
+        """Whether PayPal had already stopped the linked subscription when the last payment was made. It can be an old
+        debt then. Shown by a stop that came in before that payment, without a new start after it. A stop that was
+        ignored is none: the subscription went on, or it was not the linked one yet."""
         from users.models import PaymentEvent
         paid = PayPalService._last_paid(subscription)
         if paid is None:
             return True
         events = PaymentEvent.objects.filter(provider='paypal', subscription_id=subscription_id)
-        heard = events.filter(event_type__in=STOPS, received_at__lt=paid).aggregate(last=Max('received_at'))['last']
+        heard = events.filter(event_type__in=STOPS, received_at__lt=paid).exclude(
+            result=PaymentEvent.IGNORED).aggregate(last=Max('received_at'))['last']
         return heard is not None and not events.filter(
-            event_type__in=restarts, result=PaymentEvent.HANDLED, received_at__gt=heard).exists()
+            event_type__in=(ACTIVATED, PAID), result=PaymentEvent.HANDLED, received_at__gt=heard).exists()
 
     @staticmethod
-    def _payment_is_open(subscription_id: str, subscription: dict) -> bool:
-        """Whether the event about the last payment still waits to be settled, by a retry or by staff. One from before
-        that payment says nothing about it."""
+    def _payment_events(subscription_id: str, subscription: dict):
+        """The events that can be about the last payment. One from before it says nothing about it."""
         from users.models import PaymentEvent
-        return PaymentEvent.objects.filter(
-            provider='paypal', event_type=PAID, subscription_id=subscription_id, completed_at=None,
-            received_at__gte=PayPalService._last_paid(subscription)).exists()
+        return PaymentEvent.objects.filter(provider='paypal', event_type=PAID, subscription_id=subscription_id,
+                                           received_at__gte=PayPalService._last_paid(subscription))
+
+    @staticmethod
+    def _was_paid_while_it_went_on(subscription_id: str, subscription: dict) -> bool:
+        """For a subscription that is not linked: whether an event about its last payment was settled by itself. That
+        only happens while PayPal says the subscription goes on, or while it is linked. One that staff closed, or that
+        never came in, proves nothing."""
+        from users.models import PaymentEvent
+        events = PayPalService._payment_events(subscription_id, subscription)
+        return (events.filter(result__in=(PaymentEvent.HANDLED, PaymentEvent.IGNORED)).exists()
+                and not events.filter(completed_at=None).exists())
 
     @staticmethod
     def _last_paid(subscription: dict) -> Optional[datetime]:
@@ -555,8 +580,9 @@ class PayPalService:
         Asked just before a membership ends. Somebody can hold two subscriptions, and only one can be linked.
         Reads PayPal, so it has to be called before anything is locked.
 
-        A stopped one whose last payment came after the stop proves nothing. Linking it would also close the open
-        payment event, so nobody would look at it any more. The ending waits for staff instead, and access stays.
+        A stopped one only counts if we saw its last payment while it went on. Any other payment can be an old debt,
+        and linking it would close the payment's event, so nobody would look at it any more. The ending waits for staff
+        instead, and access stays.
         """
         from users.models import PaymentEvent
         unlinked = PaymentEvent.objects.filter(user=user).exclude(
@@ -570,8 +596,7 @@ class PayPalService:
                 cancel_at = PayPalService._paid_time_left(subscription)
             if status != 'ACTIVE' and not cancel_at:
                 continue
-            if cancel_at and (PayPalService._paid_after_a_stop(subscription_id, subscription)
-                              or PayPalService._payment_is_open(subscription_id, subscription)):
+            if cancel_at and not PayPalService._was_paid_while_it_went_on(subscription_id, subscription):
                 unclear = PAID_AFTER_THE_STOP
                 continue
             tier = PayPalService.get_tier_from_plan_id(subscription.get('plan_id'))
@@ -581,8 +606,13 @@ class PayPalService:
             found.append(Replacement(subscription_id, tier, cancel_at))
         if unclear and not found:
             raise Unsettled(unclear)
-        # One that goes on (no end date) before one that was cancelled, and then the one that lasts longest.
-        return max(found, default=None, key=lambda one: (one.cancel_at is None, one.cancel_at or timezone.now()))
+        return PayPalService._longest(found)
+
+    @staticmethod
+    def _longest(found: list) -> Optional[Replacement]:
+        """One that goes on (no end date) before one that was cancelled, and then the one that lasts longest."""
+        return max(filter(None, found), default=None,
+                   key=lambda one: (one.cancel_at is None, one.cancel_at or timezone.now()))
 
     @staticmethod
     def _read_now(subscription_id: str) -> Optional[dict]:

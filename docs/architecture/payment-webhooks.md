@@ -388,6 +388,7 @@ An event describes a moment that can be days old, so it is only the reason to lo
 | Stopped (cancelled, suspended or expired), and the paid time is over | Ignored. It cannot bring an ended membership back |
 | Stopped, and an earlier activation already gave what the last payment paid for | Ignored, for the same reason |
 | Stopped, with paid time left that we never gave (cancelled at once, or paid again after a failure) | Gives access, and shows the date it ends |
+| The same, but it is a second start and the event about that last payment was already waiting for staff | 503, and all of it stays in the report |
 | The member has a live Stripe membership | Ignored. Checkout refuses PayPal while Stripe is live, so it is never a real switch |
 | The member has another membership that is still valid and began later | Ignored |
 | The other one began earlier, or has stopped and its paid time is over, or there is none | Gives access |
@@ -399,7 +400,7 @@ An event describes a moment that can be days old, so it is only the reason to lo
 | What PayPal says now | Result |
 |---|---|
 | Stopped, with paid time left | Access stays, and the date is saved. For `EXPIRED`, up to 2 days left still counts as over, because our date and PayPal's can differ by that much |
-| Stopped, but the last payment came after an earlier stop, or its event is still open | 503. See the payments below. Access and the shown date stay as they are |
+| Stopped, but the last payment gives a later date than the one we show. Or no date is shown, and that payment came after an earlier stop or its event is still open | 503. See the payments below. Access and the shown date stay as they are |
 | Stopped, and the paid time is over | The membership ends |
 | Active | Ignored, the event is out of date. **An active subscription never ends here**, however long its payment has been failing. After a `CANCELLED` it contradicts the event: 503 |
 | Anything else, no such subscription, no payment date, or no answer | 503, and access is kept |
@@ -423,11 +424,13 @@ the member is linked instead, and they are not told that anything ended.
 - When a PayPal membership ends, Stripe is asked as well. A live or still paid Stripe subscription under the customer id we
   have is linked. One we cannot link by ourselves gives a 503, and access stays until somebody has looked.
 - Only subscriptions that lost their link since `PaymentEvent` exists are known this way.
-- A stopped PayPal one whose last payment came after the stop is not linked, because that payment may settle an old debt.
-  The same goes while the event about that payment is open. If no other PayPal subscription covers the member, the ending
-  gets a 503 and waits for staff. Access stays, and what is open stays in the report.
+- A stopped PayPal one is only linked if the event about its last payment was settled by itself, which happens only while
+  the subscription goes on. Any other payment may be for an old debt: one that came after the stop, one that staff closed,
+  or one whose event we never had (also every payment before `PaymentEvent` existed). If no other PayPal subscription
+  covers the member, the ending gets a 503 and waits for staff. Access stays, and what is open stays in the report.
+- When a PayPal membership ends, a live Stripe subscription comes before any other.
 
-**How we know that a payment came after the stop** (`_paid_after_a_stop`): a stop had come in before that payment, and no
+**How we know that a payment for the linked subscription came after the stop** (`_paid_after_a_stop`): a stop had come in before that payment, and no
 new start was handled since. If PayPal tells us about the stop late or never, we cannot know it, and the payment counts as
 an ordinary one.
 - An ignored activation is logged as an error, because PayPal may be charging twice. Nothing is cancelled for them.

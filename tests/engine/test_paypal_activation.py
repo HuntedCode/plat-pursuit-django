@@ -75,6 +75,13 @@ def deliver(client, settings, user, sub_id, event=ACTIVATED, event_id='evt-1', t
                        data=json.dumps({'id': event_id, 'event_type': event, 'resource': resource})).status_code
 
 
+def renewed(client, sub_id):
+    """The event about a payment, while the subscription goes on."""
+    return client.post(reverse('paypal_webhook'), content_type='application/json', data=json.dumps({
+        'id': f'evt-paid-{sub_id}', 'event_type': 'PAYMENT.SALE.COMPLETED',
+        'resource': {'id': 'S-1', 'billing_agreement_id': sub_id}})).status_code
+
+
 def on_stripe(user, status='active', began=-1, tier='patron', period_end=20):
     """A Stripe membership as the webhooks leave it: our copy of the subscription, then the activation."""
     customer, _ = Customer.objects.get_or_create(id=f'cus_{user.pk}', defaults={'livemode': False})
@@ -694,6 +701,7 @@ def test_a_subscription_that_was_refused_takes_over_when_the_current_one_ends(cl
     paypal.has('I-OLD', began=-40)
     deliver(client, settings, user, 'I-OLD', event_id='evt-2')
     assert membership(user) == ('patron', 'paypal', 'I-NEW')
+    assert renewed(client, 'I-OLD') == 200
 
     cancelled(paypal, 'I-OLD', paid=-3, began=-40)
     paypal.has('I-NEW', 'EXPIRED', began=-2)
@@ -708,6 +716,7 @@ def test_the_subscription_that_goes_on_is_chosen_over_one_that_was_cancelled(cli
     for n, sub_id in enumerate(['I-1', 'I-2', 'I-3', 'I-4']):
         paypal.has(sub_id, began=-40 + n)
         deliver(client, settings, user, sub_id, event_id=f'evt-{sub_id}')
+        assert renewed(client, sub_id) == 200
     cancelled(paypal, 'I-1', paid=-3)
     cancelled(paypal, 'I-2', paid=-20)
     paypal.subscriptions['I-3']['plan_id'] = PAYPAL_LADDER_PLANS['live']['patron']['monthly']
