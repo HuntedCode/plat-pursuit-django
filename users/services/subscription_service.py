@@ -345,15 +345,22 @@ class SubscriptionService:
         return is_premium
 
     @staticmethod
-    def _tenure_end(paid_through: datetime) -> datetime:
+    def _tenure_end(paid_through: Optional[datetime]) -> datetime:
         """Tenure ends with the time that was paid for, not with the day we heard about it. Never before the rule
-        itself began, because what a member could already see stays theirs."""
-        return min(timezone.now(), max(paid_through, TENURE_RULE_FROM))
+        itself began, because what a member could already see stays theirs. With no date to go by, it ends now."""
+        return min(timezone.now(), max(paid_through, TENURE_RULE_FROM)) if paid_through else timezone.now()
 
     @staticmethod
     def _saved_end(user) -> Optional[datetime]:
         """The end of the paid time that we saved when the provider stopped, or None while it goes on."""
         return user.paypal_cancel_at if user.subscription_provider == 'paypal' else user.stripe_access_until
+
+    @staticmethod
+    def _unpaid_since(user) -> Optional[datetime]:
+        """The saved date, once it has passed without anything ending the membership. What comes after it was not paid
+        for. None for a membership that staff settle, because its tenure stays as it is."""
+        saved_end = SubscriptionService._saved_end(user)
+        return saved_end if saved_end and SETTLED_BY_STAFF_BEFORE <= saved_end < timezone.now() else None
 
     @staticmethod
     def _close_periods(user, ended_at: datetime = None) -> None:
@@ -404,12 +411,13 @@ class SubscriptionService:
             logger.warning(f"User {user.pk} held premium with no provider; kept it as a gift before activating")
 
         never_ended = bool(user.premium_tier) and user.subscription_provider == provider
-        lapsed_at = SubscriptionService._saved_end(user)
-        if lapsed_at and lapsed_at < timezone.now():
+        saved_end = SubscriptionService._saved_end(user)
+        if saved_end and saved_end < timezone.now():
             # Nothing ended it when the paid time ran out. What starts now is a new membership, and the time in
             # between was not paid for.
             never_ended = False
-            SubscriptionService._close_periods(user, SubscriptionService._tenure_end(lapsed_at))
+            SubscriptionService._close_periods(
+                user, SubscriptionService._tenure_end(SubscriptionService._unpaid_since(user)))
         user.premium_tier = tier
         user.subscription_provider = provider
         user.stripe_access_until = cancel_at if provider == 'stripe' else None
@@ -517,9 +525,7 @@ class SubscriptionService:
         # Only somebody who HAS premium can return to a gift. With none, a mark left behind grants nothing.
         gifted_tier = (original_tier and user.gifted_tier) or None
         ended_subscription = ending.subscription_id if ending else user.paypal_subscription_id or ''
-        paid_through = ending.paid_through if ending else SubscriptionService._saved_end(user)
-        if paid_through and by_staff and paid_through > timezone.now():
-            paid_through = None   # staff end it before the paid time is over
+        unpaid_since = ending.paid_through if ending else SubscriptionService._unpaid_since(user)
 
         user.premium_tier = gifted_tier
         user.subscription_provider = None
@@ -531,7 +537,7 @@ class SubscriptionService:
             update_fields += ['paypal_subscription_id', 'paypal_cancel_at']
 
         user.save(update_fields=update_fields)
-        tenure_until = SubscriptionService._tenure_end(paid_through) if paid_through else None
+        tenure_until = SubscriptionService._tenure_end(unpaid_since)
         # The truth-writer, not an unconditional flip. (A post_save signal on Profile handles
         # cascading side effects of a real premium transition, e.g. deactivating premium-only
         # showcases.)
@@ -556,13 +562,17 @@ class SubscriptionService:
         if not original_tier:
             return
         farewell = MembershipEnding.NOT_NEEDED if by_staff or gifted_tier else MembershipEnding.DUE
-        details = dict(user=user, tier=original_tier, event_type=event_type or '', farewell=farewell,
-                       evidence=ending.evidence[:200] if ending else 'ended by staff')
-        episode = dict(provider=provider, subscription_id=ended_subscription, paid_through=paid_through)
-        if paid_through is None:
-            MembershipEnding.objects.create(**episode, **details)   # only staff, and there is no date to tell by
+        details = dict(user=user, tier=original_tier, event_type=event_type or '', farewell=farewell)
+        if ending is None:
+            # Always a record of its own, without a date: the same episode can still end by an event, if staff give
+            # the membership back.
+            since = f', paid until {unpaid_since:%Y-%m-%d}' if unpaid_since else ''
+            MembershipEnding.objects.create(provider=provider, subscription_id=ended_subscription,
+                                            evidence=f'ended by staff{since}', **details)
             return
-        record, is_new = MembershipEnding.objects.get_or_create(**episode, defaults=details)
+        record, is_new = MembershipEnding.objects.get_or_create(
+            provider=provider, subscription_id=ended_subscription, paid_through=ending.paid_through,
+            defaults=dict(evidence=ending.evidence[:200], **details))
         if is_new and farewell == MembershipEnding.DUE:
             after_commit(lambda: SubscriptionService.say_farewell(record))
             after_commit(lambda: SubscriptionService._send_ended_notification(user, original_tier))
@@ -707,10 +717,7 @@ class SubscriptionService:
         from users.models import SubscriptionPeriod
 
         now = timezone.now()
-        saved_end = SubscriptionService._saved_end(user)
-        # Nothing ends a membership on its date, but what comes after it was not paid for, so it does not count.
-        lapsed = saved_end is not None and SETTLED_BY_STAFF_BEFORE <= saved_end < now
-        open_until = SubscriptionService._tenure_end(saved_end) if lapsed else now
+        open_until = SubscriptionService._tenure_end(SubscriptionService._unpaid_since(user))
         member_since = None
         current_started = None
         total_days = 0
@@ -1187,7 +1194,7 @@ class SubscriptionService:
         attempt_count = invoice_data.get('attempt_count', 1)
         next_attempt = invoice_data.get('next_payment_attempt')
         is_first = (attempt_count == 1)
-        is_final = next_attempt is None
+        is_final = (next_attempt is None and attempt_count > 1)   # Stripe can leave the date out of the first one
 
         logger.info(
             f"Payment failed for {user.email}: attempt {attempt_count}, "

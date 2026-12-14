@@ -226,7 +226,7 @@ What either of them does to access is in [When a Membership Ends](#when-a-member
 
 ### Payment Failure & Retry
 
-**Stripe:** `invoice.payment_failed` fires on each failed attempt. Stripe is asked first whether it still tries to collect for that subscription. If not, or if the member's access does not come from Stripe, they get no message: the texts say that the payment is tried again, or can still be put right. Otherwise `handle_payment_failed()` sends an in-app notification on every attempt (with `next_payment_attempt` timestamp stored in metadata for the admin dashboard), and an email on the first failure and the final warning (no next attempt is planned). Somebody with a gift gets no final warning.
+**Stripe:** `invoice.payment_failed` fires on each failed attempt. Stripe is asked first whether it still tries to collect for that subscription. If not, or if the member's access does not come from Stripe, they get no message: the texts say that the payment is tried again, or can still be put right. Otherwise `handle_payment_failed()` sends an in-app notification on every attempt (with `next_payment_attempt` timestamp stored in metadata for the admin dashboard), and an email on the first failure and the final warning (no next attempt is planned, but never on the first failure, where Stripe can leave the date out). Somebody with a gift gets no final warning.
 
 During `past_due` status, premium features remain active but the `SubscriptionPeriod` is closed to stop milestone time accumulation. When Stripe gives up (`unpaid` or `canceled`), what was paid for decides. After a failed renewal that time is already over, so the membership ends.
 

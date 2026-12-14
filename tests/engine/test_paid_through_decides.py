@@ -295,9 +295,29 @@ def test_time_after_the_saved_date_does_not_count_and_staff_end_it_there(ended_b
 
     SubscriptionService.deactivate_subscription(member.user, member.name, 'admin_manual')
     ending = MembershipEnding.objects.get()
-    assert SubscriptionPeriod.objects.get().ended_at == ending.paid_through == lapsed
-    assert (ending.farewell, ending.evidence) == ('not_needed', 'ended by staff')
+    assert SubscriptionPeriod.objects.get().ended_at == lapsed
+    assert (ending.farewell, ending.paid_through) == ('not_needed', None)
+    assert ending.evidence == f'ended by staff, paid until {lapsed:%Y-%m-%d}'
     assert SubscriptionService.premium_tenure(member.user)['total_days'] in (74, 75)
+
+
+def test_an_ending_by_staff_does_not_stand_in_for_another_one(paypal):
+    """Neither for somebody else with the same date, nor for the real ending after staff gave the membership back."""
+    paypal.start('evt-0')
+    paypal.stop('cancelled', paid_days_ago=10)
+    lapsed = lapse(paypal, days_ago=12)
+    others = [ProfileFactory().user for _ in range(2)]
+    for other in others:
+        SubscriptionService.activate_subscription(other, 'backer', 'stripe', cancel_at=lapsed)
+        SubscriptionService.deactivate_subscription(other, 'stripe', 'admin_manual')
+    SubscriptionService.deactivate_subscription(paypal.user, 'paypal', 'admin_manual')
+    assert MembershipEnding.objects.count() == 3
+
+    SubscriptionService.activate_subscription(
+        paypal.user, 'backer', 'paypal', paypal_subscription_id='I-A', cancel_at=lapsed)
+    assert paypal.stop('expired', paid_days_ago=42, event_id='evt-late') == 200
+    assert paypal.membership() == (None, None, False)
+    assert told(paypal.user) == ['subscription_cancelled'] and MembershipEnding.objects.count() == 4
 
 
 def test_staff_can_end_one_before_the_paid_time_is_over(ended_by):
@@ -314,6 +334,19 @@ def test_tenure_of_a_membership_that_staff_settle_stays_as_it_is(ended_by, monke
     SubscriptionPeriod.objects.update(started_at=timezone.now() - timedelta(days=100))
     lapse(member, days_ago=25)
     monkeypatch.setattr('users.services.subscription_service.SETTLED_BY_STAFF_BEFORE', timezone.now())
+    assert SubscriptionService.premium_tenure(member.user)['total_days'] == 100
+    SubscriptionService.deactivate_subscription(member.user, member.name, 'admin_manual')
+    assert SubscriptionService.premium_tenure(member.user)['total_days'] == 100, 'also when they do'
+
+
+def test_somebody_staff_still_had_to_settle_can_subscribe_again(ended_by, monkeypatch):
+    """They keep the tenure they could see, and the new membership has a period of its own."""
+    member, _ = ended_by
+    SubscriptionPeriod.objects.update(started_at=timezone.now() - timedelta(days=100))
+    lapse(member, days_ago=25)
+    monkeypatch.setattr('users.services.subscription_service.SETTLED_BY_STAFF_BEFORE', timezone.now())
+    assert member.start('evt-again') == 200
+    assert date_shown(member.user) is None and SubscriptionPeriod.objects.count() == 2
     assert SubscriptionService.premium_tenure(member.user)['total_days'] == 100
 
 
@@ -630,7 +663,7 @@ RETRYING, GIVEN_UP = (1, 1792500000), (4, None)
 @pytest.mark.parametrize('attempt, status, now, message', [
     (RETRYING, 'past_due', {}, 'payment_failed'),
     (GIVEN_UP, 'past_due', {}, 'payment_failed_final'),
-    ((1, None), 'past_due', {}, 'payment_failed_final'),                         # no retry is planned, so none is promised
+    ((1, None), 'past_due', {}, 'payment_failed'),                               # Stripe can fill in the date later
     (RETRYING, 'past_due', {'gifted_tier': 'backer'}, 'payment_failed'),
     (GIVEN_UP, 'past_due', {'gifted_tier': 'backer'}, None),                     # the gift stays, whatever happens
     (RETRYING, 'canceled', {}, None),                                            # nobody is trying again
