@@ -1,0 +1,68 @@
+# Monitoring: Liveness and Readiness
+
+Two plain endpoints tell machines whether the site is healthy. They answer different questions, so they are watched by different things: Render asks `/healthz/` whether a process is alive (and restarts it if not), and an outside uptime monitor asks `/readyz/` whether the site can actually serve (and alerts a person if not).
+
+## Architecture Overview
+
+| | `/healthz/` (liveness) | `/readyz/` (readiness) |
+|---|---|---|
+| Question | Can this process answer? | Can the site serve right now? |
+| Checks | Nothing: if Python answers, it is alive | PostgreSQL (`SELECT 1`) and Redis (`PING`) |
+| Answered by | `LivenessMiddleware`, first in `MIDDLEWARE` | The `readiness` view, through the full middleware stack |
+| Watched by | Render's health check | The uptime monitor |
+| On failure | Render stops routing to the instance after 15 s and restarts it after 60 s | Someone is alerted. Nothing restarts |
+| Answers | `200 ok` | `200 ok`, or `503 unavailable: database, redis` (only the names) |
+
+**Why liveness skips the middleware.** Everything after `LivenessMiddleware` can fail while the process is fine: the host check (Render's probe may not use our host name, which gives a 400 and a logged error), the HTTPS redirect (the probe may come over plain HTTP, which gives a 301), and the session lookup (a database query). A health check that failed for any of those would have Render restart healthy instances.
+
+**Why readiness opens its own connections.** Django's database settings wait up to 10 s to connect, and the cache is set to ignore Redis errors (`IGNORE_EXCEPTIONS`), so asking through them either takes too long or hides the outage. Readiness connects directly with a 2 s limit on each step (`CHECK_TIMEOUT_SECONDS`: connecting, and waiting for the answer, including on a stalled network), no retries, and closes the connections straight away. Looking up the host name has no limit of its own, so a slow DNS answer can stretch a check.
+
+**Why the answer is remembered for 5 s.** `/readyz/` is public. Each process checks at most once per `RESULT_TTL_SECONDS`, one check at a time, and requests in between get the last answer, so the endpoint cannot be used to open many database connections.
+
+Neither endpoint is cached by browsers or Cloudflare (`Cache-Control: no-store`). `/readyz/` accepts GET and HEAD only; `/healthz/` answers any method, since it does no work.
+
+## File Map
+
+| File | Purpose |
+|------|---------|
+| `plat_pursuit/health.py` | `LivenessMiddleware`, the two checks, the remembered result, the `readiness` view |
+| `plat_pursuit/settings.py` | `LivenessMiddleware` first in `MIDDLEWARE`; `REDIS_URL` setting (what readiness pings) |
+| `plat_pursuit/urls.py` | `readyz/` route |
+| `tests/engine/test_health.py` | Liveness under every middleware hazard; readiness with real, unreachable and failing dependencies, its limits, the remembered result, the beta gate |
+
+## Key Flows
+
+### Setting up (after the change is deployed)
+
+Each step is a production change for the founder; nothing here happens on deploy.
+
+1. **Record the current health check path** of each Render service (web and beta) before changing anything. This is the rollback value.
+2. **Render web service**: set Health Check Path to `/healthz/`. Beta already uses `/healthz/`.
+3. **Uptime monitor**: one monitor on `https://platpursuit.com/` (the page people see) and one on `https://platpursuit.com/readyz/` (the dependencies), alerting by email and in the private technical Discord channel.
+4. **Send a test alert** and confirm both routes receive it.
+5. **Check Cloudflare** does not challenge the monitor (Bot Fight Mode can answer a monitor with a challenge page, which looks like an outage).
+
+### Rolling back
+
+| What | How |
+|------|-----|
+| Render health check misbehaves | Set the path back to the value recorded in step 1 (or clear it). Takes effect without a deploy |
+| Monitor is noisy | Pause the monitor in the monitor's dashboard |
+| The code itself | Revert the PR. `/healthz/` then exists only on beta again (the beta gate used to answer it), so set the web service's path back first |
+
+## Gotchas and Pitfalls
+
+- **Never point Render's health check at `/readyz/`.** A database outage would fail it on every instance, and Render would restart all of them over and over, which fixes nothing and makes recovery slower.
+- **`LivenessMiddleware` must stay first in `MIDDLEWARE`.** `test_health.py` checks it. Anything placed before it (host check, SSL redirect, a middleware that queries the database) brings back the restarts described above.
+- **Liveness proves very little on purpose.** It checks no dependency, so a database outage alone does not fail it, and that is correct: a restart would not help. The outage shows on `/readyz/`.
+- **But liveness needs a free worker.** The web service runs sync gunicorn workers, one request each. During a database outage every page request holds its worker for up to Django's 10 s connection wait, so the probe can queue behind them and miss Render's limit, and Render may restart instances that are only waiting. If restarts follow outages, the fix is a shorter database connect timeout for the web service or threaded workers, not a change to the probe.
+- **Each gunicorn worker remembers its own result.** Two requests a second apart can reach different workers and get different answers during a change. The monitor checks every few minutes, so this does not matter.
+- **On beta, `/readyz/` is behind the staff gate** (it redirects to sign-in). Monitor production only.
+- **The 503 body names the failing dependency and nothing more.** Do not add error text: it could carry a host name or credentials from a connection string.
+- **A Redis outage is otherwise quiet.** The cache ignores Redis errors, so pages still load (slowly, each cache call waiting for its timeout). `/readyz/` is what reports it.
+
+## Related Docs
+
+- [Staging / Beta](staging.md): the beta service and its gate
+- [Settings Overview](../reference/settings-overview.md): `REDIS_URL`, `CACHES`, `LOGGING`
+- [Security](security.md): log privacy, which the monitoring work also covers

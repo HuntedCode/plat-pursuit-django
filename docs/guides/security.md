@@ -127,11 +127,28 @@ CORS is configured via `django-cors-headers`. Production origins come from the `
 
 Easter egg probability rolls are performed server-side. The client cannot determine outcomes. See [Easter Eggs](../features/easter-eggs.md) for the full architecture.
 
-## Admin Log Privacy
+## Log Privacy
 
-Admin action logs use `user_id` instead of email addresses to avoid PII in log storage. This applies to notification sending, subscription admin actions, and fundraiser claim management.
+**The rule: logs name a member by id, never by email address.** Write `user {user.pk}`, not `user.email`, and not `user` itself (`str(user)` is the email, because email is the sign-in field). PSN usernames may stay in our own logs where they help diagnosis; they are public on PSN.
 
-Credentials stay out of logs too. Discord webhook URLs carry a posting token, so webhook code logs a label and id, never the URL or a `requests` exception's text (which embeds the URL). See [Notification System, Gotcha 12](../architecture/notification-system.md#12-a-webhook-url-is-a-credential).
+Three layers hold it:
+
+| Layer | Where | What it catches |
+|-------|-------|-----------------|
+| Our code | Every `logger.*`, `print` and `self.stdout/stderr.write` | Names ids, counts and labels. Recipient lists are logged as a count |
+| The guard test | `tests/engine/test_log_privacy.py` | Reads the source (AST) and fails on an email value or a user object formatted into text, or passed to a log or command-output call. A few functions that must show an address to the staff member running them (an admin action's own message, a manual email-test command) are listed in its `ALLOWED`, by file and function |
+| Redaction | `plat_pursuit/logging_filters.RedactingFormatter` (the `verbose` formatter in `LOGGING`), `install_exception_hooks()` and `install_command_output_redaction()` (both called from `CoreConfig.ready()`) | Replaces addresses in their usual forms, plain or URL-encoded, with `[email]` in the **finished** line: message, arguments and traceback. The hooks do the same for an uncaught exception in any thread, and for everything a management command writes (`self.stdout`/`self.stderr`, and the `CommandError` Django prints itself). This is what catches text our code did not write, such as a database duplicate-key error or an SMTP refusal that quotes the address |
+
+Credentials stay out of logs too. Discord webhook URLs carry a posting token, so webhook code logs a label and id, never the URL or a `requests` exception's text (which embeds the URL). See [Notification System, Gotcha 12](../architecture/notification-system.md#12-a-webhook-url-is-a-credential). Stripe invoice links and email confirmation keys are not logged either: each works for whoever holds it.
+
+### Gotchas
+
+- **Redaction is the backstop, not the rule.** It only knows what an address looks like. A new log line that names a member some other way (a full name, a payment-provider customer id beside an address) is caught by review, not by the formatter.
+- **Redacting in a `logging.Filter` is too early.** A filter sees `record.msg` before the `%` arguments are merged and before the traceback is added, so the formatter is the right place.
+- **A new handler needs the formatter.** A handler added to `LOGGING` without `"formatter": "verbose"` prints unredacted lines. `test_log_privacy.py` checks every configured handler.
+- **Do not rename a variable to dodge the guard.** It matches names like `email` and `*_email`, and keys like `row['email']` or `.get('email')`; if a value really is not an address (a flag such as `email_address.verified` or a primary key), the guard already lets it through. It cannot follow a value through a variable (`target = user.email`, then `f"{target}"`): redaction catches that one.
+- **Command output is redacted by wrapping Django's `OutputWrapper.write` on the class**, because Django creates its own wrappers (one of them prints `CommandError`). A Django upgrade that changes that method's signature breaks it; `test_a_command_error_prints_redacted` runs a real command and will say so.
+- **Not every route is covered.** Python `warnings` print to stderr unredacted, and gunicorn's own worker errors use gunicorn's handler. Neither carries member data today. An address in a URL (a query string) is outside the app's logs entirely: it can reach Render's and Cloudflare's request logs, so do not put one there.
 
 ## Dependency Advisories
 
