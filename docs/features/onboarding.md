@@ -24,7 +24,9 @@ section of [design-system.md](../reference/design-system.md); record:
 **Resend and fix-it act only on this browser's sign-up.** Neither takes an address from the request;
 both read the session record. Fix-it deletes the account only while it is unverified, has never signed in
 and is not staff, then clears allauth's pending login for it and reopens sign up with the address
-prefilled (allauth's `?email=`). A staff resend from the admin is never recorded (the sender is signed
+prefilled. The address travels in the session (`pending_signup.PREFILL_KEY`, read once by
+`users/views.SignupView`), never in the URL, which would put it in browser history and request logs. Do not
+use allauth's `account_verified_email` session key for this: allauth treats that address as already verified. A staff resend from the admin is never recorded (the sender is signed
 in), so a staff member's own "Check your inbox" can never offer to delete someone else's account.
 
 ## Surface 1: the syncing hero on the gates surface (`templates/home/_hero_syncing.html`)
