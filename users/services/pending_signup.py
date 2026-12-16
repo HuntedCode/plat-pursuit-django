@@ -28,6 +28,9 @@ from django.db import transaction
 from users.models import CustomUser
 
 SESSION_KEY = 'pp_pending_signup'
+#: The address fix-it hands to the sign-up form. In the session, never in the URL: a URL lands in browser
+#: history and in request logs. Not allauth's `account_verified_email`, which would mark it verified.
+PREFILL_KEY = 'pp_signup_prefill'
 _DEFAULT_COOLDOWN_SECONDS = 180
 
 
@@ -140,7 +143,19 @@ def discard(request):
 
 
 def forget(request):
-    """Drop the record and allauth's own pending login for the same account (left behind, it would try to
-    resume a user that is gone)."""
+    """Drop the record, any unused prefill, and allauth's own pending login for the same account (left behind,
+    it would try to resume a user that is gone)."""
     request.session.pop(SESSION_KEY, None)
+    request.session.pop(PREFILL_KEY, None)
     stagekit.clear_login(request)
+
+
+def prefill_signup(request, email):
+    """Fix-it reopens sign-up with the address it just removed, for this browser only."""
+    request.session[PREFILL_KEY] = email
+
+
+def take_signup_prefill(request):
+    """The address to prefill, once: reading it removes it, so it never outlives the next sign-up form."""
+    email = request.session.pop(PREFILL_KEY, None)
+    return email if isinstance(email, str) else None

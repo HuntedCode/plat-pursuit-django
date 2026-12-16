@@ -4,7 +4,7 @@ import pytz
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 
-from allauth.account.views import ConfirmEmailView, EmailVerificationSentView
+from allauth.account.views import ConfirmEmailView, EmailVerificationSentView, SignupView as AllauthSignupView
 from django.conf import settings
 from django.core import signing
 from django.core.cache import cache
@@ -20,7 +20,6 @@ from django.contrib.auth.views import LogoutView, redirect_to_login
 from django.http import HttpResponse, HttpResponseRedirect
 from django.shortcuts import render, redirect
 from django.urls import reverse
-from django.utils.http import urlencode
 from django.views import View
 from django.views.generic import TemplateView
 from django.views.decorators.csrf import csrf_exempt
@@ -106,7 +105,20 @@ def fix_signup_address(request):
     # A landing claim made by the account just deleted goes to the sign-up this reopens (and nobody else's does).
     claimed_psn.release(request, record['user_id'])
     messages.info(request, 'No problem. Enter the right address and we will send a fresh link.')
-    return redirect(f"{reverse('account_signup')}?{urlencode({'email': email})}")
+    pending_signup.prefill_signup(request, email)
+    return redirect('account_signup')
+
+
+class SignupView(AllauthSignupView):
+    """allauth's sign-up, plus the address fix-it left in this browser's session. allauth's own `?email=`
+    prefill still works; fix-it just no longer puts the address in a URL."""
+
+    def get_initial(self):
+        initial = super().get_initial()
+        email = pending_signup.take_signup_prefill(self.request)
+        if email:
+            initial['email'] = email
+        return initial
     
 class SettingsView(LoginRequiredMixin, View):
     """The account settings page (rebuilt 2026-08, ground-up).

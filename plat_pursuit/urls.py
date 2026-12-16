@@ -100,7 +100,7 @@ from trophies.views import (ModCenterView, QuickTakeQueueView, GameFlagQueueView
 from trophies.views import GamesListView, GameDetailView, GamePageView, GameLeaderboardView, RandomGameView, ProfilesListView, SearchView, ProfileDetailView, ProfileDayView, BadgeHowItWorksView, BadgeListView, BadgeDetailView, GroupBadgeInspectView, ProfileSyncStatusView, TriggerSyncView, SearchSyncProfileView, AddSyncStatusView, RequestProfileRefreshView, ProfileSuggestView, SiteSuggestView, LinkPSNView, ProfileVerifyView, TokenMonitoringView, BadgeSeriesCreationView, BadgeRanksPanelView, OverallBadgeLeaderboardsView, LeaderboardRowsView, MyTitlesView, RateMyGamesView, RoadmapDetailView, RoadmapEditorView, PlatCardsView, RecentlyAddedView, TrophyListsBrowseView, CompanyListView, CompanyDetailView, FranchiseListView, FranchiseDetailView, GenreThemeListView, GenreDetailView, ThemeDetailView, CareerView, JobsBrowseView, JobDetailView, JobRanksPanelView, JobContractsView, ContractsResultsView, ContractModalView, ContractModalPreviewView, CollectionView, CollectionBadgeModalView
 from milestones.views import MilestoneListView   # new milestones app (replaces the legacy trophies view)
 from trophies.recap_views import RecapIndexView, RecapSlideView
-from users.views import CustomConfirmEmailView, SignOutView, VerificationSentView, resend_verification, fix_signup_address, stripe_webhook, paypal_webhook, SupportStorefrontView, SupportRoadmapView, SubscriptionManagementView
+from users.views import CustomConfirmEmailView, SignOutView, SignupView, VerificationSentView, resend_verification, fix_signup_address, stripe_webhook, paypal_webhook, SupportStorefrontView, SupportRoadmapView, SubscriptionManagementView
 from users.subscription_admin_views import SubscriptionAdminView
 from fundraiser.views import FundraiserView, DonationSuccessView, FundraiserAdminView, BadgeRevealView, FundraiserLandingView
 # Notifications are HIDDEN pending their rebuild (2026-08); every view in `notifications/views.py` is
@@ -771,6 +771,8 @@ urlpatterns = [
     path('accounts/confirm-email/', VerificationSentView.as_view(), name='account_email_verification_sent'),
     path('accounts/verify/resend/', resend_verification, name='account_verification_resend'),
     path('accounts/verify/fix/', fix_signup_address, name='account_verification_fix'),
+    # Shadows allauth's sign-up only to read fix-it's prefill from the session (users/views.SignupView).
+    path('accounts/signup/', SignupView.as_view(), name='account_signup'),
     path('accounts/confirm-email/<str:key>/', CustomConfirmEmailView.as_view(), name='account_confirm_email'),
     # SHADOW ROUTES (declared before the allauth include, so they win the match):
     # - password change lives on Settings (its form has field errors + a throttle; two password
