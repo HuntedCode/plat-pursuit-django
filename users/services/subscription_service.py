@@ -355,7 +355,7 @@ class SubscriptionService:
                         # Concurrent webhook won the race against `one_open_period_per_user`
                         # between our exists() and this insert. A period is open, which is all
                         # this branch wanted -- not worth a 500 and a provider retry.
-                        logger.info(f"Open period already created concurrently for {user.email}")
+                        logger.info(f"Open period already created concurrently for user {user.pk}")
         elif provider_hint is None and not is_premium:
             SubscriptionService._close_periods(user, ended_at)
         # provider_hint None + still premium: deliberately nothing.
@@ -929,7 +929,7 @@ class SubscriptionService:
         mirrored = Subscription.objects.filter(customer__id=user.stripe_customer_id or '')
         if user.subscription_provider == 'paypal' and user.paypal_subscription_id:
             if not mirrored.filter(stripe_data__status='active').exists():
-                logger.info(f"Stripe event {event_type} ignored for PayPal subscriber {user.email}")
+                logger.info(f"Stripe event {event_type} ignored for PayPal subscriber, user {user.pk}")
                 return
 
         # `trialing` counts: Stripe grants access during a trial.
@@ -953,7 +953,7 @@ class SubscriptionService:
             SubscriptionPeriod.objects.filter(
                 user=user, ended_at__isnull=True
             ).update(ended_at=timezone.now())
-            logger.info(f"Subscription past_due for {user.email}: period paused, premium retained")
+            logger.info(f"Subscription past_due for user {user.pk}: period paused, premium retained")
             return
 
         if standing is not None:
@@ -1134,7 +1134,7 @@ class SubscriptionService:
         )
 
         if not EmailPreferenceService.should_send_email(user, 'subscription_notifications'):
-            logger.info(f"Skipping payment failed email for {user.email}: preference disabled")
+            logger.info(f"Skipping payment failed email for user {user.pk}: preference disabled")
             EmailService.log_suppressed(email_type, user, subject, triggered_by)
             return False
 
@@ -1176,10 +1176,10 @@ class SubscriptionService:
                 log_metadata={'is_final_warning': is_final_warning},
             )
             if sent:
-                logger.info(f"Sent payment failed email to {user.email} (final={is_final_warning})")
+                logger.info(f"Sent payment failed email to user {user.pk} (final={is_final_warning})")
             return sent > 0
         except Exception:
-            logger.exception(f"Failed to send payment failed email to {user.email}")
+            logger.exception(f"Failed to send payment failed email to user {user.pk}")
             return False
 
     @staticmethod
@@ -1232,7 +1232,7 @@ class SubscriptionService:
                 },
             )
         except Exception:
-            logger.exception(f"Failed to create payment failed notification for {user.email}")
+            logger.exception(f"Failed to create payment failed notification for user {user.pk}")
 
     @staticmethod
     def _send_subscription_cancelled_email(user, tier_name: str, triggered_by: str = 'webhook') -> bool:
@@ -1304,7 +1304,7 @@ class SubscriptionService:
         is_final = (next_attempt is None and attempt_count > 1)   # Stripe can leave the date out of the first one
 
         logger.info(
-            f"Payment failed for {user.email}: attempt {attempt_count}, "
+            f"Payment failed for user {user.pk}: attempt {attempt_count}, "
             f"next_attempt={'none' if next_attempt is None else 'scheduled'}"
         )
         if is_final and user.gifted_tier:
@@ -1337,10 +1337,10 @@ class SubscriptionService:
         """
         invoice_url = invoice_data.get('hosted_invoice_url', '')
         if not invoice_url:
-            logger.warning(f"No hosted_invoice_url in payment_action_required event for {user.email}")
+            logger.warning(f"No hosted_invoice_url in payment_action_required event for user {user.pk}")
             invoice_url = f"{settings.SITE_URL}{reverse('subscription_management')}"
 
-        logger.info(f"Payment action required for {user.email}: invoice_url={invoice_url}")
+        logger.info(f"Payment action required for user {user.pk}")   # never the URL: it opens the invoice
 
         SubscriptionService._send_payment_action_required_notification(user, invoice_url)
         SubscriptionService._send_payment_action_required_email(user, invoice_url)
@@ -1379,7 +1379,7 @@ class SubscriptionService:
                 },
             )
         except Exception:
-            logger.exception(f"Failed to create payment action required notification for {user.email}")
+            logger.exception(f"Failed to create payment action required notification for user {user.pk}")
 
     @staticmethod
     def _send_payment_action_required_email(
@@ -1402,7 +1402,7 @@ class SubscriptionService:
         subject = "Quick step needed to complete your payment"
 
         if not EmailPreferenceService.should_send_email(user, 'subscription_notifications'):
-            logger.info(f"Skipping payment action required email for {user.email}: preference disabled")
+            logger.info(f"Skipping payment action required email for user {user.pk}: preference disabled")
             EmailService.log_suppressed('payment_action_required', user, subject, triggered_by)
             return False
 
@@ -1428,10 +1428,10 @@ class SubscriptionService:
                 log_metadata={'invoice_url': invoice_url},
             )
             if sent:
-                logger.info(f"Sent payment action required email to {user.email}")
+                logger.info(f"Sent payment action required email to user {user.pk}")
             return sent > 0
         except Exception:
-            logger.exception(f"Failed to send payment action required email to {user.email}")
+            logger.exception(f"Failed to send payment action required email to user {user.pk}")
             return False
 
     # ── Positive lifecycle emails ─────────────────────────────────────────
@@ -1490,7 +1490,7 @@ class SubscriptionService:
         subject = "Welcome to PlatPursuit Premium!"
 
         if not EmailPreferenceService.should_send_email(user, 'subscription_notifications'):
-            logger.info(f"Skipping welcome email for {user.email}: preference disabled")
+            logger.info(f"Skipping welcome email for user {user.pk}: preference disabled")
             EmailService.log_suppressed('subscription_welcome', user, subject, triggered_by)
             return False
 
@@ -1529,10 +1529,10 @@ class SubscriptionService:
                 log_triggered_by=triggered_by,
             )
             if sent:
-                logger.info(f"Sent welcome email to {user.email}")
+                logger.info(f"Sent welcome email to user {user.pk}")
             return sent > 0
         except Exception:
-            logger.exception(f"Failed to send welcome email to {user.email}")
+            logger.exception(f"Failed to send welcome email to user {user.pk}")
             return False
 
     @staticmethod
@@ -1554,7 +1554,7 @@ class SubscriptionService:
         subject = "Payment confirmed for your PlatPursuit subscription"
 
         if not EmailPreferenceService.should_send_email(user, 'subscription_notifications'):
-            logger.info(f"Skipping payment succeeded email for {user.email}: preference disabled")
+            logger.info(f"Skipping payment succeeded email for user {user.pk}: preference disabled")
             EmailService.log_suppressed('payment_succeeded', user, subject, triggered_by)
             return False
 
@@ -1578,10 +1578,10 @@ class SubscriptionService:
                 log_triggered_by=triggered_by,
             )
             if sent:
-                logger.info(f"Sent payment succeeded email to {user.email}")
+                logger.info(f"Sent payment succeeded email to user {user.pk}")
             return sent > 0
         except Exception:
-            logger.exception(f"Failed to send payment succeeded email to {user.email}")
+            logger.exception(f"Failed to send payment succeeded email to user {user.pk}")
             return False
 
     # ── Stripe webhook handling ───────────────────────────────────────────
@@ -1637,7 +1637,7 @@ class SubscriptionService:
 
         if decides_membership(event_type):
             SubscriptionService.update_user_subscription(user, event_type, standing, replacement)
-            logger.info(f"Updated subscription for user {user.email} from webhook {event_type}")
+            logger.info(f"Updated subscription for user {user.pk} from webhook {event_type}")
         if event_type == 'invoice.payment_failed' and not collecting:
             logger.info(f"No message to user {user.pk} about a failed payment: nobody is collecting it any more")
         elif event_type in notices:

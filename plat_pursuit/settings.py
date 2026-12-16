@@ -269,6 +269,9 @@ AUTHENTICATION_BACKENDS = [
 ]
 
 MIDDLEWARE = [
+    # FIRST, on purpose: Render's health check (/healthz/) is answered before the host check, the HTTPS
+    # redirect or the session can fail it. See plat_pursuit/health.py.
+    "plat_pursuit.health.HealthCheckMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "csp.middleware.CSPMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
@@ -502,6 +505,8 @@ AUTH_PASSWORD_VALIDATORS = [
 
 # Caching
 redis_url = os.getenv('REDIS_URL', 'redis://localhost:6379/1')
+#: The Redis the cache uses, which /readyz/ checks (plat_pursuit/health.py).
+REDIS_URL = redis_url
 CACHES = {
     'default': {
         'BACKEND': 'django_redis.cache.RedisCache',
@@ -638,6 +643,8 @@ LOGGING = {
     },
     "formatters": {
         "verbose": {
+            # Redacts email addresses from the final text, tracebacks included (logging_filters.py).
+            "class": "plat_pursuit.logging_filters.RedactingFormatter",
             "format": "{levelname} {asctime} {name} {message}",
             "style": "{",
         },

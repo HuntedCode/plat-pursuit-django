@@ -14,8 +14,9 @@ Key Django settings, third-party integrations, and constants files used across P
 | `DB_STATEMENT_TIMEOUT_MS` | `60000` default | **Per-service.** Must sit BELOW the gunicorn worker timeout on the web service (set `15000` there). See [Per-process DB timeouts](#per-process-db-timeouts) |
 | `DB_LOCK_TIMEOUT_MS` | `30000` default | Postgres `lock_timeout`, same per-service mechanism |
 | `CACHES` | `django-redis` | Single cache backend at `REDIS_URL` |
+| `REDIS_URL` | Env var, default `redis://localhost:6379/1` | Also a setting, so `/readyz/` pings the same Redis the cache uses (`settings_test.py` points it at test db 15). See [Monitoring](../guides/monitoring.md) |
 | `EMAIL_BACKEND` | SendGrid (prod) / Console (debug) | `django-sendgrid-v5` in production |
-| `LOGGING` | Root handler at WARNING, our apps at INFO | One `console` handler (stdout) on the root. Our top-level logger names opt into INFO and propagate to it; third-party libraries inherit WARNING. See the logging gotcha below |
+| `LOGGING` | Root handler at WARNING, our apps at INFO | One `console` handler (stdout) on the root. Our top-level logger names opt into INFO and propagate to it; third-party libraries inherit WARNING. Its formatter, `RedactingFormatter`, hides email addresses in every finished line (see [Security: Log Privacy](../guides/security.md#log-privacy)). See the logging gotcha below |
 | `STATIC_FILES_STORAGE` | WhiteNoise | S3 via `django-storages` optional |
 | `CHALLENGES_BETA_MEMBERS_ONLY` | Env var, default `False` (since the public release) | While on, only members can START a Challenge run; the hub, every run and the Hall of Fame stay public. See the beta switch under [Key Settings Gotchas](#key-settings-gotchas) |
 

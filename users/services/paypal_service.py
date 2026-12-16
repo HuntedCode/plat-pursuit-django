@@ -702,7 +702,7 @@ class PayPalService:
         # stay unguarded: activation is how a provider BECOMES current.
         if event_type in STOPS and not PayPalService._is_current(user, subscription_id):
             logger.info(
-                f"Ignoring stale PayPal {event_type} for {user.email}: "
+                f"Ignoring stale PayPal {event_type} for user {user.pk}: "
                 f"current provider={user.subscription_provider}, event sub={subscription_id}"
             )
             return False
@@ -717,7 +717,7 @@ class PayPalService:
             SubscriptionService.activate_subscription(
                 user, tier, 'paypal', event_type,
                 paypal_subscription_id=subscription_id, cancel_at=facts.cancel_at)
-            logger.info(f"PayPal subscription activated for user {user.email}, tier={tier}")
+            logger.info(f"PayPal subscription activated for user {user.pk}, tier={tier}")
 
         elif event_type in STOPS:
             if facts.ending:
@@ -725,7 +725,7 @@ class PayPalService:
                     user, 'paypal', event_type, facts.replacement, facts.ending)
             else:
                 SubscriptionService.keep_until(user, 'paypal', facts.cancel_at)
-            logger.info(f"PayPal subscription of user {user.email} has stopped ({event_type}), "
+            logger.info(f"PayPal subscription of user {user.pk} has stopped ({event_type}), "
                         f"paid until {facts.ending.paid_through if facts.ending else facts.cancel_at}")
 
         elif event_type == PAID:
@@ -740,7 +740,7 @@ class PayPalService:
             if not just_welcomed and not user.paypal_cancel_at:   # it announces the next payment
                 tier_name = SubscriptionService.get_tier_display_name(user.premium_tier) if user.premium_tier else 'Premium'
                 after_commit(lambda: SubscriptionService._send_payment_succeeded_email(user, tier_name))
-            logger.info(f"PayPal renewal payment for user {user.email}")
+            logger.info(f"PayPal renewal payment for user {user.pk}")
 
         else:
             return False   # another kind of event, and nothing to do for it
