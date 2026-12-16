@@ -6,6 +6,8 @@ and only to the monitor: Render never calls it.
 
 Every request here goes through the real middleware stack with the Django test client.
 """
+import socket
+import threading
 import time
 
 import psycopg
@@ -41,7 +43,7 @@ def no_database_or_redis(monkeypatch):
 # ── liveness ─────────────────────────────────────────────────────────────────────────────────────────────
 
 def test_liveness_runs_before_every_other_middleware():
-    assert settings.MIDDLEWARE[0] == 'plat_pursuit.health.LivenessMiddleware'
+    assert settings.MIDDLEWARE[0] == 'plat_pursuit.health.HealthCheckMiddleware'
 
 
 @pytest.mark.parametrize('extra', [
@@ -82,17 +84,80 @@ def test_ready_when_postgres_and_redis_answer(client):
 
 def test_not_ready_names_what_is_down(client, monkeypatch, settings):
     """Real connection failures (nothing listens on port 1), through the whole stack, with no database
-    access allowed to the request itself: the middleware must not need the database either."""
+    access allowed to the request itself: the middleware must not need the database either, even for a
+    visitor with a session cookie (sessions live in the database)."""
     database = connections['default'].settings_dict
     monkeypatch.setitem(database, 'HOST', '127.0.0.1')
     monkeypatch.setitem(database, 'PORT', '1')
     settings.REDIS_URL = 'redis://127.0.0.1:1/0'
+    client.cookies[settings.SESSION_COOKIE_NAME] = 'a' * 32
     started = time.monotonic()
     response = client.get('/readyz/')
     assert response.status_code == 503
     assert response.content == b'unavailable: database, redis'
     assert 'no-store' in response['Cache-Control']
     assert time.monotonic() - started < 2 * health.CHECK_TIMEOUT_SECONDS + 2
+
+
+@pytest.fixture
+def stalled_port():
+    """A local port that accepts connections and never answers: a dependency that hangs."""
+    server = socket.socket()
+    server.bind(('127.0.0.1', 0))
+    server.listen(16)
+    held = []
+
+    def accept():
+        try:
+            while True:
+                held.append(server.accept()[0])
+        except OSError:
+            pass   # closed at teardown
+    threading.Thread(target=accept, daemon=True).start()
+    yield server.getsockname()[1]
+    server.close()
+    for conn in held:
+        conn.close()
+
+
+def test_hanging_dependencies_are_bounded(client, monkeypatch, settings, stalled_port):
+    """Both accept the connection and then say nothing: the limits on waiting for an answer end it."""
+    database = connections['default'].settings_dict
+    monkeypatch.setitem(database, 'HOST', '127.0.0.1')
+    monkeypatch.setitem(database, 'PORT', str(stalled_port))
+    settings.REDIS_URL = f'redis://127.0.0.1:{stalled_port}/0'
+    client.cookies[settings.SESSION_COOKIE_NAME] = 'a' * 32
+    started = time.monotonic()
+    response = client.get('/readyz/')
+    assert response.status_code == 503 and response.content == b'unavailable: database, redis'
+    assert time.monotonic() - started < 2 * health.CHECK_TIMEOUT_SECONDS + 2
+
+
+def test_readiness_never_looks_up_the_visitor(client, settings, no_database_or_redis):
+    """A session cookie would mean a database query before the check, on Django's own (long) limits."""
+    client.cookies[settings.SESSION_COOKIE_NAME] = 'a' * 32
+    response = client.get('/readyz/')
+    assert response.status_code == 503
+    assert settings.SESSION_COOKIE_NAME not in response.cookies
+
+
+def test_concurrent_probes_share_one_check(monkeypatch):
+    """Probes that arrive together wait for the one running check and share its answer."""
+    calls = []
+
+    def slow_database():
+        calls.append(1)
+        time.sleep(0.3)
+        raise OSError('down')
+    monkeypatch.setattr(health, 'CHECKS', (('database', slow_database),))
+    answers = []
+    probes = [threading.Thread(target=lambda: answers.append(health.failing_dependencies())) for _ in range(10)]
+    for probe in probes:
+        probe.start()
+    for probe in probes:
+        probe.join(timeout=10)
+    assert len(calls) == 1
+    assert answers == [('database',)] * 10
 
 
 @pytest.mark.django_db

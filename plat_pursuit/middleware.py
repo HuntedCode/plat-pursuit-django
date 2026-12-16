@@ -295,7 +295,7 @@ class TimezoneMiddleware:
 #   - anonymous visitors are redirected to the login page,
 #   - logged-in non-team accounts get a 403,
 #   - the auth flow (/accounts/) and static assets stay open so the team can
-#     actually sign in (Render's /healthz/ check never gets here: LivenessMiddleware
+#     actually sign in (Render's /healthz/ check never gets here: HealthCheckMiddleware
 #     answers it first),
 #   - every served response is stamped noindex so beta never gets crawled.
 #

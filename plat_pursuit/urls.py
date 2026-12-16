@@ -790,7 +790,7 @@ urlpatterns = [
     path('monitoring/tokens/', TokenMonitoringView.as_view(), name='token_monitoring'),
 
     # Readiness, for the outside uptime monitor. Liveness (/healthz/) never reaches the URLconf: it is
-    # answered by plat_pursuit.health.LivenessMiddleware.
+    # answered by plat_pursuit.health.HealthCheckMiddleware.
     path("readyz/", readiness, name="readiness"),
     path("stripe/webhook/", stripe_webhook, name="stripe_webhook"),
     path("paypal/webhook/", paypal_webhook, name="paypal_webhook"),

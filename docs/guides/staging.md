@@ -20,7 +20,7 @@ backend-testing environment: **no real emails, no live payments, no PSN sync.**
 
 Everything is gated on the **`BETA`** env var (`settings.IS_BETA = os.getenv('BETA') == '1'`):
 - `BetaStaffGateMiddleware`: the staff gate + `noindex`. Render's `/healthz/` check never reaches it:
-  `LivenessMiddleware` answers first, on every service (see [Monitoring](monitoring.md)).
+  `HealthCheckMiddleware` answers first, on every service (see [Monitoring](monitoring.md)).
 - Email is forced to the **dummy backend** when `IS_BETA` (so `DEBUG=False` can't reach SendGrid).
 - `CloudflareOriginGuardMiddleware` **skips** when `IS_BETA` — otherwise game/badge detail pages
   (which lack a `CF-Ray` header off-Cloudflare) would 302 to `https://platpursuit.com`.

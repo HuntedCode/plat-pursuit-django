@@ -271,7 +271,7 @@ AUTHENTICATION_BACKENDS = [
 MIDDLEWARE = [
     # FIRST, on purpose: Render's health check (/healthz/) is answered before the host check, the HTTPS
     # redirect or the session can fail it. See plat_pursuit/health.py.
-    "plat_pursuit.health.LivenessMiddleware",
+    "plat_pursuit.health.HealthCheckMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "csp.middleware.CSPMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",

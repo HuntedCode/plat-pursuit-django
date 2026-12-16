@@ -19,6 +19,7 @@ import threading
 
 import pytest
 from django.conf import settings
+from django.core.management.base import BaseCommand
 
 from plat_pursuit import logging_filters
 from plat_pursuit.logging_filters import REDACTED_EMAIL, RedactingFormatter, SuppressBotMagnet405, redact_emails
@@ -285,12 +286,44 @@ def test_redaction_stays_fast_on_long_lines():
     assert time.perf_counter() - started < 1
 
 
-def test_command_output_is_redacted():
+class _OurCommand(BaseCommand):
+    """Defined in this project's code, so it counts as one of ours."""
+
+
+def test_our_command_output_is_redacted():
     """self.stdout.write bypasses logging, and Render stores what crons print (an SMTP error quotes the address)."""
-    from django.core.management.base import OutputWrapper
-    stream = io.StringIO()
-    OutputWrapper(stream).write(f'Failed for user 42: refused {ADDRESS}')
-    assert ADDRESS not in stream.getvalue() and REDACTED_EMAIL in stream.getvalue()
+    out, err = io.StringIO(), io.StringIO()
+    command = _OurCommand(stdout=out, stderr=err)
+    command.stdout.write(f'Failed for user 42: refused {ADDRESS}')
+    command.stderr.write(f'Refused {ADDRESS}')
+    for stream in (out, err):
+        assert ADDRESS not in stream.getvalue() and REDACTED_EMAIL in stream.getvalue()
+
+
+def test_redacted_output_keeps_its_form():
+    """Styling and line endings pass through unchanged; only the address changes."""
+    out = io.StringIO()
+    command = _OurCommand(stdout=out)
+    command.stdout.write('3 sent', ending='')
+    command.stdout.write(' / done', style_func=str.upper)
+    assert out.getvalue() == '3 sent / DONE\n'
+
+
+@pytest.mark.django_db
+def test_a_library_commands_data_is_left_alone():
+    """dumpdata writes every address in the users table to stdout, and a backup must keep them. Its errors
+    (stderr) are still redacted."""
+    from django.core.management.commands.dumpdata import Command as DumpData
+
+    from tests.factories import UserFactory
+    UserFactory(email=ADDRESS)
+    out, err = io.StringIO(), io.StringIO()
+    command = DumpData(stdout=out, stderr=err)
+    command.run_from_argv(['manage.py', 'dumpdata', 'users.customuser'])
+    assert ADDRESS in out.getvalue()
+    command.stderr.write(f'Refused {ADDRESS}')
+    assert ADDRESS not in err.getvalue()
+    assert not logging_filters.is_project_command(command) and logging_filters.is_project_command(_OurCommand())
 
 
 @pytest.mark.django_db   # run_from_argv closes the database connections afterwards
@@ -302,10 +335,24 @@ def test_a_command_error_prints_redacted(capsys):
         def handle(self, *args, **options):
             raise CommandError(f'No account for {ADDRESS}')
 
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exit_:
         Failing().run_from_argv(['manage.py', 'failing'])
+    assert exit_.value.code == 1, 'the failure exit status is kept'
     err = capsys.readouterr().err
-    assert ADDRESS not in err and REDACTED_EMAIL in err
+    assert ADDRESS not in err and f'CommandError: No account for {REDACTED_EMAIL}' in err
+
+
+def test_an_uncaught_exception_still_exits_with_failure():
+    """In a real process: the hook changes what is printed, never the exit status a cron reports."""
+    import subprocess
+    script = ('from plat_pursuit.logging_filters import install_exception_hooks\n'
+              'install_exception_hooks()\n'
+              f'raise ValueError("No account for {ADDRESS}")\n')
+    run = subprocess.run([sys.executable, '-c', script], cwd=settings.BASE_DIR, capture_output=True, text=True,
+                         timeout=60)
+    assert run.returncode == 1
+    assert 'Traceback' in run.stderr and f'ValueError: No account for {REDACTED_EMAIL}' in run.stderr
+    assert ADDRESS not in run.stderr
 
 
 def test_a_logged_exception_reaches_the_console_redacted(monkeypatch):
@@ -327,12 +374,13 @@ def test_both_hooks_are_installed_at_startup(monkeypatch):
     monkeypatch.setattr(sys, 'excepthook', sys.__excepthook__)
     monkeypatch.setattr(threading, 'excepthook', threading.__excepthook__)
     from django.core.management.base import OutputWrapper
-    original_write = OutputWrapper.write
-    monkeypatch.setattr(OutputWrapper, 'write', getattr(original_write, '__wrapped__', original_write))
+    monkeypatch.setattr(OutputWrapper, 'write', getattr(OutputWrapper.write, '__wrapped__', OutputWrapper.write))
+    monkeypatch.setattr(BaseCommand, '__init__', getattr(BaseCommand.__init__, '__wrapped__', BaseCommand.__init__))
     apps.get_app_config('core').ready()
     assert sys.excepthook is logging_filters._excepthook
     assert threading.excepthook is logging_filters._thread_excepthook
     assert getattr(OutputWrapper.write, 'redacts', False), 'command output is redacted'
+    assert getattr(BaseCommand.__init__, 'marks_output', False), 'each command marks its own output'
 
 
 def test_uncaught_exceptions_print_redacted(capsys):

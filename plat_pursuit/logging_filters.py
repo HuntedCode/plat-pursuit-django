@@ -9,6 +9,7 @@ it to that), and these catch what our code does not write itself, such as a data
 detail quotes the address, or an exception from a library.
 """
 import functools
+import inspect
 import logging
 import re
 import sys
@@ -66,12 +67,39 @@ def install_exception_hooks():
     threading.excepthook = _thread_excepthook
 
 
+#: Set on a command's OutputWrapper when what it writes should be redacted.
+REDACT_ATTRIBUTE = '_pp_redact'
+
+
 def _redacting(write):
     @functools.wraps(write)
     def redacted_write(self, msg='', style_func=None, ending=None):
-        return write(self, redact_emails(msg) if isinstance(msg, str) else msg, style_func, ending)
+        if isinstance(msg, str) and getattr(self, REDACT_ATTRIBUTE, False):
+            msg = redact_emails(msg)
+        return write(self, msg, style_func, ending)
     redacted_write.redacts = True
     return redacted_write
+
+
+def is_project_command(command):
+    """A command from this project's own code, not from Django or an installed library."""
+    from pathlib import Path
+
+    from django.conf import settings
+    path = Path(inspect.getfile(type(command))).resolve()
+    if {'site-packages', 'dist-packages'} & set(path.parts):
+        return False
+    return path.is_relative_to(Path(settings.BASE_DIR).resolve())
+
+
+def _marking(init):
+    @functools.wraps(init)
+    def marking_init(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        setattr(self.stderr, REDACT_ATTRIBUTE, True)
+        setattr(self.stdout, REDACT_ATTRIBUTE, is_project_command(self))
+    marking_init.marks_output = True
+    return marking_init
 
 
 def install_command_output_redaction():
@@ -79,12 +107,18 @@ def install_command_output_redaction():
 
     `self.stdout.write` and `self.stderr.write` bypass logging, and Render stores what crons print. An
     exception's text there (`Failed: {exc}`) can quote an address, and so can the `CommandError` Django
-    prints itself. Both go through OutputWrapper.write, which Django creates directly, so the method is
-    wrapped on the class.
+    prints itself (through the command's stderr).
+
+    What is redacted: everything our own commands write, and what any command writes to stderr. What is
+    NOT: the stdout of Django's and libraries' commands, because it can be data (`dumpdata` writes every
+    address in the users table, and a backup must keep them). Django creates the wrappers itself, so the
+    write method is wrapped on the class and each command marks its own two wrappers when it is made.
     """
-    from django.core.management.base import OutputWrapper
+    from django.core.management.base import BaseCommand, OutputWrapper
     if not getattr(OutputWrapper.write, 'redacts', False):
         OutputWrapper.write = _redacting(OutputWrapper.write)
+    if not getattr(BaseCommand.__init__, 'marks_output', False):
+        BaseCommand.__init__ = _marking(BaseCommand.__init__)
 
 
 # Bot-magnet URLs: paths that scripted scanners spray with method-mismatched

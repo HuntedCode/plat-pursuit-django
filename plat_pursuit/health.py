@@ -3,7 +3,7 @@
 LIVENESS (`/healthz/`) asks "can this process answer?". It is Render's health check path, and Render
 stops routing to an instance that fails it for 15 seconds and restarts it after 60. So it must not
 depend on anything a restart cannot fix: no database, no Redis, no session, no template. It is answered
-by `LivenessMiddleware`, FIRST in settings.MIDDLEWARE, because everything after it can fail without
+by `HealthCheckMiddleware`, FIRST in settings.MIDDLEWARE, because everything after it can fail without
 the process being unwell: the host check (Render's probe may not use our host name), the HTTPS
 redirect (the probe may be plain HTTP), and the session lookup (a database query).
 
@@ -28,6 +28,7 @@ from redis.backoff import NoBackoff
 from redis.retry import Retry
 
 LIVENESS_PATH = '/healthz/'
+READINESS_PATH = '/readyz/'
 
 #: The limit on each step of a check: connecting, and waiting for the answer. Django's own settings would
 #: wait 10 s for the database, and the cache hides a Redis outage entirely (IGNORE_EXCEPTIONS), which is
@@ -41,8 +42,14 @@ CHECK_TIMEOUT_SECONDS = 2
 RESULT_TTL_SECONDS = 5
 
 
-class LivenessMiddleware:
-    """Answers LIVENESS_PATH before anything else runs. Must stay first in settings.MIDDLEWARE."""
+class HealthCheckMiddleware:
+    """The early part of both health checks. Must stay first in settings.MIDDLEWARE.
+
+    Liveness is answered here, before anything that could fail. Readiness goes on through the whole stack,
+    but without the visitor's cookies: a session cookie would make the session and user lookups query the
+    database before the check runs, and during an outage those wait on Django's own limits (10 s for each
+    attempt), not on readiness's. The check needs no visitor, so it never sees one.
+    """
 
     def __init__(self, get_response):
         self.get_response = get_response
@@ -52,6 +59,8 @@ class LivenessMiddleware:
             response = HttpResponse('ok', content_type='text/plain')
             add_never_cache_headers(response)
             return response
+        if request.path_info == READINESS_PATH:
+            request.COOKIES = {}
         return self.get_response(request)
 
 

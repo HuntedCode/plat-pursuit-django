@@ -67,7 +67,7 @@ def test_gate_keeps_login_flow_open_for_anon(client, settings):
 
 
 def test_gate_answers_healthz_for_anon(client, settings):
-    # Render's health check is anonymous. LivenessMiddleware answers it before the
+    # Render's health check is anonymous. HealthCheckMiddleware answers it before the
     # gate runs, so the beta probe still gets a 200.
     settings.IS_BETA = True
     resp = client.get('/healthz/')
