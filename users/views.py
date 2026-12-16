@@ -46,13 +46,13 @@ logger = logging.getLogger('users.views')
 
 class CustomConfirmEmailView(ConfirmEmailView):
     def get(self, *args, **kwargs):
-        logger.info(f"Confirmation request received: key={kwargs.get('key')}")
+        logger.info("Confirmation request received")   # never the key: it confirms the address
         response = super().get(*args, **kwargs)
         logger.info(f"Confirmation response: {response.status_code}")
         return response
 
     def post(self, *args, **kwargs):
-        logger.info(f"POST confirmation: key={kwargs.get('key')}")
+        logger.info("POST confirmation")
         response = super().post(*args, **kwargs)
         logger.info(f"POST response: {response.status_code}")
         return response
@@ -1168,7 +1168,7 @@ def stripe_billing_portal(request):
         logger.exception("Failed to create Stripe billing portal session")
         messages.error(request, "Couldn't open the billing portal just now. Please try again.")
         return redirect('subscription_management')
-    logger.info(f"Billing portal session minted for {user.email}")
+    logger.info(f"Billing portal session minted for user {user.pk}")
     return redirect(portal_session.url)
 
 

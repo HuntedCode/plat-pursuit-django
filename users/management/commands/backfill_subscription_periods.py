@@ -72,7 +72,7 @@ class Command(BaseCommand):
             provider = user.subscription_provider or 'stripe'
             if dry_run:
                 self.stdout.write(
-                    f'  [WOULD CREATE] {user.email} - {provider} from {start_str}'
+                    f'  [WOULD CREATE] user {user.pk} - {provider} from {start_str}'
                 )
             else:
                 SubscriptionPeriod.objects.create(
@@ -83,7 +83,7 @@ class Command(BaseCommand):
                     notes='backfilled from launch',
                 )
                 self.stdout.write(self.style.SUCCESS(
-                    f'  Created period for {user.email} ({provider}) from {start_str}'
+                    f'  Created period for user {user.pk} ({provider}) from {start_str}'
                 ))
             created_count += 1
 

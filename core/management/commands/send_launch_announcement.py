@@ -146,7 +146,7 @@ class Command(BaseCommand):
             self.stdout.write(f'Already sent (would skip): {skipped}')
             self.stdout.write(f'Opted out (would skip): {opted_out}')
             for user in pending[:10]:
-                self.stdout.write(f'  {user.email}')
+                self.stdout.write(f'  user {user.pk}')
             if len(pending) > 10:
                 self.stdout.write(f'  ... and {len(pending) - 10} more')
             self.stdout.write(self.style.SUCCESS('Dry run complete. Nothing was sent.'))
@@ -177,7 +177,7 @@ class Command(BaseCommand):
                     failed += 1
             except Exception as exc:   # noqa: BLE001 -- one bad address must not end the run
                 failed += 1
-                self.stderr.write(f'Failed for {user.email}: {exc}')
+                self.stderr.write(f'Failed for user {user.pk}: {exc}')
 
             if batch_size and (index + 1) % batch_size == 0 and index + 1 < len(pending):
                 self.stdout.write(f'  ... {index + 1} processed, pausing {sleep_for}s')

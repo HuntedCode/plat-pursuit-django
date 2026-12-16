@@ -150,7 +150,7 @@ class ScheduledNotificationService:
 
         format_type = 'structured' if sections else 'markdown'
         logger.info(
-            f"Scheduled notification created by {created_by.email}: "
+            f"Scheduled notification created by user {created_by.pk}: "
             f"'{title}' for {scheduled_at}, ~{recipient_count} recipients ({format_type} format)"
         )
 
@@ -198,7 +198,7 @@ class ScheduledNotificationService:
 
         if recipient_count == 0:
             logger.warning(
-                f"Immediate notification by {sent_by.email} matched 0 recipients: "
+                f"Immediate notification by user {sent_by.pk} matched 0 recipients: "
                 f"target_type={target_type}, criteria={criteria}"
             )
             return None, 0
@@ -254,7 +254,7 @@ class ScheduledNotificationService:
         format_type = 'structured' if sections else 'markdown'
         email_info = f", {emails_sent} emails sent, {emails_suppressed} suppressed" if send_email else ""
         logger.info(
-            f"Immediate notification sent by {sent_by.email}: "
+            f"Immediate notification sent by user {sent_by.pk}: "
             f"'{title}' to {created_count} recipients ({format_type} format){email_info}"
         )
 
@@ -476,7 +476,7 @@ class ScheduledNotificationService:
                 if sent:
                     emails_sent += 1
             except Exception:
-                logger.exception(f"Failed to send broadcast email to {user.email}")
+                logger.exception(f"Failed to send broadcast email to user {user.pk}")
 
         logger.info(f"Broadcast email complete: {emails_sent} sent, {emails_suppressed} suppressed")
         return emails_sent, emails_suppressed
@@ -570,7 +570,7 @@ class ScheduledNotificationService:
                 if sent:
                     emails_sent += 1
             except Exception:
-                logger.exception(f"Failed to send broadcast email to {user.email}")
+                logger.exception(f"Failed to send broadcast email to user {user.pk}")
 
         logger.info(f"Legacy broadcast email complete: {emails_sent} sent, {emails_suppressed} suppressed")
         return emails_sent, emails_suppressed
@@ -598,7 +598,7 @@ class ScheduledNotificationService:
             scheduled.save(update_fields=['status'])
 
             logger.info(
-                f"Scheduled notification {scheduled_id} cancelled by {user.email}"
+                f"Scheduled notification {scheduled_id} cancelled by user {user.pk}"
             )
             return True
         except ScheduledNotification.DoesNotExist:

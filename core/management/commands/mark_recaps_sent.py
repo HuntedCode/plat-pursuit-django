@@ -46,10 +46,10 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING("DRY RUN: No changes made."))
             return
 
-        updated_emails = unsent_emails.update(email_sent=True, email_sent_at=now)
+        emails_marked = unsent_emails.update(email_sent=True, email_sent_at=now)
         updated_notifs = unsent_notifs.update(notification_sent=True, notification_sent_at=now)
 
         self.stdout.write(self.style.SUCCESS(
-            f"Marked {updated_emails} recap(s) as email_sent, "
+            f"Marked {emails_marked} recap(s) as email_sent, "
             f"{updated_notifs} recap(s) as notification_sent."
         ))

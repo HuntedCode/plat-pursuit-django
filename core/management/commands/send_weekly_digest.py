@@ -192,7 +192,7 @@ class Command(BaseCommand):
             trophy_stats = digest_data['trophy_stats']
             badges_earned = digest_data['badge_updates']['badges_earned']
             self.stdout.write(
-                f"  \u2022 {user.email} ({profile.psn_username})\n"
+                f"  \u2022 user {user.pk} ({profile.psn_username})\n"
                 f"    {trophy_stats['total']} trophies, "
                 f"{trophy_stats['platinum']} plat(s), "
                 f"{len(badges_earned)} badge(s)"

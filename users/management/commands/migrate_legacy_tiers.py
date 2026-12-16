@@ -178,7 +178,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.MIGRATE_HEADING('\nNeeds a human'))
             for user in stranded:
                 self.stdout.write(self.style.ERROR(
-                    f'  [NO PROVIDER] {user.email} ({self._psn(user)}) - tier={user.premium_tier}, '
+                    f'  [NO PROVIDER] user {user.pk} ({self._psn(user)}) - tier={user.premium_tier}, '
                     f'subscription_provider={user.subscription_provider!r}'
                 ))
                 results['errors'] += 1
@@ -254,7 +254,7 @@ class Command(BaseCommand):
         return subs.filter(stripe_data__status__in=MODIFIABLE_STATUSES).first() or subs.first()
 
     def _migrate_stripe(self, user, fix, results):
-        label = f'{user.email} ({self._psn(user)})'
+        label = f'user {user.pk} ({self._psn(user)})'
         target_slug = LEGACY_TIER_LEVEL_MAP[user.premium_tier]
 
         if not user.stripe_customer_id:
@@ -281,7 +281,7 @@ class Command(BaseCommand):
             sub = stripe.Subscription.retrieve(mirrored.id)
         except stripe.error.StripeError as exc:
             self.stdout.write(self.style.ERROR(f'  [STRIPE ERROR] {label} - retrieve failed: {exc}'))
-            logger.exception('migrate_legacy_tiers: retrieve failed for %s', user.email)
+            logger.exception('migrate_legacy_tiers: retrieve failed for user %s', user.pk)
             results['errors'] += 1
             return
 
@@ -388,13 +388,13 @@ class Command(BaseCommand):
             )
         except stripe.error.StripeError as exc:
             self.stdout.write(self.style.ERROR(f'  [STRIPE ERROR] {label} - modify failed: {exc}'))
-            logger.exception('migrate_legacy_tiers: modify failed for %s', user.email)
+            logger.exception('migrate_legacy_tiers: modify failed for user %s', user.pk)
             results['errors'] += 1
             return
 
         logger.info(
-            'migrate_legacy_tiers: %s swapped %s -> %s/%s (%s)',
-            user.email, current_price, target_slug, interval, target_price,
+            'migrate_legacy_tiers: user %s swapped %s -> %s/%s (%s)',
+            user.pk, current_price, target_slug, interval, target_price,
         )
         self._write_tier(user, label, target_slug, target_price, results, bucket='migrated')
 
@@ -440,8 +440,8 @@ class Command(BaseCommand):
             # VERIFY THE OUTCOME INSTEAD OF NARRATING THE INTENT. The money has moved by this
             # point, so a green line the operator's eye slides past is the worst possible outcome.
             logger.error(
-                'migrate_legacy_tiers: %s expected %s after write, got %r',
-                user.email, target_slug, user.premium_tier,
+                'migrate_legacy_tiers: user %s expected %s after write, got %r',
+                user.pk, target_slug, user.premium_tier,
             )
             self.stdout.write(self.style.ERROR(
                 f'  [TIER WRONG] {label} - expected {target_slug}, got {user.premium_tier!r}. '
@@ -470,7 +470,7 @@ class Command(BaseCommand):
         """
         from users.services.paypal_service import PayPalService
 
-        label = f'{user.email} ({self._psn(user)})'
+        label = f'user {user.pk} ({self._psn(user)})'
         target_slug = LEGACY_TIER_LEVEL_MAP[user.premium_tier]
 
         if not user.paypal_subscription_id:
@@ -534,7 +534,7 @@ class Command(BaseCommand):
             f'  [ADOPTED] {label} - {was} -> {target_slug}, still billing on plan {plan_id}{note}'
         ))
         logger.info(
-            'migrate_legacy_tiers: %s adopted %s -> %s (PayPal plan %s left in place)',
-            user.email, was, target_slug, plan_id,
+            'migrate_legacy_tiers: user %s adopted %s -> %s (PayPal plan %s left in place)',
+            user.pk, was, target_slug, plan_id,
         )
         results['migrated'] += 1

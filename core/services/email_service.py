@@ -104,8 +104,7 @@ class EmailService:
             sent_count = email.send()
 
             logger.info(
-                f"Email sent successfully: '{subject}' to {to_emails[0]}"
-                + (f" (+{len(to_emails)-1} more)" if len(to_emails) > 1 else "")
+                f"Email sent successfully: '{subject}' to {len(to_emails)} recipient(s)"
             )
 
             # Auto-log if email_type provided
@@ -123,7 +122,7 @@ class EmailService:
             return sent_count
 
         except Exception as e:
-            logger.exception(f"Failed to send email '{subject}' to {to_emails}: {e}")
+            logger.exception(f"Failed to send email '{subject}' to {len(to_emails)} recipient(s): {e}")
 
             # Log the failure if email_type provided
             if log_email_type:
@@ -231,7 +230,7 @@ class EmailService:
                 try:
                     email_address = recipient.get('email')
                     if not email_address:
-                        logger.warning(f"Skipping recipient with no email: {recipient}")
+                        logger.warning("Skipping a recipient with no email address")
                         failure_count += 1
                         continue
 
@@ -254,7 +253,7 @@ class EmailService:
                         failure_count += 1
 
                 except Exception as e:
-                    logger.exception(f"Failed to send email to {recipient.get('email')}: {e}")
+                    logger.exception(f"Failed to send one email of a bulk send: {e}")
                     failure_count += 1
 
         logger.info(
@@ -301,6 +300,6 @@ def send_welcome_email(profile):
             log_user=user,
             log_triggered_by='system',
         )
-        logger.info(f"Sent welcome email to {user.email}")
+        logger.info(f"Sent welcome email to user {user.pk}")
     except Exception as e:
         logger.exception(f"Failed to send welcome email: {e}")
