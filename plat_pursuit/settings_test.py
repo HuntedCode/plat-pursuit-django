@@ -76,6 +76,7 @@ ALLOWED_HOSTS = ["testserver", "localhost", "127.0.0.1"]
 # the same way, so conftest's preflight (tests/redis_preflight.py) stops the run
 # with a clear message instead. Set before cache.py imports.
 os.environ["REDIS_URL"] = os.getenv("TEST_REDIS_URL", "redis://localhost:6379/15")
+REDIS_URL = os.environ["REDIS_URL"]   # what /readyz/ pings (plat_pursuit/health.py)
 
 # Never redirect to HTTPS or require secure cookies during tests (would 301 the
 # test client and break view tests).

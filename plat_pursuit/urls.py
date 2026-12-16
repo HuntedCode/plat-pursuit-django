@@ -102,6 +102,7 @@ from milestones.views import MilestoneListView   # new milestones app (replaces 
 from trophies.recap_views import RecapIndexView, RecapSlideView
 from users.views import CustomConfirmEmailView, SignOutView, VerificationSentView, resend_verification, fix_signup_address, stripe_webhook, paypal_webhook, SupportStorefrontView, SupportRoadmapView, SubscriptionManagementView
 from users.subscription_admin_views import SubscriptionAdminView
+from plat_pursuit.health import readiness
 from fundraiser.views import FundraiserView, DonationSuccessView, FundraiserAdminView, BadgeRevealView, FundraiserLandingView
 # Notifications are HIDDEN pending their rebuild (2026-08); every view in `notifications/views.py` is
 # parked unrouted. See the redirect block further down for why the URL names survive.
@@ -788,6 +789,9 @@ urlpatterns = [
 
     path('monitoring/tokens/', TokenMonitoringView.as_view(), name='token_monitoring'),
 
+    # Readiness, for the outside uptime monitor. Liveness (/healthz/) never reaches the URLconf: it is
+    # answered by plat_pursuit.health.HealthCheckMiddleware.
+    path("readyz/", readiness, name="readiness"),
     path("stripe/webhook/", stripe_webhook, name="stripe_webhook"),
     path("paypal/webhook/", paypal_webhook, name="paypal_webhook"),
     path('ads.txt', AdsTxtView.as_view(), name='ads_txt'),
