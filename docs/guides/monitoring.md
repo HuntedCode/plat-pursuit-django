@@ -62,7 +62,7 @@ An ERROR line means a person should look. Error tracking (planned) turns each on
 | WARNING | A condition the code expects and handles, with nothing left for a person to do | A job for a profile deleted while it was queued; one retry of several; a fallback that still did the work; invalid input answered with a 400 |
 | INFO | Normal progress | A sync finished; a fallback region tried |
 
-When a handled condition carries a traceback worth keeping, log it with `logger.warning(..., exc_info=True)` rather than `logger.exception`. `tests/engine/test_error_levels.py` pins the conditions moved to WARNING in C1 PR 2A, and that the real failures beside them still log ERROR.
+When a handled condition carries a traceback worth keeping, log it with `logger.warning(..., exc_info=True)` rather than `logger.exception`. A fallback that leaves the work undone or degraded (for example IGDB matching run before the trophy groups it relies on) is still an ERROR. `tests/engine/test_error_levels.py` pins the conditions moved to WARNING in C1 PR 2A, and several of the real failures beside them that stay ERROR.
 
 ## Gotchas and Pitfalls
 

@@ -53,19 +53,21 @@ def test_a_job_for_a_deleted_profile_is_a_warning(caplog, method, args):
     assert _no_errors(caplog)
 
 
-def test_a_failed_deferral_falls_back_inline_with_its_traceback(caplog):
+def test_sync_complete_for_a_deleted_profile_leaves_nothing_marked_in_progress(caplog):
+    """The WARNING rests on "nothing is left stuck": the guard and phase keys go with the dropped job."""
     redis = MagicMock()
-    redis.sadd.side_effect = ConnectionError('redis down')
-    enriched = []
-    keeper = worker('_defer_igdb_enrich', '_pending_igdb_enrich_key', redis_client=redis)
-    keeper._try_igdb_enrich = enriched.append
-    concept = SimpleNamespace(id=7, concept_id='PPTEST0001')
+    keeper = worker('_job_sync_complete', redis_client=redis)
+    keeper._job_sync_complete(MISSING_PROFILE, [], 'low_priority')
+    deleted = {c.args[0] for c in redis.delete.call_args_list}
+    assert {f'sync_complete_in_progress:{MISSING_PROFILE}', f'finalize_phase:{MISSING_PROFILE}'} <= deleted
+
+
+@pytest.mark.parametrize('method', ['_job_sync_trophy_groups', '_job_sync_trophies'])
+def test_a_missing_game_for_a_real_profile_stays_an_error(caplog, method):
+    keeper = worker(method, redis_client=MagicMock())
     with caplog.at_level(logging.INFO):
-        keeper._defer_igdb_enrich(1, concept)
-    assert enriched == [concept], 'the enrichment must still run'
-    [record] = [r for r in caplog.records if 'Failed to defer IGDB enrichment' in r.getMessage()]
-    assert record.levelname == 'WARNING' and record.exc_info, 'kept the traceback'
-    assert _no_errors(caplog)
+        getattr(keeper, method)(ProfileFactory().pk, 'NPWR99999_00', 'PS4')
+    assert _levels(caplog, 'Game NPWR99999_00 does not exist.') == ['ERROR']
 
 
 def test_a_deleted_profile_in_add_to_sync_target_is_a_warning(caplog):
@@ -149,6 +151,18 @@ def test_a_thumbnail_that_cannot_render_is_a_warning_with_its_traceback(caplog):
     [record] = [r for r in caplog.records if 'Badge thumbnail render failed' in r.getMessage()]
     assert record.levelname == 'WARNING' and record.exc_info
     assert _no_errors(caplog)
+
+
+def test_a_badge_image_missing_from_storage_stays_an_error(caplog):
+    """Storage, not the picture: the badge art itself is broken on the site, so a person should look."""
+    from trophies.services.badge_thumbs import render_thumb
+
+    source = MagicMock()
+    source.name = 'badges/series/gone.png'
+    source.open.side_effect = FileNotFoundError('no such object')
+    with caplog.at_level(logging.INFO):
+        assert render_thumb(source) is None
+    assert _levels(caplog, 'could not be opened for its thumbnail') == ['ERROR']
 
 
 def test_a_card_image_that_cannot_resize_is_embedded_as_is(caplog, monkeypatch, tmp_path):

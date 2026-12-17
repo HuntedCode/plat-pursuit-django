@@ -63,6 +63,12 @@ def render_thumb(source):
     """The WebP bytes of `source` scaled to fit THUMB_PX, transparency kept. None if it cannot be read."""
     try:
         source.open('rb')
+    except Exception:
+        # Storage, not the picture: a missing object or an unreachable bucket means the badge art itself is
+        # broken on the site, so it stays an ERROR. Only an image that cannot be decoded is a WARNING below.
+        logger.exception('Badge image %s could not be opened for its thumbnail.', source.name)
+        return None
+    try:
         try:
             img = open_upload(source)
             img.load()

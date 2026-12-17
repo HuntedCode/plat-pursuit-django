@@ -27,7 +27,7 @@ def run_management_command():
         )
         logger.info(f"Command output: {result.stdout.strip()}")
         if result.stderr:
-            logger.warning(f"Command error: {result.stderr.strip()}")
+            logger.error(f"Command error: {result.stderr.strip()}")
     except subprocess.CalledProcessError as e:
         logger.error(f"Command failed with exit code {e.returncode}: {e.stderr}")
     except FileNotFoundError as e:

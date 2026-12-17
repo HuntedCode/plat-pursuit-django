@@ -2331,10 +2331,9 @@ class TokenKeeper:
             redis_client.sadd(key, concept.id)
             redis_client.expire(key, 21600)  # 6h cap in case sync_complete never fires
         except Exception:
-            logger.warning(
+            logger.exception(
                 f"Failed to defer IGDB enrichment for concept {concept.concept_id}; "
-                f"falling back to inline enrichment",
-                exc_info=True,
+                f"falling back to inline enrichment"
             )
             self._try_igdb_enrich(concept)
 
