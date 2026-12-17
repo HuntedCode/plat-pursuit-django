@@ -364,7 +364,7 @@ def test_an_empty_or_malformed_day_is_a_404(client):
 
 
 def test_the_standalone_page_gets_its_trophies_in_one_query():
-    """One query for the whole day grouped in Python, not one per session. A day has few games, but "few"
+    """One query for the page's games grouped in Python, not one per session. A day has few games, but "few"
     is not a reason to write an N+1 into the page built for crawlers."""
     from trophies.services.activity_service import attach_day_trophies
 
@@ -1606,7 +1606,8 @@ def test_a_heavy_day_draws_one_page_of_games(client, monkeypatch):
     assert 'g14-t0' in html and 'g15-t0' not in html, 'page 1 is the first 15 games, whole'
     assert '<b>800</b>' in html and '40 games' in html, 'the header describes the whole day'
     assert 'Games 1&ndash;15 of 40' in html
-    assert f'{url}?page=2' in html and 'Previous games' not in html
+    assert f'{url}?page=2' in html and 'Previous<span' not in html
+    assert 'Showing games 1&ndash;15' in html, 'the header says the list is partial'
 
 
 def test_the_next_page_continues_where_the_last_ended(client):
@@ -1618,7 +1619,7 @@ def test_the_next_page_continues_where_the_last_ended(client):
     assert f'{url}?page=3' in html
 
     last = client.get(f'{url}?page=3', **CF).content.decode()
-    assert 'Games 31&ndash;40 of 40' in last and 'Next games' not in last
+    assert 'Games 31&ndash;40 of 40' in last and 'Next<span' not in last and f'{url}?page=4' not in last
 
 
 @pytest.mark.parametrize('page', ['4', '0', '-1', 'abc', ''])
@@ -1638,7 +1639,47 @@ def test_the_modal_shows_the_first_page_and_points_to_the_rest(client):
     profile, url = _heavy_day()
     html = client.get(url, HTTP_HX_REQUEST='true', **CF).content.decode()
     assert 'g14-t0' in html and 'g15-t0' not in html
-    assert 'See all 40 games on this day' in html
+    assert f'href="{url}?page=2"' in html and 'See the other 25 games' in html, 'the link goes to what is NOT shown'
+
+    second = client.get(f'{url}?page=2', HTTP_HX_REQUEST='true', **CF).content.decode()
+    assert 'g15-t0' in second and 'g14-t0' not in second
+
+
+def test_every_page_keeps_the_whole_days_header_and_day_links(client):
+    profile, url = _heavy_day()
+    plat = Trophy.objects.filter(trophy_name='g0-t0').get()
+    Trophy.objects.filter(pk=plat.pk).update(trophy_type='platinum')
+    earlier = _at(5)
+    _earn(profile, GameFactory(), earlier, name='earlier-day')
+
+    html = client.get(f'{url}?page=2', **CF).content.decode()
+    assert '<b>800</b>' in html and '40 games' in html and '1 platinum' in html, 'whole-day totals on page 2'
+    earlier_url = f'/hunters/{profile.psn_username}/day/{earlier.date().isoformat()}/'
+    assert f'href="{earlier_url}"' in html, 'the previous-day link is the bare day URL'
+
+
+def test_games_that_finish_together_never_straddle_a_page(monkeypatch):
+    """An auto-pop stack finishes several lists on the same second. The page split follows the session order,
+    so that order must be the same on every request or a game shows on two pages, or on none."""
+    from trophies.services import activity_service
+
+    profile = ProfileFactory(is_linked=True)
+    when = _at(1)
+    games = [GameFactory() for _ in range(6)]
+    for g in games:
+        _earn(profile, g, when)
+    monkeypatch.setattr(activity_service, 'DAY_PAGE_TROPHIES', 2)
+    sessions = day_sessions(profile, when.date())
+    assert [s['game'].id for s in sessions] == sorted(g.id for g in games), 'ties break on the game id'
+    seen = [s['game'].id for n in (1, 2, 3) for s in activity_service.day_page(sessions, n)['sessions']]
+    assert sorted(seen) == sorted(g.id for g in games) and len(seen) == len(set(seen))
+
+
+def test_a_mixed_case_day_link_keeps_its_page(client):
+    profile, url = _heavy_day()
+    mixed = url.replace(profile.psn_username, profile.psn_username.upper())
+    response = client.get(f'{mixed}?page=2', **CF)
+    assert response.status_code == 301 and response['Location'] == f'{url}?page=2'
 
 
 def test_only_the_pages_trophies_are_loaded():

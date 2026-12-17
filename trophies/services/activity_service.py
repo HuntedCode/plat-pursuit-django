@@ -12,8 +12,8 @@ Whale safety is the whole design, not a caveat. Profiles here run to 250,000+ ea
     page load and degrades as you page deeper; keyset reads an index range and stops.
   * the window is a page of DAYS, not of sessions. A day's sessions are indivisible -- they all share a
     date -- so cutting mid-day would either split a session or need the already-shown pairs carried in the
-    cursor. Days are naturally bounded (you can only play so many games in one), so a fixed number of days
-    is a bounded page.
+    cursor. A day's GAMES are naturally bounded (you can only play so many in one), so a fixed number of
+    days is a bounded page of tiles.
   * ONE day's trophies are not bounded the same way: some hunters earn 10,000+ trophies in a day, and the day
     page drew a card for every one, past gunicorn's 30 s limit (December 2026). The day page is therefore
     paged by GAMES, whole games up to `DAY_PAGE_TROPHIES` cards a page (`day_page`), and only that page's
@@ -221,7 +221,9 @@ def day_sessions(profile, day):
             rarest=Min('trophy__trophy_earn_rate'),
             **{t: Count('id', filter=Q(trophy__trophy_type=t)) for t in _TIERS},
         )
-        .order_by('-last_at')
+        # The game id breaks ties: the day page is cut from this order, and two games finishing on the same
+        # second (an auto-pop stack) must land on the same page every time.
+        .order_by('-last_at', 'trophy__game_id')
     )
     if not rows:
         return []
@@ -268,6 +270,7 @@ def day_page(sessions, number):
         'first': first,
         'last': first + len(pages[number - 1]) - 1,
         'games': len(sessions),
+        'after': len(sessions) - (first + len(pages[number - 1]) - 1),
     }
 
 

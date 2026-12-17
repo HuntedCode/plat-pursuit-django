@@ -4,7 +4,7 @@
 buttons and no-JS visitors, but profiles x dates is an unbounded space of thin slices. The
 profile page is the search surface; days pass their links through. {% endcomment %}
 {% block robots %}noindex, follow{% endblock %}
-{% block title %}{{ profile.display_psn_username|default:profile.psn_username }} &middot; {{ day|date:"M j, Y" }}{% endblock %}
+{% block title %}{{ profile.display_psn_username|default:profile.psn_username }} &middot; {{ day|date:"M j, Y" }}{% if day_page.number > 1 %} &middot; Page {{ day_page.number }}{% endif %}{% endblock %}
 
 {% comment %} One day of activity as its own PAGE.
 
@@ -30,6 +30,7 @@ The sessions are the same partial either way -- only the frame differs.
                 &middot; {{ day_page.games|intcomma }} game{{ day_page.games|pluralize }}
                 {% if day_platinums %}&middot; {{ day_platinums }} platinum{{ day_platinums|pluralize }}{% endif %}
             </p>
+            {% if day_page.count > 1 %}<p class="text-xs text-base-content/50 mt-1">Showing games {{ day_page.first|intcomma }}&ndash;{{ day_page.last|intcomma }}</p>{% endif %}
             {% comment %}The neighbouring days with trophies (review ID-16): seeing the day before used to mean
             going back to the Trophies tab and finding it. Only the days that exist, so neither link can
             land on a 404.{% endcomment %}
@@ -55,11 +56,11 @@ The sessions are the same partial either way -- only the frame differs.
     {% url 'profile_day' psn_username=profile.psn_username day=day|date:'Y-m-d' as day_url %}
     <nav class="pp-actday__pager" aria-label="More games from this day">
         {% if day_page.number > 1 %}
-        <a class="pp-cta pp-cta--sm pp-cta--ghost" href="{{ day_url }}{% if day_page.number > 2 %}?page={{ day_page.number|add:'-1' }}{% endif %}"><span aria-hidden="true">&lsaquo;</span> Previous games</a>
+        <a class="pp-cta pp-cta--sm pp-cta--ghost" href="{{ day_url }}{% if day_page.number > 2 %}?page={{ day_page.number|add:'-1' }}{% endif %}"><span aria-hidden="true">&lsaquo;</span> Previous<span class="hidden md:inline"> games</span></a>
         {% endif %}
         <span class="pp-actday__pager-label">Games {{ day_page.first|intcomma }}&ndash;{{ day_page.last|intcomma }} of {{ day_page.games|intcomma }}</span>
         {% if day_page.number < day_page.count %}
-        <a class="pp-cta pp-cta--sm pp-cta--ghost" href="{{ day_url }}?page={{ day_page.number|add:'1' }}">Next games <span aria-hidden="true">&rsaquo;</span></a>
+        <a class="pp-cta pp-cta--sm pp-cta--ghost" href="{{ day_url }}?page={{ day_page.number|add:'1' }}">Next<span class="hidden md:inline"> games</span> <span aria-hidden="true">&rsaquo;</span></a>
         {% endif %}
     </nav>
     {% endif %}

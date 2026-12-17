@@ -1080,8 +1080,10 @@ class ProfileDayView(View):
     def get(self, request, psn_username, day):
         # Same casing rule as the profile page (SEO Lane 1): one casing, one URL.
         if psn_username != psn_username.lower():
+            query = request.META.get('QUERY_STRING')
             return HttpResponsePermanentRedirect(
                 reverse('profile_day', kwargs={'psn_username': psn_username.lower(), 'day': day})
+                + (f'?{query}' if query else '')
             )
         from datetime import date
         from trophies.services.activity_service import day_sessions
