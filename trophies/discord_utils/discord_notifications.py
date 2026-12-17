@@ -85,7 +85,7 @@ def _send_with_retries(payload, webhook_url):
                 logger.error("Webhook send to %s failed: HTTP %s", label, response.status_code)
                 break
         except requests.RequestException as e:
-            logger.error("Webhook send to %s failed: %s", label, type(e).__name__)
+            logger.warning("Webhook send to %s failed: %s", label, type(e).__name__)
             time.sleep(1)
             retry_count += 1
     if retry_count >= max_retries:

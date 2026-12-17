@@ -196,7 +196,7 @@ def validate_image(image_file, max_size_mb=5, image_type='image'):
             f"{image_type.capitalize()} must be a valid {ALLOWED_FORMATS_TEXT} image."
         )
     except (IOError, OSError) as e:
-        logger.error(f"Image validation failed: {e}")
+        logger.warning(f"Image validation failed: {e}")
         raise ValidationError(
             f"{image_type.capitalize()} file appears to be corrupted or invalid."
         )

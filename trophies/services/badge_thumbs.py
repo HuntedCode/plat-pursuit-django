@@ -74,7 +74,7 @@ def render_thumb(source):
         img.save(out, format='WEBP', quality=THUMB_QUALITY, method=6)
         return out.getvalue()
     except Exception:
-        logger.exception('Badge thumbnail render failed for %s; the full image will be served.', source.name)
+        logger.warning('Badge thumbnail render failed for %s; the full image will be served.', source.name, exc_info=True)
         return None
 
 

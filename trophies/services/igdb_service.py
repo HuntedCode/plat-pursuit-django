@@ -383,7 +383,7 @@ class IGDBService:
             cls._rate_limit()
             response = requests.post(url, data=query, headers=headers, timeout=30)
             if response.status_code == 429:
-                logger.error('IGDB still rate limited after retry')
+                logger.warning('IGDB still rate limited after retry')
 
         if not response.ok:
             logger.error(

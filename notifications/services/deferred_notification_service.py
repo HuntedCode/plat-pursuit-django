@@ -90,7 +90,7 @@ class DeferredNotificationService:
                     trophy__id=data["trophy_id"]
                 )
             except (Profile.DoesNotExist, Game.DoesNotExist, EarnedTrophy.DoesNotExist) as e:
-                logger.error(f"Failed to fetch objects for platinum notification: {e}")
+                logger.warning(f"Failed to fetch objects for platinum notification: {e}")
                 redis_client.delete(key)
                 return
 
