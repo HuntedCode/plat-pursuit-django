@@ -20,7 +20,7 @@ rather than existing only behind a click.
             <h2 class="pp-actday__date">{{ day|date:"l, F j, Y" }}</h2>
             <p class="pp-actday__stats">
                 <b>{{ day_trophies|intcomma }}</b> troph{{ day_trophies|pluralize:"y,ies" }}
-                &middot; {{ sessions|length }} game{{ sessions|length|pluralize }}
+                &middot; {{ day_page.games|intcomma }} game{{ day_page.games|pluralize }}
                 {% if day_platinums %}<span class="pp-actday__plat">&middot; {{ day_platinums }} platinum{{ day_platinums|pluralize }}</span>{% endif %}
             </p>
         </header>
@@ -32,7 +32,7 @@ rather than existing only behind a click.
         </div>
 
         <a class="pp-actday__link" href="{% url 'profile_day' psn_username=profile.psn_username day=day|date:'Y-m-d' %}">
-            Open this day on its own page &rsaquo;
+            {% if day_page.count > 1 %}See all {{ day_page.games|intcomma }} games on this day's page{% else %}Open this day on its own page{% endif %} &rsaquo;
         </a>
     </div>
 </div>

@@ -1101,11 +1101,19 @@ class ProfileDayView(View):
         if not sessions:
             raise Http404       # a day with nothing in it is not a page
 
-        # Both templates render every game OPEN, so both need the trophies in the HTML. One grouped query
-        # for the whole day rather than one per session -- a day has few games, but "few" is not a reason
-        # to write an N+1 into the page crawlers read.
-        from trophies.services.activity_service import adjacent_days, attach_day_trophies
-        attach_day_trophies(profile, when, sessions)
+        # Paged by whole games: a heavy hunter's day holds 10,000+ trophies, and drawing them all ran past the
+        # worker's time limit. The modal shows the first page and links to the rest.
+        from trophies.services.activity_service import adjacent_days, attach_day_trophies, day_page
+        try:
+            page = day_page(sessions, int(request.GET.get('page', '1')))
+        except ValueError:
+            raise Http404       # client-supplied, like the date
+        if page is None:
+            raise Http404
+
+        # Both templates render every game OPEN, so both need the trophies in the HTML: one grouped query
+        # for the page's games rather than one per session.
+        attach_day_trophies(profile, when, page['sessions'])
 
         own = _is_own(request, profile)
         if own:
@@ -1117,7 +1125,9 @@ class ProfileDayView(View):
         context = {
             'profile': profile,
             'day': when,
-            'sessions': sessions,
+            'sessions': page['sessions'],
+            'day_page': page,
+            # The day's totals, not the page's: the header describes the whole day on every page.
             'day_trophies': sum(s['trophies'] for s in sessions),
             'day_platinums': sum(1 for s in sessions if s['has_platinum']),
             'breadcrumb': _profile_crumbs(profile, own, day=when),

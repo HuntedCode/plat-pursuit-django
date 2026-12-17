@@ -27,7 +27,7 @@ The sessions are the same partial either way -- only the frame differs.
             <h1 class="text-2xl md:text-3xl font-bold leading-tight mt-1">{{ day|date:"l, F j, Y" }}</h1>
             <p class="text-sm text-base-content/60 mt-2">
                 <b>{{ day_trophies|intcomma }}</b> troph{{ day_trophies|pluralize:"y,ies" }}
-                &middot; {{ sessions|length }} game{{ sessions|length|pluralize }}
+                &middot; {{ day_page.games|intcomma }} game{{ day_page.games|pluralize }}
                 {% if day_platinums %}&middot; {{ day_platinums }} platinum{{ day_platinums|pluralize }}{% endif %}
             </p>
             {% comment %}The neighbouring days with trophies (review ID-16): seeing the day before used to mean
@@ -47,6 +47,22 @@ The sessions are the same partial either way -- only the frame differs.
         {% include 'trophies/partials/profile_detail/_activity_session.html' with s=s %}
         {% endfor %}
     </div>
+
+    {% comment %}A heavy day is paged by whole games (`activity_service.day_page`): drawing 10,000+ trophy cards
+    at once ran past the worker's time limit. Only shown when there is more than one page, so an ordinary
+    day looks exactly as before. Page 1 is the bare URL, so the link to it matches the day's own address.{% endcomment %}
+    {% if day_page.count > 1 %}
+    {% url 'profile_day' psn_username=profile.psn_username day=day|date:'Y-m-d' as day_url %}
+    <nav class="pp-actday__pager" aria-label="More games from this day">
+        {% if day_page.number > 1 %}
+        <a class="pp-cta pp-cta--sm pp-cta--ghost" href="{{ day_url }}{% if day_page.number > 2 %}?page={{ day_page.number|add:'-1' }}{% endif %}"><span aria-hidden="true">&lsaquo;</span> Previous games</a>
+        {% endif %}
+        <span class="pp-actday__pager-label">Games {{ day_page.first|intcomma }}&ndash;{{ day_page.last|intcomma }} of {{ day_page.games|intcomma }}</span>
+        {% if day_page.number < day_page.count %}
+        <a class="pp-cta pp-cta--sm pp-cta--ghost" href="{{ day_url }}?page={{ day_page.number|add:'1' }}">Next games <span aria-hidden="true">&rsaquo;</span></a>
+        {% endif %}
+    </nav>
+    {% endif %}
 {% endblock %}
 
 {% block js_scripts %}
