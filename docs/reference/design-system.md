@@ -573,7 +573,9 @@ filters. A group of mutually exclusive views is a Tab Group, not a row of toggle
 Browse pages use infinite scroll (`PlatPursuit.InfiniteScroller`); the numbered pagination partials
 were deleted with their last pages in 2026-10. If a page genuinely needs numbered pages, build them from
 `pp-cta pp-cta--sm pp-cta--ghost` buttons with the current page as `pp-cta pp-cta--sm` plus
-`aria-current="page"`.
+`aria-current="page"`. A page that only steps through (the heavy profile day page) uses the same ghost buttons as
+Previous / Next around a range label ("Games 16-30 of 40", `.pp-actday__pager`), with the button words shortened
+below `md:` so the row fits at 375px.
 
 ### Active Filter Summary
 
