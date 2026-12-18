@@ -11,8 +11,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 logger = logging.getLogger(__name__)
 
 REFRESH_INTERVAL_MINUTES = int(os.getenv('REFRESH_INTERVAL_MINUTES', 5))
-PROJECT_ROOT = r'C:\Users\Jlowe\Desktop\PlatPursuit'
-VENV_PYTHON = r'C:\Users\Jlowe\Desktop\PlatPursuit\venv\Scripts\python.exe'
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+VENV_PYTHON = os.path.join(PROJECT_ROOT, 'venv', 'Scripts', 'python.exe')
 DJANGO_SETTINGS_MODULE = os.getenv('DJANGO_SETTINGS_MODULE', 'plat_pursuit.settings')
 
 def run_management_command():
