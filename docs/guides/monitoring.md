@@ -48,9 +48,21 @@ Each step is a production change for the founder; nothing here happens on deploy
 
 | What | How |
 |------|-----|
-| Render health check misbehaves | Set the path back to the value recorded in step 1 (or clear it). Takes effect without a deploy |
+| Render health check misbehaves | Set the path back to the value recorded in step 1 (or clear it). Saving the path starts a redeploy |
 | Monitor is noisy | Pause the monitor in the monitor's dashboard |
 | The code itself | Revert the PR. `/healthz/` then exists only on beta again (the beta gate used to answer it), so set the web service's path back first |
+
+## Log Levels
+
+An ERROR line means a person should look. Error tracking (planned) turns each one into an alert-worthy event, so a level is a claim about significance, never a way to save quota.
+
+| Level | Use for | Examples |
+|---|---|---|
+| ERROR / `logger.exception` | A genuine failure, exhausted retries, an operation left incomplete, a security or data-integrity concern | A webhook dropped after five tries; a payment event that could not be applied; a sync step that failed |
+| WARNING | A condition the code expects and handles, with nothing left for a person to do | A job for a profile deleted while it was queued; one retry of several; a fallback that still did the work; invalid input answered with a 400 |
+| INFO | Normal progress | A sync finished; a fallback region tried |
+
+When a handled condition carries a traceback worth keeping, log it with `logger.warning(..., exc_info=True)` rather than `logger.exception`. A fallback that leaves the work undone or degraded (for example IGDB matching run before the trophy groups it relies on) is still an ERROR. `tests/engine/test_error_levels.py` pins the conditions moved to WARNING in C1 PR 2A, and several of the real failures beside them that stay ERROR.
 
 ## Gotchas and Pitfalls
 
