@@ -454,7 +454,7 @@ class PsnApiService:
                 try:
                     profile_game = ProfileGame.objects.get(profile=profile, game=game)
                 except ProfileGame.DoesNotExist:
-                    logger.warning(f"Could not find ProfileGame entry for {profile} - {game}")
+                    logger.error(f"Could not find ProfileGame entry for {profile} - {game}")
                     return False
                 game.title_image = title_stats.image_url
                 game.save(update_fields=['title_image'])

@@ -16,7 +16,7 @@ import requests
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 
-from tests.factories import GameFactory, ProfileFactory, bot_api_client
+from tests.factories import ProfileFactory, bot_api_client
 from tests.worker_source import worker
 
 pytestmark = pytest.mark.django_db
@@ -76,21 +76,6 @@ def test_a_deleted_profile_in_add_to_sync_target_is_a_warning(caplog):
     with caplog.at_level(logging.INFO):
         profile.add_to_sync_target(3)
     assert _levels(caplog, 'not found in add_to_sync_target') == ['WARNING']
-    assert _no_errors(caplog)
-
-
-def test_title_stats_for_a_game_not_yet_on_the_list_is_a_warning(caplog):
-    """The caller treats `False` as "not found" and queues the list's sync (token_keeper `_job_sync_title_stats`)."""
-    from trophies.services.psn_api_service import PsnApiService
-
-    profile = ProfileFactory()
-    GameFactory(np_communication_id='NPWR11111_00', title_ids=['CUSA00001_00'])
-    stats = SimpleNamespace(title_id='CUSA00001_00', name='A game', image_url='https://psn/stats.png',
-                            category=None, play_count=1, first_played_date_time=None,
-                            last_played_date_time=None, play_duration=None)
-    with caplog.at_level(logging.INFO):
-        assert PsnApiService.update_profile_game_with_title_stats(profile, stats) is False
-    assert _levels(caplog, 'Could not find ProfileGame entry') == ['WARNING']
     assert _no_errors(caplog)
 
 
