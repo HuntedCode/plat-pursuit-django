@@ -2,7 +2,8 @@
 
 Every game opens ALREADY EXPANDED. A collapsed poster grid was built here and removed: inside a dialog the
 posters were small, the extra click bought nothing, and the morph between the two states was motion for
-its own sake. A day has few games -- showing them is cheaper than making someone ask.
+its own sake. Most days have few games -- showing them is cheaper than making someone ask. A heavy day
+shows its first page of games (`activity_service.day_page`) and links to the rest.
 
 The site's `.pp-detail-modal` primitive, not a bespoke dialog: scrim, dialog, close and the entrance
 choreography all come with it, and a second dialog implementation is the drift the rebuild removes.
@@ -20,7 +21,7 @@ rather than existing only behind a click.
             <h2 class="pp-actday__date">{{ day|date:"l, F j, Y" }}</h2>
             <p class="pp-actday__stats">
                 <b>{{ day_trophies|intcomma }}</b> troph{{ day_trophies|pluralize:"y,ies" }}
-                &middot; {{ sessions|length }} game{{ sessions|length|pluralize }}
+                &middot; {{ day_page.games|intcomma }} game{{ day_page.games|pluralize }}
                 {% if day_platinums %}<span class="pp-actday__plat">&middot; {{ day_platinums }} platinum{{ day_platinums|pluralize }}</span>{% endif %}
             </p>
         </header>
@@ -31,8 +32,8 @@ rather than existing only behind a click.
             {% endfor %}
         </div>
 
-        <a class="pp-actday__link" href="{% url 'profile_day' psn_username=profile.psn_username day=day|date:'Y-m-d' %}">
-            Open this day on its own page &rsaquo;
+        <a class="pp-actday__link" href="{% url 'profile_day' psn_username=profile.psn_username day=day|date:'Y-m-d' %}{% if day_page.after %}?page={{ day_page.number|add:'1' }}{% endif %}">
+            {% if day_page.after %}See the other {{ day_page.after|intcomma }} game{{ day_page.after|pluralize }}{% else %}Open this day on its own page{% endif %} &rsaquo;
         </a>
     </div>
 </div>
