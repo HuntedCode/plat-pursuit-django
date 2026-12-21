@@ -364,7 +364,7 @@ def test_an_empty_or_malformed_day_is_a_404(client):
 
 
 def test_the_standalone_page_gets_its_trophies_in_one_query():
-    """One query for the whole day grouped in Python, not one per session. A day has few games, but "few"
+    """One query for the page's games grouped in Python, not one per session. A day has few games, but "few"
     is not a reason to write an N+1 into the page built for crawlers."""
     from trophies.services.activity_service import attach_day_trophies
 
@@ -1551,3 +1551,146 @@ def test_the_session_trophy_card_is_untouched_by_the_list_treatment():
     session = (Path(__file__).resolve().parents[2]
                / 'templates/trophies/partials/profile_detail/activity_trophies.html').read_text(encoding='utf-8')
     assert 'show_game' not in session, 'the session card now passes show_game, so the scoping above matters'
+
+
+# ── a heavy day is paged by whole games ─────────────────────────────────────────────────────────────────
+# Some hunters earn 10,000+ trophies in a day. The day page drew a card for every one and ran past gunicorn's
+# 30 s limit (December 2026), so a page now holds whole games up to DAY_PAGE_TROPHIES cards.
+
+def _heavy_day(games=40, per_game=20):
+    """A day of `games` games with `per_game` trophies each. Game 0 is the most recent, so it leads page 1."""
+    profile = ProfileFactory(is_linked=True)
+    base = _at(1, hour=1)
+    trophies, earned_at = [], []
+    for g in range(games):
+        game = GameFactory()
+        for k in range(per_game):
+            trophies.append(Trophy(game=game, trophy_id=k, trophy_name=f'g{g}-t{k}', trophy_type='bronze',
+                                   trophy_earn_rate=50.0, trophy_group_id='default'))
+            # Later games earlier in the day, so the newest-first order is game 0, 1, 2 ...
+            earned_at.append(base + timedelta(minutes=(games - g) * 10, seconds=k))
+    created = Trophy.objects.bulk_create(trophies)
+    EarnedTrophy.objects.bulk_create([
+        EarnedTrophy(profile=profile, trophy=t, earned=True, earned_date_time=at)
+        for t, at in zip(created, earned_at)
+    ])
+    return profile, f'/hunters/{profile.psn_username}/day/{base.date().isoformat()}/'
+
+
+def test_a_day_page_holds_whole_games_up_to_its_budget(monkeypatch):
+    from trophies.services import activity_service
+
+    monkeypatch.setattr(activity_service, 'DAY_PAGE_TROPHIES', 300)
+    sessions = [{'trophies': n} for n in (100, 150, 100, 400, 50)]
+    pages = [activity_service.day_page(sessions, n) for n in (1, 2, 3, 4)]
+    assert [[s['trophies'] for s in p['sessions']] for p in pages] == [[100, 150], [100], [400], [50]], \
+        'whole games only, a game over the budget alone on its page'
+    assert [(p['first'], p['last']) for p in pages] == [(1, 2), (3, 3), (4, 4), (5, 5)]
+    assert all(p['count'] == 4 and p['games'] == 5 for p in pages)
+    assert activity_service.day_page(sessions, 0) is None
+    assert activity_service.day_page(sessions, 5) is None
+
+
+def test_a_heavy_day_draws_one_page_of_games(client, monkeypatch):
+    from trophies.services import activity_service
+
+    loaded = []
+    real = activity_service.attach_day_trophies
+    monkeypatch.setattr(activity_service, 'attach_day_trophies',
+                        lambda profile, day, sessions: loaded.append(len(sessions)) or real(profile, day, sessions))
+    profile, url = _heavy_day()
+    html = client.get(url, **CF).content.decode()
+    assert loaded == [15], 'the view loads trophies for one page of games, not the whole day'
+    assert html.count('class="pp-act__session') == 15, 'only the page\'s games are drawn'
+    assert html.count('class="pp-actt__card"') == 300, 'a page draws at most the budget'
+    assert 'g14-t0' in html and 'g15-t0' not in html, 'page 1 is the first 15 games, whole'
+    assert '<b>800</b>' in html and '40 games' in html, 'the header describes the whole day'
+    assert 'Games 1&ndash;15 of 40' in html
+    assert f'{url}?page=2' in html and 'Previous<span' not in html
+    assert 'Showing games 1&ndash;15' in html, 'the header says the list is partial'
+
+
+def test_the_next_page_continues_where_the_last_ended(client):
+    profile, url = _heavy_day()
+    html = client.get(f'{url}?page=2', **CF).content.decode()
+    assert 'g15-t0' in html and 'g29-t19' in html and 'g14-t0' not in html and 'g30-t0' not in html
+    assert 'Games 16&ndash;30 of 40' in html
+    assert f'href="{url}"' in html, 'back to page 1 is the bare day URL'
+    assert f'{url}?page=3' in html
+
+    last = client.get(f'{url}?page=3', **CF).content.decode()
+    assert 'Games 31&ndash;40 of 40' in last and 'Next<span' not in last and f'{url}?page=4' not in last
+
+
+@pytest.mark.parametrize('page', ['4', '0', '-1', 'abc', ''])
+def test_a_page_that_does_not_exist_is_a_404(client, page):
+    profile, url = _heavy_day()
+    assert client.get(f'{url}?page={page}', **CF).status_code == 404
+
+
+def test_an_ordinary_day_has_no_pager(client):
+    profile = ProfileFactory(is_linked=True)
+    _earn(profile, GameFactory(), _at(1), name='quiet-day')
+    html = client.get(f'/hunters/{profile.psn_username}/day/{_at(1).date().isoformat()}/', **CF).content.decode()
+    assert 'quiet-day' in html and 'pp-actday__pager' not in html
+
+
+def test_the_modal_shows_the_first_page_and_points_to_the_rest(client):
+    profile, url = _heavy_day()
+    html = client.get(url, HTTP_HX_REQUEST='true', **CF).content.decode()
+    assert 'g14-t0' in html and 'g15-t0' not in html
+    assert f'href="{url}?page=2"' in html and 'See the other 25 games' in html, 'the link goes to what is NOT shown'
+
+    second = client.get(f'{url}?page=2', HTTP_HX_REQUEST='true', **CF).content.decode()
+    assert 'g15-t0' in second and 'g14-t0' not in second
+
+
+def test_every_page_keeps_the_whole_days_header_and_day_links(client):
+    profile, url = _heavy_day()
+    plat = Trophy.objects.filter(trophy_name='g0-t0').get()
+    Trophy.objects.filter(pk=plat.pk).update(trophy_type='platinum')
+    earlier = _at(5)
+    _earn(profile, GameFactory(), earlier, name='earlier-day')
+
+    html = client.get(f'{url}?page=2', **CF).content.decode()
+    assert '<b>800</b>' in html and '40 games' in html and '1 platinum' in html, 'whole-day totals on page 2'
+    earlier_url = f'/hunters/{profile.psn_username}/day/{earlier.date().isoformat()}/'
+    assert f'href="{earlier_url}"' in html, 'the previous-day link is the bare day URL'
+
+
+def test_games_that_finish_together_never_straddle_a_page(monkeypatch):
+    """An auto-pop stack finishes several lists on the same second. The page split follows the session order,
+    so that order must be the same on every request or a game shows on two pages, or on none."""
+    from trophies.services import activity_service
+
+    profile = ProfileFactory(is_linked=True)
+    when = _at(1)
+    games = [GameFactory() for _ in range(6)]
+    for g in games:
+        _earn(profile, g, when)
+    monkeypatch.setattr(activity_service, 'DAY_PAGE_TROPHIES', 2)
+    sessions = day_sessions(profile, when.date())
+    assert [s['game'].id for s in sessions] == sorted(g.id for g in games), 'ties break on the game id'
+    seen = [s['game'].id for n in (1, 2, 3) for s in activity_service.day_page(sessions, n)['sessions']]
+    assert sorted(seen) == sorted(g.id for g in games) and len(seen) == len(set(seen))
+
+
+def test_a_mixed_case_day_link_keeps_its_page(client):
+    profile, url = _heavy_day()
+    mixed = url.replace(profile.psn_username, profile.psn_username.upper())
+    response = client.get(f'{mixed}?page=2', **CF)
+    assert response.status_code == 301 and response['Location'] == f'{url}?page=2'
+
+
+def test_only_the_pages_trophies_are_loaded():
+    """A heavy day holds 10,000+ trophies; loading them all to draw a few hundred is the cost being removed."""
+    from trophies.services.activity_service import attach_day_trophies, day_page
+
+    profile, url = _heavy_day()
+    day = _at(1, hour=1).date()
+    page = day_page(day_sessions(profile, day), 1)
+    with CaptureQueriesContext(connection) as queries:
+        attach_day_trophies(profile, day, page['sessions'])
+    assert sum(len(s['trophies_list']) for s in page['sessions']) == 300
+    [sql] = [q['sql'] for q in queries.captured_queries]
+    assert '"game_id" IN' in sql, 'the query is limited to the page\'s games'

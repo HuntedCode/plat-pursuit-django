@@ -12,8 +12,12 @@ Whale safety is the whole design, not a caveat. Profiles here run to 250,000+ ea
     page load and degrades as you page deeper; keyset reads an index range and stops.
   * the window is a page of DAYS, not of sessions. A day's sessions are indivisible -- they all share a
     date -- so cutting mid-day would either split a session or need the already-shown pairs carried in the
-    cursor. Days are naturally bounded (you can only play so many games in one), so a fixed number of days
-    is a bounded page.
+    cursor. A day's GAMES are naturally bounded (you can only play so many in one), so a fixed number of
+    days is a bounded page of tiles.
+  * ONE day's trophies are not bounded the same way: some hunters earn 10,000+ trophies in a day, and the day
+    page drew a card for every one, past gunicorn's 30 s limit (December 2026). The day page is therefore
+    paged by GAMES, whole games up to `DAY_PAGE_TROPHIES` cards a page (`day_page`), and only that page's
+    trophies are loaded.
 
 Two things make that true rather than merely intended, and both are easy to undo by accident:
 
@@ -49,6 +53,11 @@ DAYS_PER_PAGE = 30
 #: Covers composed into a day tile. The mosaic primitive lays out 1-4 and no more, so asking for more
 #: would fetch art nothing can draw.
 MOSAIC_COVERS = 4
+
+#: Trophy cards one day page draws. A page holds whole games until the next would pass this (and always at
+#: least one), so the page's cost no longer grows with how much the hunter earned that day: about 0.5 s of
+#: rendering at the measured ~1.6 ms a card.
+DAY_PAGE_TROPHIES = 300
 
 _TIERS = ('platinum', 'gold', 'silver', 'bronze')
 
@@ -212,7 +221,9 @@ def day_sessions(profile, day):
             rarest=Min('trophy__trophy_earn_rate'),
             **{t: Count('id', filter=Q(trophy__trophy_type=t)) for t in _TIERS},
         )
-        .order_by('-last_at')
+        # The game id breaks ties: the day page is cut from this order, and two games finishing on the same
+        # second (an auto-pop stack) must land on the same page every time.
+        .order_by('-last_at', 'trophy__game_id')
     )
     if not rows:
         return []
@@ -231,6 +242,36 @@ def adjacent_days(profile, day):
     after = (dated.filter(earned_date_time__gte=end).order_by('earned_date_time')
              .values_list('earned_date_time', flat=True).first())
     return tuple(at.astimezone(DAY_TZ).date() if at else None for at in (before, after))
+
+
+def day_page(sessions, number):
+    """Page `number` (1-based) of a day's `sessions`, or None if there is no such page.
+
+    Whole games only: a page takes sessions in order until the next would pass `DAY_PAGE_TROPHIES`, and always
+    takes at least one, so a game is never split and a game larger than the budget gets a page of its own.
+    The split depends only on the sessions, so every page of the same day agrees on where the others begin.
+    """
+    pages, current, cards = [], [], 0
+    for s in sessions:
+        if current and cards + s['trophies'] > DAY_PAGE_TROPHIES:
+            pages.append(current)
+            current, cards = [], 0
+        current.append(s)
+        cards += s['trophies']
+    if current:
+        pages.append(current)
+    if not 1 <= number <= len(pages):
+        return None
+    first = sum(len(p) for p in pages[:number - 1]) + 1
+    return {
+        'sessions': pages[number - 1],
+        'number': number,
+        'count': len(pages),
+        'first': first,
+        'last': first + len(pages[number - 1]) - 1,
+        'games': len(sessions),
+        'after': len(sessions) - (first + len(pages[number - 1]) - 1),
+    }
 
 
 def _games_for(rows):
@@ -285,18 +326,19 @@ def _session(row, games):
 
 
 def attach_day_trophies(profile, day, sessions):
-    """Fill each session's `trophies_list` for the STANDALONE day page.
+    """Fill each session's `trophies_list`, for the given sessions only (one page of the day).
 
     That page is what a crawler, a shared link and a no-JS visitor get, so its trophies cannot arrive by
-    the fetch the modal uses -- they have to be in the HTML. One query for the whole day, grouped in
-    Python by game, rather than one per session: a day has few games, but "few" is not a reason to write
-    an N+1 into a page built for crawlers.
+    a later fetch -- they have to be in the HTML. One query for the page's games, grouped in Python by
+    game, rather than one per session. Only the page's games are loaded: a heavy day holds 10,000+
+    trophies, and loading them all to draw a few hundred is the cost the paging exists to remove.
     """
     from collections import defaultdict
 
     start, end = _day_bounds(day)
     rows = (
-        _dated(profile).filter(earned_date_time__gte=start, earned_date_time__lt=end)
+        _dated(profile).filter(earned_date_time__gte=start, earned_date_time__lt=end,
+                               trophy__game_id__in=[s['game'].id for s in sessions])
         .select_related('trophy')
         .order_by('earned_date_time')
     )
