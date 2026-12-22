@@ -545,7 +545,7 @@ class Profile(models.Model):
                 )
                 self.refresh_from_db(fields=['sync_progress_target'])
         except Profile.DoesNotExist:
-            logger.error(f"Profile {self.id} not found in add_to_sync_target")
+            logger.warning(f"Profile {self.id} not found in add_to_sync_target")
         except OperationalError:
             # Re-raise so @retry can handle lock contention
             raise

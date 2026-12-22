@@ -128,7 +128,7 @@ def _file_to_data_uri_resized(file_path, max_size=200):
         return f'data:{mime};base64,{b64}'
 
     except Exception:
-        logger.exception(f"[PLAYWRIGHT] Failed to resize image: {file_path}")
+        logger.warning(f"[PLAYWRIGHT] Failed to resize image: {file_path}", exc_info=True)
         return _file_to_data_uri(file_path)
 
 

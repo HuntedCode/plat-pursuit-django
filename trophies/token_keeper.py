@@ -1318,7 +1318,7 @@ class TokenKeeper:
         try:
             profile = Profile.objects.get(id=profile_id)
         except Profile.DoesNotExist:
-            logger.error(f"Profile {profile_id} does not exist.")
+            logger.warning(f"Profile {profile_id} does not exist.")
             redis_client.delete(sync_complete_key)
             redis_client.delete(finalize_phase_key)
             return
@@ -1707,7 +1707,7 @@ class TokenKeeper:
         try:
             profile = Profile.objects.get(id=profile_id)
         except Profile.DoesNotExist:
-            logger.error(f"Profile {profile_id} does not exist.")
+            logger.warning(f"Profile {profile_id} does not exist.")
             return
         job_type = 'handle_privacy_error'
 
@@ -1721,7 +1721,7 @@ class TokenKeeper:
         try:
             profile = Profile.objects.get(id=profile_id)
         except Profile.DoesNotExist:
-            logger.error(f"Profile {profile_id} does not exist.")
+            logger.warning(f"Profile {profile_id} does not exist.")
             return
         job_type = 'sync_profile_data'
         original_profile_id = profile.id
@@ -1767,7 +1767,7 @@ class TokenKeeper:
             profile = Profile.objects.get(id=profile_id)
             game = Game.objects.get(np_communication_id=np_communication_id)
         except Profile.DoesNotExist:
-            logger.error(f"Profile {profile_id} does not exist.")
+            logger.warning(f"Profile {profile_id} does not exist.")
             return
         except Game.DoesNotExist:
             logger.error(f"Game {np_communication_id} does not exist.")
@@ -1791,7 +1791,7 @@ class TokenKeeper:
         try:
             profile = Profile.objects.get(id=profile_id)
         except Profile.DoesNotExist:
-            logger.error(f"Profile {profile_id} does not exist.")
+            logger.warning(f"Profile {profile_id} does not exist.")
             return
         job_type = 'sync_title_stats'
         job_counter = 0
@@ -1842,7 +1842,7 @@ class TokenKeeper:
             profile = Profile.objects.get(id=profile_id)
             game = Game.objects.get(np_communication_id=np_communication_id, title_platform__contains=platform)
         except Profile.DoesNotExist:
-            logger.error(f"Profile {profile_id} does not exist.")
+            logger.warning(f"Profile {profile_id} does not exist.")
             return
         except Game.DoesNotExist:
             logger.error(f"Game {np_communication_id} does not exist.")
@@ -1963,7 +1963,7 @@ class TokenKeeper:
         try:
             profile = Profile.objects.get(id=profile_id)
         except Profile.DoesNotExist:
-            logger.error(f"Profile {profile_id} does not exist.")
+            logger.warning(f"Profile {profile_id} does not exist.")
             return
 
         try:
@@ -2443,7 +2443,7 @@ class TokenKeeper:
         try:
             profile = Profile.objects.get(id=profile_id)
         except Profile.DoesNotExist:
-            logger.error(f"Profile {profile_id} does not exist.")
+            logger.warning(f"Profile {profile_id} does not exist.")
             return
 
         # Capture state BEFORE we queue sync_profile_data and start the walk:
