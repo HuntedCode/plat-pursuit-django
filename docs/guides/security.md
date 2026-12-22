@@ -234,6 +234,14 @@ The `eslint@9.39.5` end-of-support warning that `npm ci` used to print went with
 | Pillow | 12.3.0 | 13.0.0 (major) | 8 advisories; the 13.0 notes list decoder overflows and decompression-bomb bypasses (JPEG, TIFF, PDF, BMP, GIF and more). Uploads reach only the `formats=` allowlist (see [Image Uploads](#image-uploads)), which narrows but does not remove the exposure: JPEG and GIF are on it, and both have fixes in 13.0. None of 13.0's breaking changes touch this app (Python 3.10 dropped, I-mode PNG saves no longer clip, `get_child_images` moved, a few removals we do not call). The one behaviour change on our path: `thumbnail()` now applies `reducing_gap` to RGBA images too | High (fixed: 13.0.0) |
 | certifi | 2026.7.22 | 2026.10.19 | CA bundle update; affects every outbound TLS call (PSN, IGDB, Discord, S3) | Medium (fixed: 2026.10.19) |
 
+### Accepted Python advisories
+
+Every `--ignore-vuln` flag on CI's "Audit Python dependencies" step has a row here. The flag names one advisory, so any other advisory, in Pillow or elsewhere, still fails the gate. Remove the row's flag and move the row into a dated triage note once the fix is pinned.
+
+| Advisory | Package | Accepted | Review by | Why it is accepted | Remove when |
+|----------|---------|----------|-----------|--------------------|-------------|
+| [CVE-2026-137940](https://osv.dev/vulnerability/GHSA-rr9w-vmjp-9cg9) (GHSA-rr9w-vmjp-9cg9) | Pillow 13.0.0 | 2026-12-21 | 2027-01-04 | `ImageMath` integer divide and modulo crash the process when `INT32_MIN` meets a `-1` operand. No patched release exists: 13.0.0 is the newest Pillow and the advisory lists no fixed version, so there is nothing to upgrade to. The audit step failed on `main` on 2026-12-21, as the gate is meant to, and any new CI run with the audit step as it stood would fail too for as long as the advisory has no fix. **Applicability: not reachable here.** Nothing in this repo calls `ImageMath`. A search of the installed third-party packages in one development environment (Windows, with Pillow 13.0.0 installed) found no caller either. That search is a point-in-time check of that one environment, not of the Linux production image, so repeat it at each review and whenever a dependency changes. The advisory's route to the bad pixel value is a crafted TIFF, and uploads only ever reach the JPEG, PNG, WEBP and GIF decoders (see [Image Uploads](#image-uploads)) | A Pillow release that fixes it is published and verified (changelog read, tests green). Pin it and delete the flag in the same PR. If none exists by the review date, re-check the applicability and set a new date here |
+
 ## HTML Sanitizing
 
 User-written HTML is cleaned by [nh3](https://github.com/messense/nh3) (Python bindings for the Rust `ammonia` sanitizer), which replaced bleach in 2026-10 after bleach's maintainers ended the project.

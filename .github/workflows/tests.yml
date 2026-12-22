@@ -85,8 +85,12 @@ jobs:
       # installs. Every transitive dependency is pinned there, so --no-deps audits exactly what ships.
       # To accept an advisory that has no usable fix, add `--ignore-vuln <ID>` here AND record why in
       # docs/guides/security.md (Dependency Advisories); an ignore without a reason is a bug.
+      #
+      # Accepted for now: CVE-2026-137940 (Pillow ImageMath; no patched release exists and nothing here
+      # calls ImageMath). Review by 2027-01-04 and remove the flag when a patched Pillow is pinned.
+      # See "Accepted Python advisories" in docs/guides/security.md.
       - name: Audit Python dependencies
-        run: pip-audit -r requirements.txt --no-deps --disable-pip --progress-spinner off
+        run: pip-audit -r requirements.txt --no-deps --disable-pip --progress-spinner off --ignore-vuln CVE-2026-137940
 
       # The audit above only sees pinned packages, so every package the image installs must be
       # pinned. A bump (a Dependabot one included) can need a new or changed transitive pin:
