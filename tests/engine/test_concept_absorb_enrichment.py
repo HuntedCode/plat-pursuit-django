@@ -11,8 +11,8 @@ it must travel WITH the match:
   (it cascade-deletes with the doomed concept), never merged in.
 
 That second rule is the "re-anchor bug" guard: merging enrichment unconditionally
-once left survivors showing both matches' developers/genres stacked together (see
-CLAUDE.md). `inherit_match` gates the whole enrichment migration on it.
+once left survivors showing both matches' developers/genres stacked together.
+`inherit_match` gates the whole enrichment migration on it.
 """
 
 import pytest
@@ -39,7 +39,7 @@ def test_inherits_match_and_enrichment_when_survivor_has_none():
     cc = ConceptCompanyFactory(concept=doomed)
     cg = ConceptGenreFactory(concept=doomed)
 
-    survivor.absorb(doomed)
+    survivor.merge_in(doomed, source='command')
 
     assert IGDBMatch.objects.get(pk=match.pk).concept_id == survivor.id
     cc.refresh_from_db()
@@ -58,8 +58,7 @@ def test_drops_doomed_enrichment_when_survivor_keeps_its_own_match():
     doomed_company = ConceptCompanyFactory(concept=doomed)
     doomed_genre = ConceptGenreFactory(concept=doomed)
 
-    survivor.absorb(doomed)
-    doomed.delete()  # the doomed match + its enrichment cascade away here
+    survivor.merge_in(doomed, source='command')
 
     # survivor's own match is untouched
     assert IGDBMatch.objects.get(concept=survivor).pk == survivor_match.pk
@@ -87,7 +86,7 @@ def test_inherit_merges_company_roles_on_duplicate():
         concept=doomed, company=company, is_developer=False, is_publisher=True
     )
 
-    survivor.absorb(doomed)
+    survivor.merge_in(doomed, source='command')
 
     merged = ConceptCompany.objects.get(concept=survivor, company=company)
     assert merged.is_developer is True
@@ -107,7 +106,7 @@ def test_inherit_dedups_genres():
     ConceptGenreFactory(concept=doomed, genre=shared_genre)
     ConceptGenreFactory(concept=doomed, genre=doomed_only_genre)
 
-    survivor.absorb(doomed)
+    survivor.merge_in(doomed, source='command')
 
     genre_ids = set(survivor.concept_genres.values_list("genre_id", flat=True))
     assert genre_ids == {shared_genre.id, doomed_only_genre.id}

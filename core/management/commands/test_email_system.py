@@ -484,8 +484,6 @@ class Command(BaseCommand):
         context = {
             'username': 'TestUser',
             'tier_name': 'Premium Monthly',
-            'next_billing_date': 'March 19, 2026',
-            'amount': '$4.99 USD',
             'manage_url': f"{settings.SITE_URL}{reverse('subscription_management')}",
             'site_url': settings.SITE_URL,
         }

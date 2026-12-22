@@ -200,7 +200,7 @@ def test_absorb_preserves_spinoff_flag():
     coll = _collection(197, 'Saints Row', 'saints-row')
     ConceptFranchise.objects.create(concept=absorbed, franchise=coll, is_spinoff=True)
 
-    survivor.absorb(absorbed)
+    survivor.merge_in(absorbed, source='command')
 
     assert ConceptFranchise.objects.get(concept=survivor, franchise=coll).is_spinoff is True
 

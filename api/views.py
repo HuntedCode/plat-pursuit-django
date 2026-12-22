@@ -69,7 +69,7 @@ class GenerateCodeView(APIView):
                 )
             return Response(response_data)
         else:
-            logger.error(f"Serializer errors: {serializer.errors}")
+            logger.warning(f"Serializer errors: {serializer.errors}")
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
     
 class VerifyView(APIView):

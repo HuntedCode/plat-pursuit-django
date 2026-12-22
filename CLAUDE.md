@@ -75,37 +75,23 @@ modals, mobile tabbar) live OUTSIDE the wrapper divs and are unaffected.
 
 ---
 
-## Concept Model: Critical `absorb()` Method
+## Concept Model: Merges and the Relationship Registry
 
-The `Concept.absorb(other)` method in `trophies/models.py` migrates ALL related data from one Concept to another before the old one is deleted. This is called automatically by `Game.add_concept()` when a concept reassignment orphans the old Concept.
+When the last `Game` leaves a `Concept`, the Concept is merged into the one the Game went to and deleted (`trophies/services/checked_merge.py`, behind `Game.add_concept()`). Everything hunters and staff put on it moves, or the whole operation is refused and nothing changes.
 
-**IMPORTANT: When adding any new model with a ForeignKey, M2M, or other relationship to `Concept`, you MUST update `Concept.absorb()` to handle that relationship.** Failing to do so will cause data loss when concepts are reassigned during sync.
+**IMPORTANT: when adding any ForeignKey, M2M or other relationship to `Concept` or `ConceptTrophyGroup`, you MUST:**
 
-Currently handled by `absorb()`:
-- Comments (all types, including historical concept/trophy-level) + votes + reports
-- ConceptTrophyGroups (merged FIRST, by trophy_group_id; orphans cascade-delete). This ordering is load-bearing: ratings/reviews below re-point onto the surviving CTG, so the merge must precede them.
-- UserConceptRating (re-point concept AND concept_trophy_group to the surviving CTG; dedup by profile + trophy_group_id, NOT the CTG primary key. Both FKs are CASCADE, so leaving concept_trophy_group on `other`'s doomed duplicate CTG silently cascade-deletes the rating — the historical loss bug. Null-CTG base-game ratings re-point concept only)
-- Reviews (same as UserConceptRating: re-point concept AND concept_trophy_group to the surviving CTG, dedup by profile + trophy_group_id; concept_trophy_group is non-null + CASCADE so it MUST move off the doomed CTG)
-- Checklists + sections, items, votes, reports, user progress
-- FeaturedGuide entries
-- Profile.selected_background
-- Badge.most_recent_concept
-- Stage.concepts (M2M)
-- Stage.trophy_groups (M2M to ConceptTrophyGroup). A CTG that moves to the survivor carries its stage rows; a doomed DUPLICATE CTG's stage rows are moved onto the survivor's CTG for the same trophy_group_id first (right after the CTG merge), or the cascade silently drops the group from its badge stage
-- ConceptBundle.concepts (M2M, per-bundle membership; skips duplicates so target's existing bundle membership isn't disturbed)
-- ContractBundle.concepts (M2M episodic-satisfier membership, same dedup pattern as ConceptBundle). NOTE: Contract HOME membership needs NO absorb handling — Contracts are keyed on the raw IGDB id, so a concept's contract is DERIVED from its IGDBMatch (which migrates gated on `inherit_match`); ContractMembership was removed in the igdb-keyed rework.
-- StageCompletionEvent.concept (FK, SET_NULL)
-- ConceptJoinReview.proposed_concept (FK, SET_NULL — re-pointed to the survivor. The `game` OneToOne needs no branch: games move out before absorb runs and each `join_review` travels with its Game)
-- ConceptSplitEvent.parent_concept (FK) + .child_concepts (M2M)
-- GameFamily (inherit if target has none)
-- Concept.franchises_locked (inherit when `other` was locked, so the curated franchise/collection links the survivor just received stay protected from the next IGDB refresh)
-- IGDB enrichment through-rows (ConceptCompany, ConceptGenre, ConceptTheme, ConceptEngine, ConceptFranchise) + IGDBMatch itself travel TOGETHER, gated on `inherit_match` (target has no IGDBMatch of its own). IGDB enrichment is a deterministic projection of the IGDBMatch, so when the target keeps its OWN match (the re-anchor / reassignment case) the source's enrichment describes a DIFFERENT IGDB game and is DROPPED (cascade-deletes with the source), not merged. Only when the target lacks a match does it inherit the source's match AND its enrichment rows (companies merge roles via OR-of-flags; genres/themes/engines/franchises dedup by their respective id). Merging enrichment unconditionally was the re-anchor data bug: re-pointing an erroneously-matched concept left the survivor showing both matches' developers/genres/themes/franchises stacked together.
-- Concept.title_ids (merged/deduplicated)
-- PSNConceptData (bulk re-point, no dedup: rows are keyed on (psn_concept_id, country) and `concept` is not part of that key, so re-pointing cannot collide. Deliberately unlike the IGDB enrichment branch, which drops the source's rows when the survivor has its own match: IGDB enrichment is a projection of ONE match, whereas PSN rows are independent storefront records and one concept legitimately has several. `PSNRawPayload` follows its row via the OneToOne and needs no branch. This is also the ONLY branch wrapped in its own try/except, because it was added after the branches above it and absorb() is not transactional: a raise here would leave everything above already committed, skip everything below, and stop the caller's `other.delete()`. A capture table nothing reads must not be able to half-migrate a merge)
-- `gamelists.GameListItem.concept` (added 2026-09 when the rebuilt Game Lists moved from `Game` keying to `Concept` keying, per the Games/Trophy Lists IA). Re-pointed, never left to cascade: a cascade deletes a hunter's hand-curated backlog entry because of a catalogue merge they never saw. **The dedup is load-bearing and cannot be a bare `.update()`**: a list may already hold the survivor, and `unique(game_list, concept)` then raises mid-merge — which, since `absorb()` is not transactional, commits everything above it, skips everything below, and stops the caller's `other.delete()`. Colliding entries are DROPPED (that list already has the game); the rest move. Dedup is scoped per-list, so somebody else's list holding only the doomed concept is still re-pointed.
-- Roadmaps (per-CTG: each Concept may have N Roadmaps, one per ConceptTrophyGroup. Each source roadmap is matched to a surviving CTG by `trophy_group_id` and re-pointed; if the target concept already has a roadmap for that CTG the source's roadmap cascade-deletes with the source concept)
+1. Classify it in `trophies/services/concept_merge.REGISTRY` (what a merge does with it, whether its rows stop a deletion, and why). **The registry is the one list of these relationships**; do not keep another here. A test derives them from the models and fails until the new one has an entry.
+2. If its rows move, add the branch to `Concept.absorb()`. If both concepts can hold a row for the same hunter, list or trophy group, it also needs a collision rule, which is a product decision: ask.
+3. Add its row maker to `tests/engine/test_checked_merge.py` and, if protected, `tests/engine/test_concept_merge.py`.
 
-Note: `RoadmapEditLock`, `RoadmapRevision`, `RoadmapNote`, `RoadmapNoteRead`, and the `created_by`/`last_edited_by` FKs on `RoadmapStep`/`TrophyGuide` all FK to `Roadmap` or `Profile`, not `Concept` directly, so they don't need their own absorb branches. They follow `Roadmap` automatically. Likewise `BlurbReport` FKs `UserConceptRating` (the rating's `blurb` field IS the migrated row, and ratings are already handled above), so it follows the rating through absorb (cascades when a rating is deduped, stays attached when re-pointed) and needs no branch of its own.
+Also:
+
+- **Never call `absorb()`, set `game.concept`, or delete a Concept or trophy group directly.** Use `game.add_concept()`, `checked_merge.apply_plan()` for several games, and `concept_merge.guarded_delete()`.
+- **Code that saves content onto a Concept calls `concept_merge.hold_concept(concept_id)` first**, inside its transaction, or it can collide with a merge.
+- **No network call while catalogue locks are held.** Ask IGDB or PSN first, then apply.
+
+The locks, the collision rules and the reasons are in [concept-model.md](docs/architecture/concept-model.md).
 
 ---
 

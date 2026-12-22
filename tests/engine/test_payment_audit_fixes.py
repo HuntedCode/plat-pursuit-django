@@ -3,19 +3,23 @@
 Each test here maps to a verified audit finding on the supporter-ladder lane. The two headline
 classes: the storefront POST trusting the placeholder flag in live mode (accepting checkouts the
 GET refused to render), and both webhooks re-running side effects on provider redeliveries.
+The redeliveries are covered in `test_payment_events.py`.
 """
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 import pytest
-from django.core.cache import cache
 from django.db import IntegrityError
 from django.urls import reverse
+from django.utils import timezone
+from djstripe.models import Customer, Subscription
 
 from users.models import SubscriptionPeriod
+from users.services.access_rule import END, Verdict
+from users.services.stripe_evidence import StripeStanding
 from users.services.subscription_service import SubscriptionService
 from tests.factories import ProfileFactory, UserFactory
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now', 'ending_rule_settled')]
 
 
 def _subscriber(tier='patron', provider='stripe'):
@@ -105,70 +109,6 @@ def test_paypal_availability_reads_the_ladder_map_not_the_legacy_one(client, set
     assert filled is True
 
 
-# --------------------------------------------------------------------- webhook redeliveries ----
-
-def _stripe_event(event_id='evt_replay_1'):
-    event = MagicMock()
-    event.id = event_id
-    event.type = 'customer.subscription.updated'
-    event.data.object = {'customer': 'cus_x'}
-    return event
-
-
-def test_a_redelivered_stripe_event_is_processed_once(client):
-    """Stripe delivers at-least-once; the djstripe Event row is the durable replay record. The
-    handler (and its welcome email / notification) must not run on the redelivery."""
-    event = _stripe_event()
-
-    with patch('users.views.stripe.Webhook.construct_event', return_value=event), \
-            patch('users.views.DJStripeEvent') as dj_event, \
-            patch('users.views.SubscriptionService.handle_webhook_event') as handler:
-        dj_event.objects.filter.return_value.exists.side_effect = [False, True]
-        first = client.post(reverse('stripe_webhook'), data=b'{}',
-                            content_type='application/json', HTTP_STRIPE_SIGNATURE='sig')
-        second = client.post(reverse('stripe_webhook'), data=b'{}',
-                             content_type='application/json', HTTP_STRIPE_SIGNATURE='sig')
-
-    assert first.status_code == second.status_code == 200
-    assert handler.call_count == 1, 'the replay re-ran the subscription handler'
-
-
-def test_a_handler_exception_no_longer_500s_the_stripe_webhook(client):
-    """With the replay guard, a retry would be skipped anyway -- so a 500 buys nothing. Logged,
-    200, same at-most-once semantics as the PayPal handler."""
-    event = _stripe_event('evt_crash_1')
-
-    with patch('users.views.stripe.Webhook.construct_event', return_value=event), \
-            patch('users.views.DJStripeEvent') as dj_event, \
-            patch('users.views.SubscriptionService.handle_webhook_event',
-                  side_effect=RuntimeError('boom')):
-        dj_event.objects.filter.return_value.exists.return_value = False
-        response = client.post(reverse('stripe_webhook'), data=b'{}',
-                               content_type='application/json', HTTP_STRIPE_SIGNATURE='sig')
-
-    assert response.status_code == 200
-
-
-def test_a_redelivered_paypal_event_is_processed_once(client):
-    """The dedup is an atomic cache.add (set-if-absent), not the old get-then-set pair two
-    concurrent redeliveries could both slip through."""
-    cache.clear()
-    body = b'{"event_type": "BILLING.SUBSCRIPTION.ACTIVATED", "resource": {}}'
-
-    with patch('users.services.paypal_service.PayPalService.verify_webhook_signature',
-               return_value=True), \
-            patch('users.services.paypal_service.PayPalService.handle_webhook_event') as handler:
-        first = client.post(reverse('paypal_webhook'), data=body,
-                            content_type='application/json',
-                            HTTP_PAYPAL_TRANSMISSION_ID='tx-123')
-        second = client.post(reverse('paypal_webhook'), data=body,
-                             content_type='application/json',
-                             HTTP_PAYPAL_TRANSMISSION_ID='tx-123')
-
-    assert first.status_code == second.status_code == 200
-    assert handler.call_count == 1, 'the replay re-ran the PayPal handler'
-
-
 # ------------------------------------------------------------------ cross-provider clobbers ----
 
 def test_a_stale_stripe_event_cannot_end_a_paypal_subscribers_premium():
@@ -180,15 +120,11 @@ def test_a_stale_stripe_event_cannot_end_a_paypal_subscribers_premium():
     user.stripe_customer_id = 'cus_long_dead'
     user.save(update_fields=['paypal_subscription_id', 'stripe_customer_id'])
 
-    with patch('users.services.subscription_service.Subscription') as sub_model:
-        sub_model.objects.filter.return_value.exists.return_value = False
-        sub_model.objects.filter.return_value.first.return_value = None
-        result = SubscriptionService.update_user_subscription(
-            user, 'customer.subscription.deleted')
+    over = StripeStanding(Verdict(END, 'paid_time_over', timezone.now()), {'id': 'sub_dead', 'status': 'canceled'})
+    SubscriptionService.update_user_subscription(user, 'customer.subscription.deleted', over)
 
     user.refresh_from_db()
     profile.refresh_from_db()
-    assert result is True
     assert user.premium_tier == 'patron', 'the stale Stripe event ended a PayPal subscription'
     assert profile.user_is_premium is True
     assert SubscriptionPeriod.objects.filter(user=user, ended_at__isnull=True).exists()
@@ -201,16 +137,13 @@ def test_a_trialing_subscription_activates_instead_of_falling_off_the_cliff():
     user, profile = _subscriber(tier=None)
     user.stripe_customer_id = 'cus_trial'
     user.save(update_fields=['stripe_customer_id'])
-    trial_sub = MagicMock()
-    trial_sub.stripe_data = {'status': 'trialing',
-                             'plan': {'product': 'prod_ThqljWr4cvnFFF', 'id': 'price_x'}}
+    Subscription.objects.create(
+        id='sub_trial', customer=Customer.objects.create(id='cus_trial'),
+        stripe_data={'status': 'trialing', 'plan': {'product': 'prod_ThqljWr4cvnFFF', 'id': 'price_x'}})
 
-    with patch('users.services.subscription_service.Subscription') as sub_model:
-        sub_model.objects.filter.return_value.first.return_value = trial_sub
-        result = SubscriptionService.update_user_subscription(user, 'customer.subscription.updated')
+    SubscriptionService.update_user_subscription(user, 'customer.subscription.updated')
 
     user.refresh_from_db()
-    assert result is True
     assert user.premium_tier == 'premium_monthly', 'the trialing subscriber was not activated'
 
 
@@ -224,16 +157,13 @@ def test_an_unknown_product_falls_back_to_the_ladder_price_map():
     user.stripe_customer_id = 'cus_ladder'
     user.save(update_fields=['stripe_customer_id'])
     price_id = STRIPE_LADDER_PRICES['test']['patron']['monthly']
-    sub = MagicMock()
-    sub.stripe_data = {'status': 'active',
-                       'plan': {'product': 'prod_NOT_IN_ANY_MAP', 'id': price_id}}
+    Subscription.objects.create(
+        id='sub_ladder', customer=Customer.objects.create(id='cus_ladder'),
+        stripe_data={'status': 'active', 'plan': {'product': 'prod_NOT_IN_ANY_MAP', 'id': price_id}})
 
-    with patch('users.services.subscription_service.Subscription') as sub_model:
-        sub_model.objects.filter.return_value.first.return_value = sub
-        result = SubscriptionService.update_user_subscription(user, 'customer.subscription.created')
+    SubscriptionService.update_user_subscription(user, 'customer.subscription.created')
 
     user.refresh_from_db()
-    assert result is True
     assert user.premium_tier == 'patron', 'the ladder price did not rescue the unknown product'
 
 

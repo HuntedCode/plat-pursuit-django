@@ -63,7 +63,7 @@ def test_absorb_excluded_wins_on_duplicate_franchise_link():
         concept=absorbed, franchise=fr, is_excluded=True, is_spinoff=True,
     )
 
-    survivor.absorb(absorbed)
+    survivor.merge_in(absorbed, source='command')
 
     surviving_link = ConceptFranchise.objects.get(concept=survivor, franchise=fr)
     assert surviving_link.is_excluded is True
@@ -72,7 +72,6 @@ def test_absorb_excluded_wins_on_duplicate_franchise_link():
     # franchise is the merged one on the survivor (CASCADE removes the
     # duplicate row that absorb() leaves on `other`, matching how
     # ConceptCompany / ConceptGenre merges work).
-    absorbed.delete()
     assert ConceptFranchise.objects.filter(franchise=fr).count() == 1
 
 
@@ -83,7 +82,7 @@ def test_absorb_inherits_lock_when_links_migrate():
     absorbed = ConceptFactory(franchises_locked=True)
     IGDBMatchFactory(concept=absorbed)  # gives `other` a match -> inherit_match True
 
-    survivor.absorb(absorbed)
+    survivor.merge_in(absorbed, source='command')
 
     survivor.refresh_from_db()
     assert survivor.franchises_locked is True
@@ -97,7 +96,7 @@ def test_absorb_does_not_inherit_lock_on_reanchor():
     absorbed = ConceptFactory(franchises_locked=True)
     IGDBMatchFactory(concept=absorbed)
 
-    survivor.absorb(absorbed)
+    survivor.merge_in(absorbed, source='command')
 
     survivor.refresh_from_db()
     assert survivor.franchises_locked is False

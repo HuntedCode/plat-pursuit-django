@@ -12,9 +12,10 @@ trophy writer, the base group's counts, has_trophy_groups).
 
 `apply_split` takes the WHOLE desired state of a list's curated groups. Trophies in no pack go back to
 the base group, and a curated group no pack names is removed, so the same call creates, edits and
-undoes a split. It refuses to remove a group whose concept group holds ratings, reviews or badge-stage
-membership, since the cascade would take them (such a pack can be renamed or shrunk, never deleted). Roadmaps are deliberately not handled (owner's call,
-2026-11): a removed group's roadmap cascades with it.
+undoes a split. It refuses to remove a group whose concept group holds ratings, reviews, a written roadmap
+or badge-stage membership, since the cascade would take them (such a pack can be renamed or shrunk, never
+deleted). An empty roadmap shell goes with the group. The concept group itself is removed through the
+catalogue's guarded delete (`concept_merge.guarded_delete`), which recounts all of that under its locks.
 
 Each id belongs to ONE pack site-wide: concept groups, ratings, badge stages and Concept.absorb all
 match groups by id string, so two different packs sharing an id could be merged by a concept merge or a
@@ -30,14 +31,16 @@ from dataclasses import dataclass, field
 
 from dataclasses import replace
 
-from django.db import connection, transaction
+from django.db import transaction
 from django.db.models import Count, Exists, OuterRef, Q
 
 from core.models import AdminAction
 from core.services import audit
 from trophies.models import (
-    ConceptTrophyGroup, Game, ProfileGame, ProfileTrophyGroup, Trophy, TrophyGroup, clean_title_field,
+    Concept, ConceptTrophyGroup, Game, ProfileGame, ProfileTrophyGroup, Trophy, TrophyGroup, clean_title_field,
 )
+from trophies.services.catalogue_locks import CONCEPT, GAME, lock, lock_advisory, operation
+from trophies.services.concept_merge import DeletionRefused, guarded_delete, trophy_group_deletion_blockers
 from trophies.util_modules.curated_groups import (
     BASE_GROUP, CURATED_PREFIX, MAX_CURATED_GROUPS, curated_group_id, curated_q, is_curated_group_id,
 )
@@ -88,9 +91,8 @@ def apply_split(game, packs, *, actor, reason):
     """
     reason = audit.require_reason(reason, CuratedGroupError)
     packs = _cleaned(packs)
-    with transaction.atomic():
-        _lock_splits()
-        game = Game.objects.select_for_update().get(pk=game.pk)
+    with operation():
+        game = _lock_for_split(game)
         result = _apply(game, packs)
         _record(game, packs, result, actor, reason)
     # After the commit: a failure here leaves the split in place with stale standings, and re-running
@@ -127,9 +129,8 @@ def _list_shape(game):
 def preview_split(game, packs):
     """What apply_split would do, without keeping any of it: the same validation and the same moves inside
     a transaction that is rolled back. No audit entry, no standings rebuild."""
-    with transaction.atomic():
-        _lock_splits()
-        game = Game.objects.select_for_update().get(pk=game.pk)
+    with operation():
+        game = _lock_for_split(game)
         result = _apply(game, _cleaned(packs))
         transaction.set_rollback(True)
     return result
@@ -142,9 +143,18 @@ def _cleaned(packs):
     return [replace(p, name=clean_title_field(p.name.strip())) for p in packs]
 
 
-def _lock_splits():
-    with connection.cursor() as cursor:
-        cursor.execute('SELECT pg_advisory_xact_lock(%s)', [SPLIT_LOCK_KEY])
+def _lock_for_split(game):
+    """Everything a split locks, in the catalogue order: other splits, the list, its concept. Returns the list as it
+    now is. The concept is held so that no merge moves it, and no rating or roadmap reaches one of its groups, between
+    this split's checks and its commit. A badge stage still can: it names the group, not the concept. Removing a group
+    therefore goes through the guarded delete, which looks again under the group's own lock."""
+    lock_advisory(SPLIT_LOCK_KEY)
+    if not lock(Game, [game.pk], rank=(GAME,)):
+        raise CuratedGroupError('This list no longer exists.')
+    game = Game.objects.get(pk=game.pk)
+    if game.concept_id:
+        lock(Concept, [game.concept_id], rank=(CONCEPT,))
+    return game
 
 
 def _apply(game, packs):
@@ -271,21 +281,29 @@ def _id_for_new_pack(name, sibling_ids, current, kept, taken):
 
 
 def _refuse_if_in_use(game, group_id):
-    """A removed curated group's concept group may hold hunters' ratings and reviews, and badge stages
-    may count it; deleting it cascades all of that. If another version of the game still has the group,
-    the concept group survives and nothing is lost."""
+    """A removed curated group's concept group may hold hunters' ratings and reviews and a written roadmap,
+    and badge stages may count it; deleting it cascades all of that. If another version of the game still
+    has the group, the concept group survives and nothing is lost. This is the early, readable refusal; the
+    guarded delete in `_drop_orphaned_concept_groups` makes the binding check under its locks."""
     if not game.concept_id or _siblings_with_group(game, group_id):
         return
     ctg = ConceptTrophyGroup.objects.filter(concept_id=game.concept_id, trophy_group_id=group_id).first()
     if ctg is None:
         return
-    if ctg.user_ratings.exists() or ctg.reviews.exists():
+    blockers = trophy_group_deletion_blockers(ctg)
+    if {'trophies.UserConceptRating.concept_trophy_group', 'trophies.Review.concept_trophy_group'} & blockers.keys():
         raise CuratedGroupError(
             f'"{ctg.display_name}" has hunters\' ratings or reviews, which deleting it would delete too. '
             f'Keep it: it can be renamed or given fewer trophies, but not removed.')
-    if ctg.stages.exists():
+    if 'trophies.Roadmap.concept_trophy_group' in blockers:
+        raise CuratedGroupError(
+            f'"{ctg.display_name}" has a written roadmap, which deleting it would delete too. '
+            f'Keep it: it can be renamed or given fewer trophies, but not removed.')
+    if 'trophies.Stage.trophy_groups' in blockers:
         raise CuratedGroupError(
             f'"{ctg.display_name}" counts toward a badge stage. Take it off the stage first, or keep it.')
+    if blockers:
+        raise CuratedGroupError(f'"{ctg.display_name}" still holds content ({blockers}). Keep it.')
 
 
 def _siblings_with_group(game, group_id):
@@ -294,12 +312,22 @@ def _siblings_with_group(game, group_id):
 
 def _drop_orphaned_concept_groups(game, group_ids):
     """sync_for_concept never deletes, so a concept group for a removed curated group would linger as an
-    empty DLC entry. Dropped only when no version of the game has it any more (ratings were refused above)."""
+    empty DLC entry. Dropped only when no version of the game has it any more, through the guarded delete:
+    content that arrived after `_refuse_if_in_use` looked refuses the whole split, which rolls back."""
     if not game.concept_id:
         return
     for group_id in group_ids:
-        if not _siblings_with_group(game, group_id):
-            ConceptTrophyGroup.objects.filter(concept_id=game.concept_id, trophy_group_id=group_id).delete()
+        if _siblings_with_group(game, group_id):
+            continue
+        ctg = ConceptTrophyGroup.objects.filter(concept_id=game.concept_id, trophy_group_id=group_id).first()
+        if ctg is None:
+            continue
+        try:
+            guarded_delete(ctg)
+        except DeletionRefused as refused:
+            raise CuratedGroupError(
+                f'"{ctg.display_name}" gained content while the split ran ({refused.blockers}). '
+                f'Nothing was changed. Try again.') from refused
 
 
 def recount_curated_list(game):

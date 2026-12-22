@@ -24,6 +24,7 @@ from django.utils import timezone
 
 from core.services.email_service import EmailService
 from fundraiser.models import Donation, DonationBadgeClaim, Fundraiser
+from users.services.subscription_service import after_commit
 
 logger = logging.getLogger(__name__)
 
@@ -179,12 +180,13 @@ class DonationService:
         """
         Handle checkout.session.completed for donation payments.
 
-        Called from stripe_webhook when mode='payment' and type='fundraiser_donation'.
+        Called for a webhook event with mode='payment' and type='fundraiser_donation'.
+        Returns True if a pending donation was found and completed, False otherwise.
         """
         donation_id = session_data.get('metadata', {}).get('donation_id')
         if not donation_id:
             logger.warning("Stripe donation webhook missing donation_id in metadata")
-            return
+            return False
 
         try:
             donation = Donation.objects.select_related('fundraiser', 'profile', 'user').get(
@@ -192,9 +194,10 @@ class DonationService:
             )
         except Donation.DoesNotExist:
             logger.info(f"Donation {donation_id} not found or already completed")
-            return
+            return False
 
         DonationService.complete_donation(donation)
+        return True
 
     @staticmethod
     def handle_paypal_capture_completed(resource):
@@ -224,6 +227,9 @@ class DonationService:
                 id=int(custom_id), status='pending',
             )
         except (Donation.DoesNotExist, ValueError):
+            # Normally the success page has completed it already. Money for a donation we do not have is worth a look.
+            if not (str(custom_id).isdigit() and Donation.objects.filter(id=int(custom_id)).exists()):
+                logger.error("A PayPal payment came in for a donation that does not exist")
             return False
 
         DonationService.complete_donation(donation)
@@ -287,12 +293,10 @@ class DonationService:
             f"({donation.badge_picks_earned} badge picks)"
         )
 
-        # Send receipt email + in-app notification
-        DonationService._send_donation_receipt_email(donation)
-        DonationService._send_donation_notification(donation)
-
-        # Discord webhook notification
-        DonationService._send_discord_notification(donation)
+        # Receipt email, in-app notification and Discord, once the donation itself is saved.
+        after_commit(lambda: DonationService._send_donation_receipt_email(donation))
+        after_commit(lambda: DonationService._send_donation_notification(donation))
+        after_commit(lambda: DonationService._send_discord_notification(donation))
 
     # ──────────────────────────────────────────────
     # Badge Claiming

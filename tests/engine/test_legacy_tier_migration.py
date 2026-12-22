@@ -11,7 +11,7 @@ scoping and the status pre-filter unpinned (deleting `customer__id=...`, i.e. re
 subscription, passed 19/19); the second patched `sync_from_stripe_data` with a stub that FABRICATED
 a top-level `plan` key, which let the swap's mirror write look safe when it was not. A mock that
 BUILDS a payload asserts its author's idea of the wire format rather than Stripe's, and that is how
-both generations went wrong. Follow `test_audit_subscription_status._djstripe_sub`, not the mock.
+both generations went wrong. Copy the provider's real shape, as `_api_sub` does below, not the mock.
 
 The four tests that matter most:
 
@@ -46,7 +46,7 @@ from users.models import SubscriptionPeriod
 from users.services.subscription_service import SubscriptionService
 from tests.factories import ProfileFactory
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('on_commit_now')]
 
 LEGACY_MONTHLY_PLAN = PAYPAL_PLANS['live']['premium_monthly']
 LEGACY_YEARLY_PLAN = PAYPAL_PLANS['live']['premium_yearly']
@@ -190,7 +190,8 @@ def test_an_activated_replay_does_not_restore_the_legacy_slug():
     user.save(update_fields=['premium_tier'])
 
     with patch('users.services.subscription_service.send_subscription_notification'), \
-            patch.object(SubscriptionService, '_send_subscription_welcome_email'):
+            patch.object(SubscriptionService, '_send_subscription_welcome_email'), \
+            patch.object(PayPalService, 'get_subscription_details', return_value={'status': 'ACTIVE'}):
         PayPalService.handle_webhook_event(
             'BILLING.SUBSCRIPTION.ACTIVATED',
             {'id': 'I-LEGACYSUB', 'plan_id': LEGACY_YEARLY_PLAN, 'custom_id': str(user.id)},
@@ -493,7 +494,7 @@ def test_a_stripe_error_on_modify_is_reported_not_swallowed():
 
 def test_a_user_with_no_mirror_row_is_pointed_at_the_duplicate_customer_fix():
     """The likely real cause of a missing subscription is the duplicate-customer case the audit
-    command exists to repoint, not a stale mirror."""
+    command reports, not a stale mirror."""
     profile = ProfileFactory()
     user = profile.user
     SubscriptionService.activate_subscription(user, 'premium_yearly', 'stripe')
@@ -502,7 +503,7 @@ def test_a_user_with_no_mirror_row_is_pointed_at_the_duplicate_customer_fix():
 
     output = _run('--fix', '--provider', 'stripe')
 
-    assert 'NO SUB' in output and 'audit_subscription_status --fix' in output
+    assert 'NO SUB' in output and '`audit_subscription_status` will say so' in output
 
 
 def test_live_mode_requires_the_live_ok_flag():
@@ -731,6 +732,27 @@ def test_the_live_subscription_is_preferred_over_a_dead_one():
     assert stripe_api.retrieve.call_args[0][0] == 'sub_live', 'the dead subscription was chosen'
     user.refresh_from_db()
     assert user.premium_tier == 'backer'
+
+
+@pytest.mark.parametrize('now_on', [None, 'patron'])
+@pytest.mark.parametrize('provider', ['paypal', 'stripe'])
+def test_a_membership_that_changed_during_the_run_is_left_alone(provider, now_on):
+    """A payment event gets there first. Writing the planned tier would give a lost membership back."""
+    user, _ = _legacy_paypal() if provider == 'paypal' else _legacy_stripe()
+
+    def changed_meanwhile(*args, **kwargs):
+        type(user).objects.filter(pk=user.pk).update(premium_tier=now_on)
+        return {'plan_id': LEGACY_YEARLY_PLAN} if provider == 'paypal' else _api_sub()
+
+    with patch('users.services.paypal_service.PayPalService.get_cached_subscription_snapshot',
+               side_effect=changed_meanwhile), \
+            patch('stripe.Subscription.retrieve', side_effect=changed_meanwhile), \
+            patch('stripe.Subscription.modify'):
+        output = _run('--fix', '--provider', provider)
+
+    user.refresh_from_db()
+    assert user.premium_tier == now_on
+    assert 'CHANGED' in output and 'errors=1' in output
 
 
 def test_a_paypal_tier_write_that_does_not_stick_is_reported():

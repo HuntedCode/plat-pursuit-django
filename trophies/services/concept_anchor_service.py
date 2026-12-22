@@ -32,8 +32,15 @@ import logging
 import re
 from typing import Optional
 
+from django.db import IntegrityError, transaction
+from django.db.models import Q
+from django.utils import timezone
+
+from trophies.services.catalogue_locks import GAME, lock, operation
+from trophies.services.checked_merge import Plan, apply_plan
 from trophies.services.igdb_service import IGDBService
 from trophies.util_modules.curated_groups import curated_q
+from trophies.util_modules.db_errors import drop_broken_connection, is_transient
 
 logger = logging.getLogger(__name__)
 
@@ -362,6 +369,153 @@ def identity_cross_check(
     }
 
 
+class TargetCollision(Exception):
+    """The concept id an IGDB version belongs at is taken by a concept of another family. Staff must sort it out."""
+
+    def __init__(self, concept, resolves_to, wanted):
+        self.concept = concept
+        super().__init__(
+            f'Concept_id {concept.concept_id!r} already exists and resolves to canonical {resolves_to}, not '
+            f'{wanted}. Resolve manually.'
+        )
+
+
+def find_target(raw_igdb_id, canonical_id, *, exclude_pk=None):
+    """The Concept that represents this one IGDB version, and the concept id it has or should be created at.
+
+    Returns `(concept or None, concept_id)`. A version's natural id is `str(raw_igdb_id)`; when a concept of the same
+    family but another version sits there, it goes to the next free `"{raw_igdb_id}-N"`. Raises `TargetCollision` when
+    a concept of another family does. May call IGDB (to resolve that concept's family), so never call it under locks.
+    """
+    from trophies.models import Concept
+
+    found = build_family_raw_igdb_map(canonical_id, exclude_concept_pk=exclude_pk).get(raw_igdb_id)
+    if found is not None:
+        return found, found.concept_id
+    slot = str(raw_igdb_id)
+    existing = Concept.objects.filter(concept_id=slot).select_related('igdb_match').first()
+    if existing is None:
+        return None, slot
+    match = getattr(existing, 'igdb_match', None)
+    if match is None or not match.igdb_id or match.igdb_id == raw_igdb_id:
+        return existing, slot
+    resolves_to = IGDBService._resolve_canonical_igdb_id(match.raw_response or {}, match.igdb_id)
+    if resolves_to != canonical_id:
+        raise TargetCollision(existing, resolves_to, canonical_id)
+    sibling = build_family_raw_igdb_map(raw_igdb_id, exclude_concept_pk=exclude_pk).get(raw_igdb_id)
+    if sibling is not None:
+        return sibling, sibling.concept_id
+    return None, allocate_sibling_concept_id(raw_igdb_id)
+
+
+class TargetPreparer:
+    """Gets target concepts ready before any catalogue lock is taken: found or created, with fresh IGDB data.
+
+    Every step is saved as it happens. If the moves then never take place, a new target is an empty concept the next
+    run finds and reuses, and a refreshed one only got what the weekly enrichment would have given it.
+
+    One preparer serves one operation, and remembers which concepts it refreshed: making a plan again after it went
+    stale costs no new IGDB request unless the target itself changed.
+    """
+
+    _CREATE_ATTEMPTS = 3
+
+    def __init__(self):
+        self._refreshed = set()
+        self.created = set()        # pks
+
+    def find_or_create(self, raw_igdb_id, canonical_id, raw_data, *, exclude_pk=None):
+        """The concept for this IGDB version, not yet refreshed. Raises `TargetCollision`."""
+        def look():
+            return find_target(raw_igdb_id, canonical_id, exclude_pk=exclude_pk)
+
+        return self.first_or_create(look, raw_data)
+
+    def empty_sibling(self, raw_igdb_id, raw_data):
+        """A concept of its own for a second trophy list of an IGDB version that already has a concept.
+
+        Always a concept nothing is on: a new one, or one an earlier attempt created, matched and never used. (One
+        whose matching failed is not recognised; `cleanup_empty_concepts` removes it.)
+        """
+        from trophies.models import Concept
+        from trophies.services.concept_merge import concept_deletion_blockers
+
+        def look():
+            unused = Concept.objects.filter(
+                _family_q(raw_igdb_id), games__isnull=True, anchor_migration_completed_at__isnull=True,
+                igdb_match__igdb_id=raw_igdb_id,
+            ).order_by('pk')
+            for concept in unused:
+                if not concept_deletion_blockers(concept):
+                    return concept, concept.concept_id
+            slot = str(raw_igdb_id)
+            taken = Concept.objects.filter(concept_id=slot).exists()
+            return None, allocate_sibling_concept_id(raw_igdb_id) if taken else slot
+
+        return self.first_or_create(look, raw_data)
+
+    def first_or_create(self, look, raw_data):
+        """The concept `look()` finds, or a new one at the concept id it names. `look` returns `(concept, id)`."""
+        from trophies.models import Concept
+
+        for attempt in range(self._CREATE_ATTEMPTS):
+            concept, concept_id = look()
+            if concept is not None:
+                return concept
+            try:
+                with transaction.atomic():
+                    concept = Concept.objects.create(
+                        concept_id=concept_id, unified_title=(raw_data or {}).get('name', ''),
+                    )
+            except IntegrityError:
+                # Someone else created it first. Look again: theirs is usually the one wanted.
+                if attempt == self._CREATE_ATTEMPTS - 1:
+                    raise
+            else:
+                self.created.add(concept.pk)
+                return concept
+
+    def refresh(self, concept, raw_data):
+        """Give `concept` this version's IGDB match, media and enrichment, once per preparer."""
+        if concept.pk in self._refreshed:
+            return
+        IGDBService.process_match(concept, raw_data, confidence=1.0, method='manual')
+        self._refreshed.add(concept.pk)
+
+    def target(self, raw_igdb_id, canonical_id, raw_data, *, exclude_pk=None):
+        """The concept for this IGDB version, refreshed. Raises `TargetCollision`."""
+        concept = self.find_or_create(raw_igdb_id, canonical_id, raw_data, exclude_pk=exclude_pk)
+        self.refresh(concept, raw_data)
+        return concept
+
+
+def stamp_anchored(concept):
+    """Record that `concept` is the settled home of its games. Only where the move is saved: call from `record`."""
+    from trophies.models import Concept
+
+    Concept.objects.filter(pk=concept.pk).update(anchor_migration_completed_at=timezone.now())
+
+
+def vet_join(game, raw_data, reference_game):
+    """Should `game` join the concept for this IGDB version? Returns `(flag reasons, identity data for the review)`.
+
+    Checks the game against the IGDB entry, and its trophy list against a game already there (None: nothing yet).
+    """
+    title = IGDBService._extract_trophy_group_title(game)
+    cross = identity_cross_check(game, raw_data, confidence=None, trophy_group_title=title)
+    flags = list(cross['flag_reasons'])
+    if reference_game is not None:
+        metric = compare_trophy_metrics(game, reference_game)
+        flags += [reason for reason in metric['flag_reasons'] if reason not in flags]
+    identity = {key: value for key, value in cross.items() if key != 'flag_reasons'}
+    identity['trophy_group_title'] = title
+    return flags, identity
+
+
+class _AlreadyPlaced(Exception):
+    """Another worker gave the game a concept first."""
+
+
 def try_anchor_new_game(game):
     """Live-sync entry point: try to anchor a brand-new Game at its per-version
     IGDB Concept.
@@ -372,17 +526,13 @@ def try_anchor_new_game(game):
     inside `process_match`. So the slot is `concept_id = str(raw_igdb_id)`,
     NOT canonical — otherwise a family like N. Sane Trilogy lumps all three
     remastered Crash games into the trilogy's canonical concept because each
-    remaster's `version_parent` chain resolves up to the trilogy. The bulk
-    `anchor_concepts` command had already been using raw ids; live sync was
-    the odd one out.
+    remaster's `version_parent` chain resolves up to the trilogy.
 
     Three outcomes:
 
-      1. Clean match — finds or creates the IGDB-anchored Concept at
-         `concept_id = str(raw_igdb_id)`, refreshes its IGDBMatch against the
-         RAW version's data (which captures the per-version media + Tier 1
-         fields via `process_match`), and assigns it to the Game. Returns the
-         target.
+      1. Clean match: the target concept is found or created and refreshed
+         from IGDB (`TargetPreparer`), then the Game is attached in a short
+         transaction of its own. Returns the target.
 
       2. Match found but identity cross-check flagged it (low confidence,
          title mismatch, platform overlap missing, release-year drift, or a
@@ -391,12 +541,13 @@ def try_anchor_new_game(game):
          resolve, then returns None for the caller to fall back to its
          existing PSN/stub placement.
 
-      3. No IGDB match at all — returns None silently. No review created
-         because there's no actionable IGDB candidate to record.
+      3. No IGDB match at all, or another worker placed the Game first:
+         returns None silently.
 
-    Designed to be safe to call from live sync's placement paths: never
-    raises, swallows internal errors and returns None on any failure so
-    the caller's fallback always runs.
+    An IGDB failure is logged and returns None, so the caller's fallback
+    runs. A lost lock or connection is raised instead: the same attempt can
+    succeed a moment later, and falling back would settle the Game on the
+    wrong Concept for good. The sync worker queues such a job again.
 
     Args:
         game: a Game instance that has no Concept FK assigned yet. (Already-
@@ -407,32 +558,29 @@ def try_anchor_new_game(game):
     Returns:
         Concept on clean anchor; None on any non-clean-anchor outcome.
     """
-    from django.db import IntegrityError, transaction
-    from django.utils import timezone
-
-    from trophies.models import Concept
-    from trophies.services.igdb_service import IGDBService
-
     if not game.pk or game.concept_id:
         return None
 
     try:
-        match = IGDBService.match_game(game)
-    except Exception:
-        logger.exception(
-            f'try_anchor_new_game: match_game failed for game pk={game.pk}'
-        )
+        return _anchor_new_game(game)
+    except _AlreadyPlaced:
+        return None
+    except Exception as exc:
+        if is_transient(exc):
+            raise
+        logger.exception(f'try_anchor_new_game: anchoring failed for game pk={game.pk}')
         return None
 
+
+def _anchor_new_game(game):
+    match = IGDBService.match_game(game)
     if not match:
         return None
-
     cross = identity_cross_check(
         game, match['igdb_data'],
         confidence=match['confidence'],
         trophy_group_title=match['trophy_group_title'],
     )
-
     if cross['flag_reasons']:
         # Match found but identity check flagged it. Surface to staff via
         # the review queue, then fall back so caller can place the Game
@@ -441,82 +589,34 @@ def try_anchor_new_game(game):
         return None
 
     raw_id = match['raw_igdb_id']
-    canonical_id = match['canonical_igdb_id']
+    preparer = TargetPreparer()
+    raw_data = None
+
+    def make_plan():
+        nonlocal raw_data
+        game.refresh_from_db(fields=['concept', 'concept_lock'])
+        if game.concept_id is not None:
+            raise _AlreadyPlaced
+        if raw_data is None:
+            raw_data = IGDBService.fetch_full_game_data(raw_id)
+        plan = Plan()
+        if raw_data:
+            target = preparer.target(raw_id, match['canonical_igdb_id'], raw_data)
+            plan.expect_match(target, raw_id)
+        else:
+            # IGDB has no entry to create or refresh a concept from. One already standing for it will do as it is.
+            target, _ = find_target(raw_id, match['canonical_igdb_id'])
+            if target is None:
+                return None
+        plan.move(game, target)
+        return plan
 
     try:
-        with transaction.atomic():
-            # Find an existing per-version Concept for this raw id within the
-            # canonical family. Same lookup the manual anchor uses, so live
-            # sync and `anchor_concepts` converge on the same target.
-            raw_map = build_family_raw_igdb_map(canonical_id)
-            target = raw_map.get(raw_id)
-            raw_data = None
-
-            if target is None:
-                target_concept_id = str(raw_id)
-                existing = Concept.objects.filter(concept_id=target_concept_id).first()
-                if existing:
-                    existing_match = getattr(existing, 'igdb_match', None)
-                    if existing_match and existing_match.igdb_id:
-                        existing_canonical = IGDBService._resolve_canonical_igdb_id(
-                            existing_match.raw_response or {}, existing_match.igdb_id
-                        )
-                        if existing_canonical != canonical_id:
-                            # Bare-integer slot owned by an unrelated family.
-                            _write_sync_review(
-                                game, match, cross,
-                                extra_flags=('concept_id_collision',),
-                            )
-                            return None
-                        if existing_match.igdb_id != raw_id:
-                            # Same family but anchored at a different raw —
-                            # allocate a sibling so we don't trample.
-                            target_concept_id = allocate_sibling_concept_id(raw_id)
-                            existing = None
-                        else:
-                            target = existing  # same raw — reuse
-                    else:
-                        # Slot exists but has no IGDBMatch (legacy) — safe to reuse.
-                        target = existing
-
-                if target is None:
-                    raw_data = IGDBService.fetch_full_game_data(raw_id)
-                    if not raw_data:
-                        return None
-                    try:
-                        with transaction.atomic():
-                            target = Concept.objects.create(
-                                concept_id=target_concept_id,
-                                unified_title=raw_data.get('name', ''),
-                            )
-                    except IntegrityError:
-                        target = Concept.objects.filter(
-                            concept_id=target_concept_id
-                        ).first()
-                        if target is None:
-                            return None
-
-            # Refresh target's IGDBMatch with the RAW (version-specific) data
-            # so the Concept's metadata reflects THIS version (PS3 vs Remaster
-            # vs Trilogy etc.). process_match links the Concept to the family
-            # via canonical resolution internally.
-            if raw_data is None:
-                raw_data = IGDBService.fetch_full_game_data(raw_id)
-            if raw_data:
-                IGDBService.process_match(
-                    target, raw_data, confidence=1.0, method='manual',
-                )
-
-            target.anchor_migration_completed_at = timezone.now()
-            target.save(update_fields=['anchor_migration_completed_at'])
-
-            game.add_concept(target)
-            return target
-    except Exception:
-        logger.exception(
-            f'try_anchor_new_game: anchoring failed for game pk={game.pk}'
-        )
+        plan = apply_plan(make_plan, source='sync', record=lambda plan: stamp_anchored(plan.moves[game.pk][1]))
+    except TargetCollision:
+        _write_sync_review(game, match, cross, extra_flags=('concept_id_collision',))
         return None
+    return plan.moves[game.pk][1] if plan else None
 
 
 #: place_concept_less_game outcomes.
@@ -536,15 +636,15 @@ def place_concept_less_game(game):
     The stub attaches under a row lock, re-checking the FK: the abort handler can run while
     sync_title_id jobs the walk already queued are placing these same Games, and an unlocked
     attach would overwrite the PSN concept a job had just set. A stub that loses that race is
-    deleted rather than left behind empty. It is minted BEFORE the lock because
-    create_default_concept retries on IntegrityError, which cannot recover inside an atomic block.
+    deleted rather than left behind empty. It is minted BEFORE the lock, so a Redis wait is never
+    spent holding it.
 
     Returns `(outcome, concept)`, outcome one of PLACED_ANCHORED / PLACED_STUBBED /
-    PLACED_ELSEWHERE. Raises on a failure; callers isolate per game.
+    PLACED_ELSEWHERE. Raises on a failure; callers isolate per game. The losing stub goes through the
+    catalogue's guarded delete like any other concept (the Game lock above it keeps the lock order).
     """
-    from django.db import transaction
-
     from trophies.models import Concept, Game
+    from trophies.services.concept_merge import guarded_delete
 
     anchored = try_anchor_new_game(game)
     if anchored is not None:
@@ -553,10 +653,11 @@ def place_concept_less_game(game):
     if game.concept_id is not None:
         return PLACED_ELSEWHERE, game.concept
     stub = Concept.create_default_concept(game)
-    with transaction.atomic():
-        current = Game.objects.select_for_update().get(pk=game.pk)
+    with operation():
+        lock(Game, [game.pk], rank=(GAME,))
+        current = Game.objects.get(pk=game.pk)
         if current.concept_id is not None:
-            stub.delete()
+            guarded_delete(stub)
             game.refresh_from_db(fields=['concept'])
             return PLACED_ELSEWHERE, game.concept
         current.add_concept(stub)
@@ -592,6 +693,7 @@ def place_profile_orphan_games(profile, on_stub=None, limit=None):
             logger.exception(
                 f'orphan placement failed profile={profile.pk} game={game.np_communication_id}'
             )
+            drop_broken_connection()
     return placed
 
 
@@ -665,50 +767,71 @@ def _write_sync_review(game, match, cross, extra_flags=()):
                 'identity_check_data': identity_data,
             },
         )
-    except Exception:
+    except Exception as exc:
+        if is_transient(exc):
+            raise       # the job runs again; once the game has its fallback concept, nothing would write this review
         logger.exception(
             f'_write_sync_review: failed to write review for game pk={game.pk}'
         )
 
 
-def anchor_concept_to_canonical(source_concept, canonical_igdb_id, *, user=None) -> dict:
-    """Manually anchor a deferred source Concept's Games to a staff-provided
-    canonical IGDB id.
+def _staff_target_data(canonical_igdb_id, raw_data=None):
+    """`(igdb id, its full IGDB record, its family's canonical id, error)` for an id staff typed in."""
+    try:
+        igdb_id = int(canonical_igdb_id)
+    except (TypeError, ValueError):
+        return None, None, None, f'Invalid IGDB id: {canonical_igdb_id!r}'
+    raw_data = raw_data or IGDBService.fetch_full_game_data(igdb_id)
+    if not raw_data:
+        return igdb_id, None, None, f'IGDB returned no data for id {igdb_id}'
+    return igdb_id, raw_data, IGDBService._resolve_canonical_igdb_id(raw_data, igdb_id), None
 
-    Bypasses `match_game` (the matcher couldn't find a hit on its own — that's
-    why this Concept is deferred). Everything downstream of matching runs as
-    normal: canonical resolution, target Concept find-or-create, IGDBMatch
-    refresh (captures media), trophy-fingerprint vetting per Game,
-    identity cross-check per Game. Clean Games move via `Game.add_concept`
-    (force=True bypasses concept_lock); flagged Games get a
-    `ConceptJoinReview` entry the same way the migration does.
+
+def _flag(plan, game, flags, identity):
+    """Leave `game` where it is, for `_record_flagged` to queue."""
+    plan.refer_to(game, plan.details['target'])
+    plan.details['flagged'].append((game, flags, identity))
+
+
+def _record_flagged(plan, *, canonical_id, raw_igdb_id, label):
+    """Queue a review for every game the plan left behind. A staff-resolved one is kept unless something new shows."""
+    for game, flags, identity in plan.details['flagged']:
+        _upsert_or_reopen_join_review(game, flags, {
+            'proposed_canonical_igdb_id': canonical_id,
+            'proposed_raw_igdb_id': raw_igdb_id,    # in a manual anchor, the id staff gave IS the raw one
+            'proposed_concept': plan.details['target'],
+            'trophy_fingerprint': trophy_fingerprint(game),
+            'identity_check_data': {**identity, 'source': label},
+        })
+
+
+def anchor_concept_to_canonical(source_concept, canonical_igdb_id, *, user=None) -> dict:
+    """Manually anchor a deferred source Concept's Games to a staff-provided IGDB id.
+
+    Bypasses `match_game` (the matcher found no hit on its own, which is why this Concept is deferred).
+    Everything downstream of matching runs as normal: the target Concept is found or created and refreshed from IGDB
+    first, then every Game is vetted (`vet_join`). Clean Games move together in one transaction, whatever their
+    `concept_lock`; flagged Games get a `ConceptJoinReview` entry. A source left without games is merged into the
+    target. If that merge is refused nothing moves and the error is raised.
 
     Args:
         source_concept: the deferred Concept whose Games should be anchored.
-        canonical_igdb_id: the IGDB id staff believes is correct. Will be run
-            through `_resolve_canonical_igdb_id` in case staff provided a
-            Director's Cut / remaster / port id that should collapse to
-            its parent.
-        user: the staff user driving the action (for audit on any reviews).
+        canonical_igdb_id: the IGDB id staff believes is correct. It names one specific version; a Director's Cut /
+            remaster / port id collapses to its parent for the family link only.
+        user: the staff user driving the action.
 
     Returns:
         dict with keys:
             * ok (bool): True if the work succeeded structurally
             * error (str | None): error message if ok=False
             * target_concept (Concept | None): the anchored target
-            * resolved_canonical_id (int | None): the actual canonical id used
-              (may differ from input if collapsed via parent_game)
+            * resolved_canonical_id (int | None): the family's canonical id
             * moved_count (int)
             * flagged_count (int)
             * flagged_games (list[(game, flag_reasons)]): for summary messaging
-            * collision (bool): True if existing Concept at str(canonical) had
-              a different anchor; flagged everything for review and bailed
+            * collision (bool): True if a Concept of another family sits at the target's concept id
     """
-    from django.db import IntegrityError, transaction
-    from django.utils import timezone
-
     from trophies.models import Concept
-    from trophies.services.igdb_service import IGDBService
 
     result = {
         'ok': False,
@@ -720,213 +843,74 @@ def anchor_concept_to_canonical(source_concept, canonical_igdb_id, *, user=None)
         'flagged_games': [],
         'collision': False,
     }
-
     if not source_concept or not source_concept.pk:
         result['error'] = 'Source Concept missing or unsaved'
         return result
-    try:
-        provided_igdb_id = int(canonical_igdb_id)
-    except (TypeError, ValueError):
-        result['error'] = f'Invalid IGDB id: {canonical_igdb_id!r}'
+    igdb_id, raw_data, canonical_id, result['error'] = _staff_target_data(canonical_igdb_id)
+    if result['error']:
         return result
+    result['resolved_canonical_id'] = canonical_id
 
-    # Fetch RAW IGDB data for the version staff provided. Each Concept in a
-    # family represents one specific IGDB version, so this raw data (cover,
-    # summary, companies, screenshots, etc.) is what we'll write to the
-    # target Concept's IGDBMatch.
-    raw_data = IGDBService.fetch_full_game_data(provided_igdb_id)
-    if not raw_data:
-        result['error'] = f'IGDB returned no data for id {provided_igdb_id}'
-        return result
+    # So the admin's "Attempted but not anchored" filter reflects this manual run, whatever comes of it.
+    Concept.objects.filter(pk=source_concept.pk).update(anchor_migration_last_attempt_at=timezone.now())
+    preparer = TargetPreparer()
 
-    # Resolve canonical for the FAMILY link (canonical resolution collapses
-    # Director's Cut / Expanded Game / Port / Remake / Remaster
-    # ids into their parent for family grouping). The target Concept itself
-    # still represents the SPECIFIC version (raw id), not canonical.
-    resolved_canonical = IGDBService._resolve_canonical_igdb_id(
-        raw_data, provided_igdb_id
-    )
-    result['resolved_canonical_id'] = resolved_canonical
-
-    with transaction.atomic():
-        # Stamp last_attempt_at on source so the admin's "Attempted but not
-        # anchored" filter reflects this manual run.
-        Concept.objects.filter(pk=source_concept.pk).update(
-            anchor_migration_last_attempt_at=timezone.now()
-        )
-
-        # Find existing per-version Concept in the family (its IGDBMatch
-        # already at provided_igdb_id), or determine which slot to allocate.
-        raw_map = build_family_raw_igdb_map(
-            resolved_canonical, exclude_concept_pk=source_concept.pk,
-        )
-        target = raw_map.get(provided_igdb_id)
-
-        if target is None:
-            # No Concept anchors this raw version yet. Default slot is
-            # str(provided_igdb_id) — concept_id directly maps to the IGDB
-            # version this Concept represents. Duplicates (same raw, different
-            # trophy lists — rare, e.g., Our World Is Ended) get
-            # str(provided_igdb_id)-N via allocate_sibling_concept_id.
-            target_concept_id = str(provided_igdb_id)
-            existing = Concept.objects.filter(concept_id=target_concept_id).first()
-            if existing:
-                existing_match = getattr(existing, 'igdb_match', None)
-                if existing_match and existing_match.igdb_id:
-                    existing_canonical = IGDBService._resolve_canonical_igdb_id(
-                        existing_match.raw_response or {}, existing_match.igdb_id
-                    )
-                    if existing_canonical != resolved_canonical:
-                        result['collision'] = True
-                        result['error'] = (
-                            f'Concept_id {target_concept_id!r} already exists and '
-                            f'resolves to canonical {existing_canonical}, not '
-                            f'{resolved_canonical}. Resolve manually.'
-                        )
-                        return result
-                    # Same family. If existing's match is for a DIFFERENT raw,
-                    # don't trample — allocate a same-raw-suffix slot for our
-                    # new Concept (the "Our World Is Ended" pattern).
-                    if existing_match.igdb_id != provided_igdb_id:
-                        target_concept_id = allocate_sibling_concept_id(provided_igdb_id)
-                        existing = None
-                    else:
-                        target = existing  # Same raw — reuse
-                else:
-                    # Existing slot has no IGDBMatch — safe to reuse.
-                    target = existing
-
-            if target is None:
-                try:
-                    with transaction.atomic():
-                        target = Concept.objects.create(
-                            concept_id=target_concept_id,
-                            unified_title=raw_data.get('name', ''),
-                        )
-                except IntegrityError:
-                    target = Concept.objects.filter(
-                        concept_id=target_concept_id
-                    ).first()
-                    if target is None:
-                        result['error'] = (
-                            f'Failed to create or fetch Concept at concept_id='
-                            f'{target_concept_id!r} after race.'
-                        )
-                        return result
-
-        result['target_concept'] = target
-
-        # Refresh target's IGDBMatch with the RAW (version-specific) data so
-        # this Concept's cover / summary / companies / etc. reflect THIS
-        # version. process_match's auto_accepted path also rebuilds the
-        # ConceptCompany / ConceptGenre / etc. through-rows and links Concept
-        # to GameFamily via canonical resolution.
-        IGDBService.process_match(
-            target, raw_data, confidence=1.0, method='manual',
-        )
-
-        # Vetting per Game (cross_check + fingerprint vs target's reference).
-        games = list(source_concept.games.all())
-        existing_target_games = list(
-            target.games.exclude(pk__in=[g.pk for g in games])
-        ) if target.pk else []
-        reference_game = existing_target_games[0] if existing_target_games else None
-
-        moved_count = 0
-        flagged_count = 0
-        anchored_a_game = False
+    def make_plan():
+        plan = Plan()
+        target = preparer.target(igdb_id, canonical_id, raw_data, exclude_pk=source_concept.pk)
+        plan.expect_match(target, igdb_id)
+        plan.details = {'target': target, 'flagged': []}
+        games = plan.games_of(source_concept)
+        own = {game.pk for game in games}
+        reference = next((game for game in plan.games_of(target) if game.pk not in own), None)
         for game in games:
-            trophy_title = IGDBService._extract_trophy_group_title(game)
-            cross = identity_cross_check(
-                game, raw_data,
-                confidence=None,  # no matcher confidence on manual anchor
-                trophy_group_title=trophy_title,
-            )
-            cross_flags = list(cross['flag_reasons'])
-
-            fingerprint_flags = []
-            if reference_game:
-                metric = compare_trophy_metrics(game, reference_game)
-                fingerprint_flags = metric['flag_reasons']
-
-            flag_reasons = cross_flags + [
-                fr for fr in fingerprint_flags if fr not in cross_flags
-            ]
-            game_fp = trophy_fingerprint(game)
-
-            if flag_reasons:
-                # Preserves a staff-resolved review unless a new divergence
-                # appears, in which case it re-opens (status -> pending).
-                identity_data = {k: v for k, v in cross.items() if k != 'flag_reasons'}
-                identity_data['trophy_group_title'] = trophy_title
-                identity_data['source'] = 'manual_anchor'
-                _upsert_or_reopen_join_review(
-                    game,
-                    flag_reasons,
-                    {
-                        'proposed_canonical_igdb_id': resolved_canonical,
-                        # In manual anchor, staff-provided id IS the raw.
-                        'proposed_raw_igdb_id': provided_igdb_id,
-                        'proposed_concept': target,
-                        'trophy_fingerprint': game_fp,
-                        'identity_check_data': identity_data,
-                    },
-                )
-                flagged_count += 1
-                result['flagged_games'].append((game, flag_reasons))
+            flags, identity = vet_join(game, raw_data, reference)
+            if flags:
+                _flag(plan, game, flags, identity)
             else:
-                game.add_concept(target, force=True)
-                moved_count += 1
-                anchored_a_game = True
-                if reference_game is None:
-                    reference_game = game
+                plan.move(game, target)
+                reference = reference or game
+        if not games and source_concept.pk != target.pk:
+            plan.merge_empty(source_concept, target)
+        return plan
 
-        if anchored_a_game:
-            target.anchor_migration_completed_at = timezone.now()
-            target.save(update_fields=['anchor_migration_completed_at'])
+    def record(plan):
+        _record_flagged(plan, canonical_id=canonical_id, raw_igdb_id=igdb_id, label='manual_anchor')
+        if plan.moves:
+            stamp_anchored(plan.details['target'])
 
-        # Defensive: Game.add_concept's absorb-cascade SHOULD have deleted
-        # the source when its last Game moved out, but a real-world report
-        # showed source surviving with 0 games. Belt-and-suspenders cleanup.
-        try:
-            refreshed_source = Concept.objects.get(pk=source_concept.pk)
-        except Concept.DoesNotExist:
-            refreshed_source = None
-        if refreshed_source and refreshed_source.games.count() == 0:
-            logger.info(
-                f'anchor_concept_to_canonical: source Concept '
-                f'{refreshed_source.concept_id!r} (pk={refreshed_source.pk}) '
-                f'survived add_concept cascade with 0 games — running '
-                f'defensive absorb + delete.'
-            )
-            target.merge_in(refreshed_source)
-
-        result['moved_count'] = moved_count
-        result['flagged_count'] = flagged_count
-        result['ok'] = True
+    try:
+        plan = apply_plan(make_plan, source='admin', record=record)
+    except TargetCollision as exc:
+        result['collision'] = True
+        result['error'] = str(exc)
         return result
+    result['target_concept'] = plan.details['target']
+    result['moved_count'] = len(plan.moves)
+    result['flagged_games'] = [(game, flags) for game, flags, _ in plan.details['flagged']]
+    result['flagged_count'] = len(result['flagged_games'])
+    result['ok'] = True
+    return result
 
 
-def anchor_game_to_canonical(game, canonical_igdb_id, *, user=None, raw_data=None) -> dict:
+def anchor_game_to_canonical(game, canonical_igdb_id, *, user=None, raw_data=None, source='admin') -> dict:
     """Manually anchor a single Game to a staff-provided IGDB id.
 
     Per-game analogue of `anchor_concept_to_canonical`. Use when one Game inside
     a Concept actually belongs to a different IGDB version than the Concept is
     anchored at (e.g. the Concept lumped a Remaster in with the original, and
-    that one Game should split out). The same vetting pipeline runs (identity
-    cross-check, trophy-fingerprint vs target's existing Games); a clean Game
-    moves via `Game.add_concept(force=True)`, a flagged Game gets a
-    `ConceptJoinReview` via `_upsert_or_reopen_join_review`.
+    that one Game should split out). The same vetting runs; a clean Game moves
+    whatever its `concept_lock`, a flagged Game gets a `ConceptJoinReview`.
 
     Args:
         game: the Game to re-anchor.
         canonical_igdb_id: the IGDB id staff believes is correct for THIS Game.
-        user: the staff user driving the action (audit info on any review).
+        user: the staff user driving the action.
         raw_data: optional preloaded IGDB game record for `canonical_igdb_id`.
             Pass this from callers that already have the data in hand (e.g.
             sync_complete auto-anchor's `match_game` result) to skip an
-            otherwise-redundant IGDB fetch. Defaults to None which triggers
-            a fresh `fetch_full_game_data` lookup.
+            otherwise-redundant IGDB fetch.
+        source: who is moving it (`sync`, `admin`, `command`), for the log.
 
     Returns:
         dict with keys:
@@ -937,16 +921,10 @@ def anchor_game_to_canonical(game, canonical_igdb_id, *, user=None, raw_data=Non
             * moved (bool): True iff the Game was anchored cleanly into target
             * flagged (bool): True iff a ConceptJoinReview was written/re-opened
             * flag_reasons (list[str]): present when flagged
-            * collision (bool): True if existing Concept at str(canonical)
-              belongs to a different canonical family
+            * collision (bool): True if a Concept of another family sits at the
+              target's concept id
             * already_anchored (bool): True if Game was already on target
     """
-    from django.db import IntegrityError, transaction
-    from django.utils import timezone
-
-    from trophies.models import Concept
-    from trophies.services.igdb_service import IGDBService
-
     result = {
         'ok': False,
         'error': None,
@@ -958,161 +936,57 @@ def anchor_game_to_canonical(game, canonical_igdb_id, *, user=None, raw_data=Non
         'collision': False,
         'already_anchored': False,
     }
-
     if not game or not game.pk:
         result['error'] = 'Game missing or unsaved'
         return result
-    try:
-        provided_igdb_id = int(canonical_igdb_id)
-    except (TypeError, ValueError):
-        result['error'] = f'Invalid IGDB id: {canonical_igdb_id!r}'
+    igdb_id, raw_data, canonical_id, result['error'] = _staff_target_data(canonical_igdb_id, raw_data)
+    if result['error']:
         return result
+    result['resolved_canonical_id'] = canonical_id
+    preparer = TargetPreparer()
 
-    if raw_data is None:
-        raw_data = IGDBService.fetch_full_game_data(provided_igdb_id)
-    if not raw_data:
-        result['error'] = f'IGDB returned no data for id {provided_igdb_id}'
-        return result
-
-    resolved_canonical = IGDBService._resolve_canonical_igdb_id(
-        raw_data, provided_igdb_id
-    )
-    result['resolved_canonical_id'] = resolved_canonical
-
-    source_concept = game.concept  # may be None for an unplaced Game
-
-    with transaction.atomic():
-        # Find or create the per-version target Concept. Same target-resolution
-        # shape as `anchor_concept_to_canonical`; exclude the source from the
-        # family map so we don't accidentally pick it back as the target.
-        raw_map = build_family_raw_igdb_map(
-            resolved_canonical,
-            exclude_concept_pk=source_concept.pk if source_concept else None,
-        )
-        target = raw_map.get(provided_igdb_id)
-
-        if target is None:
-            target_concept_id = str(provided_igdb_id)
-            existing = Concept.objects.filter(concept_id=target_concept_id).first()
-            if existing:
-                existing_match = getattr(existing, 'igdb_match', None)
-                if existing_match and existing_match.igdb_id:
-                    existing_canonical = IGDBService._resolve_canonical_igdb_id(
-                        existing_match.raw_response or {}, existing_match.igdb_id
-                    )
-                    if existing_canonical != resolved_canonical:
-                        result['collision'] = True
-                        result['error'] = (
-                            f'Concept_id {target_concept_id!r} already exists '
-                            f'and resolves to canonical {existing_canonical}, '
-                            f'not {resolved_canonical}. Resolve manually.'
-                        )
-                        return result
-                    if existing_match.igdb_id != provided_igdb_id:
-                        # Same family but different raw — allocate a sibling
-                        # rather than trample (the "Our World Is Ended" case).
-                        target_concept_id = allocate_sibling_concept_id(provided_igdb_id)
-                        existing = None
-                    else:
-                        target = existing
-                else:
-                    target = existing
-
-            if target is None:
-                try:
-                    with transaction.atomic():
-                        target = Concept.objects.create(
-                            concept_id=target_concept_id,
-                            unified_title=raw_data.get('name', ''),
-                        )
-                except IntegrityError:
-                    target = Concept.objects.filter(
-                        concept_id=target_concept_id
-                    ).first()
-                    if target is None:
-                        result['error'] = (
-                            f'Failed to create or fetch Concept at concept_id='
-                            f'{target_concept_id!r} after race.'
-                        )
-                        return result
-
-        result['target_concept'] = target
-
-        # No-op if the Game is already on this target.
-        if source_concept and source_concept.pk == target.pk:
-            result['ok'] = True
-            result['already_anchored'] = True
-            return result
-
-        # Refresh target's IGDBMatch with the RAW (version-specific) data.
-        IGDBService.process_match(
-            target, raw_data, confidence=1.0, method='manual',
-        )
-
-        # Vet this Game against the target's existing Games (excluding itself,
-        # though it isn't on the target yet — defensive).
-        existing_target_games = list(target.games.exclude(pk=game.pk))
-        reference_game = existing_target_games[0] if existing_target_games else None
-
-        trophy_title = IGDBService._extract_trophy_group_title(game)
-        cross = identity_cross_check(
-            game, raw_data,
-            confidence=None,  # no matcher confidence on manual anchor
-            trophy_group_title=trophy_title,
-        )
-        cross_flags = list(cross['flag_reasons'])
-
-        fingerprint_flags = []
-        if reference_game:
-            metric = compare_trophy_metrics(game, reference_game)
-            fingerprint_flags = metric['flag_reasons']
-
-        flag_reasons = cross_flags + [
-            fr for fr in fingerprint_flags if fr not in cross_flags
-        ]
-
-        if flag_reasons:
-            identity_data = {k: v for k, v in cross.items() if k != 'flag_reasons'}
-            identity_data['trophy_group_title'] = trophy_title
-            identity_data['source'] = 'manual_anchor_game'
-            _upsert_or_reopen_join_review(
-                game,
-                flag_reasons,
-                {
-                    'proposed_canonical_igdb_id': resolved_canonical,
-                    'proposed_raw_igdb_id': provided_igdb_id,
-                    'proposed_concept': target,
-                    'trophy_fingerprint': trophy_fingerprint(game),
-                    'identity_check_data': identity_data,
-                },
-            )
-            result['flagged'] = True
-            result['flag_reasons'] = flag_reasons
+    def make_plan():
+        plan = Plan()
+        game.refresh_from_db(fields=['concept', 'concept_lock'])
+        target = preparer.find_or_create(igdb_id, canonical_id, raw_data, exclude_pk=game.concept_id)
+        plan.details = {'target': target, 'flagged': [], 'already': game.concept_id == target.pk}
+        if plan.details['already']:
+            return plan
+        preparer.refresh(target, raw_data)
+        plan.expect_match(target, igdb_id)
+        reference = next(iter(plan.games_of(target)), None)
+        flags, identity = vet_join(game, raw_data, reference)
+        if flags:
+            _flag(plan, game, flags, identity)
         else:
-            game.add_concept(target, force=True)
-            target.anchor_migration_completed_at = timezone.now()
-            target.save(update_fields=['anchor_migration_completed_at'])
-            result['moved'] = True
+            plan.move(game, target)
+        return plan
 
-        # If this Game was the last one in its source Concept, defensively
-        # absorb + delete (mirrors anchor_concept_to_canonical's belt-and-
-        # suspenders cleanup for the rare case add_concept's cascade doesn't).
-        if source_concept and source_concept.pk != target.pk:
-            try:
-                refreshed_source = Concept.objects.get(pk=source_concept.pk)
-            except Concept.DoesNotExist:
-                refreshed_source = None
-            if refreshed_source and refreshed_source.games.count() == 0:
-                logger.info(
-                    f'anchor_game_to_canonical: source Concept '
-                    f'{refreshed_source.concept_id!r} (pk={refreshed_source.pk}) '
-                    f'survived per-game move with 0 games — running defensive '
-                    f'absorb + delete.'
-                )
-                target.merge_in(refreshed_source)
+    def record(plan):
+        _record_flagged(plan, canonical_id=canonical_id, raw_igdb_id=igdb_id, label='manual_anchor_game')
+        if plan.moves:
+            stamp_anchored(plan.details['target'])
 
-        result['ok'] = True
+    try:
+        plan = apply_plan(make_plan, source=source, record=record)
+    except TargetCollision as exc:
+        result['collision'] = True
+        result['error'] = str(exc)
         return result
+    result['target_concept'] = plan.details['target']
+    result['already_anchored'] = plan.details['already']
+    result['moved'] = bool(plan.moves)
+    if plan.details['flagged']:
+        result['flagged'] = True
+        result['flag_reasons'] = plan.details['flagged'][0][1]
+    result['ok'] = True
+    return result
+
+
+def _family_q(igdb_id):
+    """Concepts at `"{igdb_id}"` and its siblings `"{igdb_id}-N"`."""
+    base = re.escape(str(igdb_id))
+    return Q(concept_id=str(igdb_id)) | Q(concept_id__regex=rf'^{base}-\d+$')
 
 
 def build_family_raw_igdb_map(canonical_id, exclude_concept_pk=None) -> dict:
@@ -1136,12 +1010,8 @@ def build_family_raw_igdb_map(canonical_id, exclude_concept_pk=None) -> dict:
             the same IGDBMatch.igdb_id from before the per-version split).
     """
     from trophies.models import Concept
-    from django.db.models import Q
 
-    base = str(canonical_id)
-    family_concepts = Concept.objects.filter(
-        Q(concept_id=base) | Q(concept_id__regex=rf'^{re.escape(base)}-\d+$')
-    )
+    family_concepts = Concept.objects.filter(_family_q(canonical_id))
     if exclude_concept_pk is not None:
         family_concepts = family_concepts.exclude(pk=exclude_concept_pk)
     family_concepts = family_concepts.order_by('pk').select_related('igdb_match')
@@ -1181,12 +1051,8 @@ def build_family_fingerprint_map(canonical_id, exclude_concept_pk=None) -> dict:
             Empty when the family has no Concepts or no Games yet.
     """
     from trophies.models import Concept
-    from django.db.models import Q
 
-    base = str(canonical_id)
-    family_concepts = Concept.objects.filter(
-        Q(concept_id=base) | Q(concept_id__regex=rf'^{re.escape(base)}-\d+$')
-    )
+    family_concepts = Concept.objects.filter(_family_q(canonical_id))
     if exclude_concept_pk is not None:
         family_concepts = family_concepts.exclude(pk=exclude_concept_pk)
     # Deterministic order so first-seen-wins per fingerprint is stable across

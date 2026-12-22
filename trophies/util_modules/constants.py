@@ -358,3 +358,7 @@ SUBGENRE_MERGE_MAP = {
 
 # Precomputed set for fast lookup during subgenre resolution
 _GENRE_CHALLENGE_SUBGENRES_SET = frozenset(GENRE_CHALLENGE_SUBGENRES)
+
+#: Concept and game id prefix of the career demo data (`seed_career_demo`). The catalogue delete guard's DEMO
+#: exemption deletes only concepts carrying it (trophies/services/concept_merge.py).
+DEMO_NP = 'DEMO'

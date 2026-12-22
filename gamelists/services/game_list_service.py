@@ -49,6 +49,7 @@ from gamelists.models import (
 from gamelists.services.game_search import page_key_expression, page_key_filter
 from trophies.models import Concept, Profile
 from trophies.services.comment_service import CommentService
+from trophies.services.concept_merge import hold_concept
 from users.services import restriction_service
 
 
@@ -458,6 +459,10 @@ def add_concept(game_list, profile, concept, *, note='', section=None):
     note = _clean_text(note, field='note', max_length=NOTE_MAX_LENGTH)
     _refuse_banned_words(note, field='note')
 
+    # THE CONCEPT, THEN THE LIST: the order a catalogue merge takes them in. The insert below would otherwise ask for
+    # the concept only at commit, while holding the list a merge may be waiting on, and one of the two would be killed.
+    if not hold_concept(concept.pk):
+        raise ListError('That game could not be found.')
     locked = _lock_list(game_list)
     # THE DUPLICATE IS A GAME, NOT A CONCEPT, and those are not the same thing.
     #

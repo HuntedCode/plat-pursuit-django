@@ -13,6 +13,7 @@ from django.core.cache import cache
 from django.utils import timezone
 
 from trophies.services.comment_service import CommentService
+from trophies.services.concept_merge import hold_concept
 from trophies.services.concept_trophy_group_service import ConceptTrophyGroupService
 
 logger = logging.getLogger('psn_api')
@@ -47,6 +48,9 @@ class ReviewService:
             tuple: (Review instance, error_message or None)
         """
         from trophies.models import Review
+
+        if not hold_concept(concept.pk):
+            return None, "This game is no longer available."
 
         # Access check (includes guidelines_agreed verification)
         can, reason = ConceptTrophyGroupService.can_review_group(

@@ -13,6 +13,7 @@ Business logic lives in RatingService + ConceptTrophyGroupService.
 """
 import logging
 
+from django.db import transaction
 from django.db.models import Max, Sum
 from django.db.models.functions import Lower
 from django.utils.decorators import method_decorator
@@ -24,6 +25,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from trophies.models import Concept, ConceptTrophyGroup
+from trophies.services.concept_merge import hold_concept
+from trophies.services.concept_trophy_group_service import ConceptTrophyGroupService
 from trophies.services.flag_badges import work_keys_for_concepts
 from api.utils import safe_bool, safe_int
 
@@ -67,11 +70,7 @@ def _get_concept_and_group(concept_id, group_id_str):
         )
 
     if group_id_str == 'default':
-        ctg, _ = ConceptTrophyGroup.objects.get_or_create(
-            concept=concept,
-            trophy_group_id='default',
-            defaults={'display_name': 'Base Game', 'sort_order': 0},
-        )
+        ctg = ConceptTrophyGroupService.ensure_base_group(concept)
     else:
         try:
             ctg = ConceptTrophyGroup.objects.get(
@@ -102,92 +101,96 @@ class GroupRatingView(APIView):
             if err:
                 return err
 
-            concept, ctg, err = _get_concept_and_group(concept_id, group_id)
-            if err:
-                return err
-
-            from trophies.services.concept_trophy_group_service import ConceptTrophyGroupService
-
-            can, reason = ConceptTrophyGroupService.can_rate_group(profile, concept, ctg)
-            if not can:
-                return Response({'error': reason}, status=status.HTTP_403_FORBIDDEN)
-
             from trophies.models import UserConceptRating
             from trophies.forms import UserConceptRatingForm
             from trophies.services.rating_service import RatingService, concepts_defining_a_platinum
 
-            # Base game (trophy_group_id='default'): concept_trophy_group=None
-            # for backward compat. DLC groups store the FK.
-            ctg_fk = None if ctg.trophy_group_id == 'default' else ctg
+            with transaction.atomic():
+                # First, before looking for a rating to update: a merge may be moving this hunter's rating onto this
+                # concept right now, and the lookup below has to see it.
+                if not hold_concept(concept_id):
+                    return Response({'error': 'Concept not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-            # Whether the middle option reads "tough plat" or "tough trophies", by the same rule the
-            # form's own copy used: a base group whose concept actually defines a platinum. Short-circuits
-            # on a DLC pack, so this costs nothing on that half.
-            has_plat = ctg_fk is None and concept.id in concepts_defining_a_platinum({concept.id})
+                concept, ctg, err = _get_concept_and_group(concept_id, group_id)
+                if err:
+                    return err
 
-            existing_rating = UserConceptRating.objects.filter(
-                profile=profile,
-                concept=concept,
-                concept_trophy_group=ctg_fk,
-            ).first()
+                can, reason = ConceptTrophyGroupService.can_rate_group(profile, concept, ctg)
+                if not can:
+                    return Response({'error': reason}, status=status.HTTP_403_FORBIDDEN)
 
-            # The blurb is an optional field on a shared form: a rating update that omits it (e.g. a
-            # numbers-only "adjust my rating") must NOT wipe an existing quick take. Track whether the
-            # caller actually submitted a blurb, and preserve the stored one when they didn't.
-            blurb_submitted = 'blurb' in request.data
-            preserved_blurb = existing_rating.blurb if existing_rating else ''
+                # Base game (trophy_group_id='default'): concept_trophy_group=None
+                # for backward compat. DLC groups store the FK.
+                ctg_fk = None if ctg.trophy_group_id == 'default' else ctg
 
-            # The recommendation gets the SAME protection, for the same reason: "adjust my hours" must not
-            # be able to destroy an answer it never mentioned. It is required, so an omission on a NEW
-            # rating is still rejected -- but on an existing one the stored value stands in, which is the
-            # difference between a partial update and a partial wipe.
-            #
-            # Injected BEFORE validation rather than restored after, because unlike the blurb this field is
-            # required: leaving it absent would fail `is_valid()` and never reach a restore step.
-            data = request.data
-            if 'recommendation' not in data and existing_rating and existing_rating.recommendation:
-                data = data.copy()
-                data['recommendation'] = existing_rating.recommendation
+                # Whether the middle option reads "tough plat" or "tough trophies", by the same rule the
+                # form's own copy used: a base group whose concept actually defines a platinum. Short-circuits
+                # on a DLC pack, so this costs nothing on that half.
+                has_plat = ctg_fk is None and concept.id in concepts_defining_a_platinum({concept.id})
 
-            form = UserConceptRatingForm(data, instance=existing_rating)
-            if not form.is_valid():
-                return Response(
-                    {'success': False, 'errors': form.errors},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+                existing_rating = UserConceptRating.objects.filter(
+                    profile=profile,
+                    concept=concept,
+                    concept_trophy_group=ctg_fk,
+                ).first()
 
-            # Publishing a public quick take requires the same community-guidelines agreement every other
-            # UGC surface enforces (comments gate on it via can_comment). A numbers-only rating never does.
-            if blurb_submitted and form.cleaned_data.get('blurb') and not profile.guidelines_agreed:
-                return Response(
-                    {'success': False, 'needs_guidelines': True,
-                     'error': 'Please agree to the community guidelines to post a quick take.'},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
+                # The blurb is an optional field on a shared form: a rating update that omits it (e.g. a
+                # numbers-only "adjust my rating") must NOT wipe an existing quick take. Track whether the
+                # caller actually submitted a blurb, and preserve the stored one when they didn't.
+                blurb_submitted = 'blurb' in request.data
+                preserved_blurb = existing_rating.blurb if existing_rating else ''
 
-            # A restriction on quick takes stops the WORDS and nothing else. The scores go through
-            # exactly as before, for the same reason `blurb_hidden` is a separate field from the
-            # blurb: a hunter's opinion of a game's difficulty is not the thing being restricted, and
-            # silently dropping their rating would rewrite the game's averages as a side effect of a
-            # moderation decision about their prose.
-            from users.services import restriction_service
+                # The recommendation gets the SAME protection, for the same reason: "adjust my hours" must not
+                # be able to destroy an answer it never mentioned. It is required, so an omission on a NEW
+                # rating is still rejected -- but on an existing one the stored value stands in, which is the
+                # difference between a partial update and a partial wipe.
+                #
+                # Injected BEFORE validation rather than restored after, because unlike the blurb this field is
+                # required: leaving it absent would fail `is_valid()` and never reach a restore step.
+                data = request.data
+                if 'recommendation' not in data and existing_rating and existing_rating.recommendation:
+                    data = data.copy()
+                    data['recommendation'] = existing_rating.recommendation
 
-            if (blurb_submitted and form.cleaned_data.get('blurb')
-                    and restriction_service.is_restricted_from(profile, 'quick_takes')):
-                return Response(
-                    {'success': False,
-                     'error': 'Your account is currently restricted from writing quick takes. '
-                              'Your rating can still be saved without one.'},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
+                form = UserConceptRatingForm(data, instance=existing_rating)
+                if not form.is_valid():
+                    return Response(
+                        {'success': False, 'errors': form.errors},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
-            rating = form.save(commit=False)
-            rating.profile = profile
-            rating.concept = concept
-            rating.concept_trophy_group = ctg_fk
-            if not blurb_submitted:
-                rating.blurb = preserved_blurb   # an omitted field must not blank an existing quick take
-            rating.save()
+                # Publishing a public quick take requires the same community-guidelines agreement every other
+                # UGC surface enforces (comments gate on it via can_comment). A numbers-only rating never does.
+                if blurb_submitted and form.cleaned_data.get('blurb') and not profile.guidelines_agreed:
+                    return Response(
+                        {'success': False, 'needs_guidelines': True,
+                         'error': 'Please agree to the community guidelines to post a quick take.'},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
+                # A restriction on quick takes stops the WORDS and nothing else. The scores go through
+                # exactly as before, for the same reason `blurb_hidden` is a separate field from the
+                # blurb: a hunter's opinion of a game's difficulty is not the thing being restricted, and
+                # silently dropping their rating would rewrite the game's averages as a side effect of a
+                # moderation decision about their prose.
+                from users.services import restriction_service
+
+                if (blurb_submitted and form.cleaned_data.get('blurb')
+                        and restriction_service.is_restricted_from(profile, 'quick_takes')):
+                    return Response(
+                        {'success': False,
+                         'error': 'Your account is currently restricted from writing quick takes. '
+                                  'Your rating can still be saved without one.'},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
+                rating = form.save(commit=False)
+                rating.profile = profile
+                rating.concept = concept
+                rating.concept_trophy_group = ctg_fk
+                if not blurb_submitted:
+                    rating.blurb = preserved_blurb   # an omitted field must not blank an existing quick take
+                rating.save()
 
             RatingService.invalidate_cache(concept)
             RatingService.invalidate_group_cache(concept, ctg)

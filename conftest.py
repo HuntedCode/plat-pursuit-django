@@ -8,6 +8,19 @@ import types
 
 import pytest
 
+from tests import worker_import_guard
+
+# Before any test module is imported. Django is already set up by then, but starting it does not import the worker.
+worker_import_guard.install()
+
+
+@pytest.fixture(autouse=True)
+def _live_worker_is_never_imported():
+    """Fail the test during which anything tried to import the live sync worker (tests/worker_import_guard.py), even if
+    the code that tried swallowed the refusal."""
+    yield
+    worker_import_guard.fail_on_attempt()
+
 
 @pytest.fixture(autouse=True)
 def _cache_starts_empty():
@@ -108,6 +121,12 @@ def django_db_setup(_redis_preflight, django_db_setup, django_db_blocker):
 
     from django.apps import apps as django_apps
 
+    from tests.committed_db import restore_serialized_contents_after_flush
+
+    # Before any test runs: a transactional test now restores the migrated snapshot after its flush instead of
+    # leaving the database empty (tests/committed_db.py).
+    restore_serialized_contents_after_flush()
+
     with django_db_blocker.unblock():
         from trophies.models import Job
 
@@ -126,6 +145,41 @@ def django_db_setup(_redis_preflight, django_db_setup, django_db_blocker):
                 "see docs/guides/testing.md Gotchas.",
                 stacklevel=1,
             )
+            # pytest-django took its snapshot for serialized_rollback BEFORE this repair, so the snapshot has no
+            # jobs either, and every transactional test would put the catalog back to empty. Retake it.
+            from django.db import connections
+
+            for conn in connections.all(initialized_only=True):
+                if hasattr(conn, "_test_serialized_contents"):
+                    conn._test_serialized_contents = conn.creation.serialize_db_to_string()
+
+
+def pytest_collection_modifyitems(config, items):
+    """Refuse to run a test that commits for real without `serialized_rollback=True` (tests/committed_db.py)."""
+    from django.test import TestCase, TransactionTestCase
+    from pytest_django.fixtures import validate_django_db
+
+    from tests.committed_db import transactional_without_restore
+
+    offenders = []
+    for item in items:
+        cls = getattr(item, "cls", None)
+        if (cls is not None and issubclass(cls, TransactionTestCase) and not issubclass(cls, TestCase)
+                and not cls.serialized_rollback):
+            offenders.append(item.nodeid)   # a unittest-style committing test class
+            continue
+        marker = item.get_closest_marker("django_db")
+        transaction, reset_sequences, _databases, serialized_rollback, _apps = (
+            validate_django_db(marker) if marker else (False, False, None, False, None)
+        )
+        if transactional_without_restore(transaction, reset_sequences, serialized_rollback,
+                                         getattr(item, "fixturenames", ())):
+            offenders.append(item.nodeid)
+    if offenders:
+        raise pytest.UsageError(
+            "These tests commit for real without `serialized_rollback=True`, so their teardown would empty the "
+            "test database (docs/guides/testing.md, Gotchas):\n  " + "\n  ".join(offenders)
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -202,6 +256,50 @@ def profile(db):
     from tests.factories import ProfileFactory
 
     return ProfileFactory()
+
+
+@pytest.fixture
+def ending_rule_settled(monkeypatch):
+    """The two calendar dates the ending rule began with, moved long into the past. Without this a test that ends
+    a membership would depend on the day it runs. The dates themselves are tested in `test_paid_through_decides`."""
+    from datetime import datetime, timezone
+    for name in ('SETTLED_BY_STAFF_BEFORE', 'TENURE_RULE_FROM'):
+        monkeypatch.setattr(f'users.services.subscription_service.{name}', datetime(2020, 1, 1, tzinfo=timezone.utc))
+
+
+@pytest.fixture
+def on_commit_now(db, monkeypatch):
+    """Run `transaction.on_commit` callbacks when the code under test would really commit: as its outermost
+    `atomic()` ends. An ordinary test sits in a transaction of its own that never commits, so without this they
+    never run, and a test that nothing was sent would pass whatever the code does. Not on the spot either: a
+    callback that reads an object after the change would then see it from before."""
+    from django.db import connection, transaction
+
+    depth = len(connection.savepoint_ids)
+    register, leave = transaction.on_commit, transaction.Atomic.__exit__
+
+    def run_if_committed():
+        if len(connection.savepoint_ids) > depth:
+            return
+        callbacks, connection.run_on_commit = connection.run_on_commit, []
+        for _, fn, robust in callbacks:
+            try:
+                fn()
+            except Exception:
+                if not robust:
+                    raise
+
+    def on_commit(fn, using=None, robust=False):
+        register(fn, using=using, robust=robust)
+        run_if_committed()
+
+    def exit_and_run(self, exc_type, exc_value, traceback):
+        leave(self, exc_type, exc_value, traceback)
+        if exc_type is None:
+            run_if_committed()
+
+    monkeypatch.setattr(transaction, 'on_commit', on_commit)
+    monkeypatch.setattr(transaction.Atomic, '__exit__', exit_and_run)
 
 
 @pytest.fixture

@@ -76,6 +76,7 @@ ALLOWED_HOSTS = ["testserver", "localhost", "127.0.0.1"]
 # the same way, so conftest's preflight (tests/redis_preflight.py) stops the run
 # with a clear message instead. Set before cache.py imports.
 os.environ["REDIS_URL"] = os.getenv("TEST_REDIS_URL", "redis://localhost:6379/15")
+REDIS_URL = os.environ["REDIS_URL"]   # what /readyz/ pings (plat_pursuit/health.py)
 
 # Never redirect to HTTPS or require secure cookies during tests (would 301 the
 # test client and break view tests).
@@ -103,6 +104,9 @@ STORAGES = {
 
 # Fast password hashing so creating users in tests isn't bcrypt-slow.
 PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
+
+# An IGDB call made while a catalogue lock is held fails the test. Production only logs it.
+CATALOGUE_REFUSE_NETWORK_UNDER_LOCKS = True
 
 # Dummy Stripe key so any module-level / runtime use doesn't need a real secret.
 import stripe  # noqa: E402

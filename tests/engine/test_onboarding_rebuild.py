@@ -167,11 +167,52 @@ def test_fix_it_removes_the_mistyped_account_and_prefills_sign_up(client):
     resp = client.post(reverse('account_verification_fix'))
 
     assert not CustomUser.objects.filter(email='typo@exmaple.com').exists()
-    assert resp['Location'] == reverse('account_signup') + '?email=typo%40exmaple.com'
+    assert resp['Location'] == reverse('account_signup'), 'the address stays out of the URL'
     page = client.get(resp['Location']).content.decode()
     assert 'value="typo@exmaple.com"' in page
     assert pending_signup.SESSION_KEY not in client.session
     assert 'account_login' not in client.session, 'allauth\'s pending login for the deleted user must go too'
+
+
+def test_fix_its_address_never_reaches_a_url(client):
+    """A URL lands in browser history and in Render's and Cloudflare's request logs."""
+    _sign_up(client, 'typo@exmaple.com')
+    resp = client.post(reverse('account_verification_fix'), follow=True)
+    for url, _status in resp.redirect_chain:
+        assert 'exmaple' not in url and '%40' not in url and '@' not in url
+    assert 'value="typo@exmaple.com"' in resp.content.decode()
+
+
+def test_fix_its_prefill_is_used_once(client):
+    _sign_up(client, 'typo@exmaple.com')
+    client.post(reverse('account_verification_fix'))
+    client.get(reverse('account_signup'))
+
+    assert pending_signup.PREFILL_KEY not in client.session
+    assert 'typo@exmaple.com' not in client.get(reverse('account_signup')).content.decode()
+
+
+def test_fix_its_prefill_stays_in_its_own_browser(client):
+    from django.test import Client
+    _sign_up(client, 'typo@exmaple.com')
+    client.post(reverse('account_verification_fix'))
+
+    assert 'typo@exmaple.com' not in Client().get(reverse('account_signup')).content.decode()
+
+
+def test_an_unused_prefill_goes_with_the_pending_sign_up(rf):
+    """A completed sign-in clears the pending record (users/signals.py); an unused prefill goes with it."""
+    from django.contrib.sessions.backends.db import SessionStore
+    request = rf.get('/')
+    request.session = SessionStore()
+    pending_signup.prefill_signup(request, 'typo@exmaple.com')
+    pending_signup.forget(request)
+    assert pending_signup.PREFILL_KEY not in request.session
+
+
+def test_signup_still_prefills_from_allauths_own_parameter(client):
+    page = client.get(reverse('account_signup') + '?email=hunter%40example.com').content.decode()
+    assert 'value="hunter@example.com"' in page
 
 
 def test_fix_it_cannot_touch_another_browsers_sign_up(client):

@@ -189,6 +189,8 @@ class AdminAction(models.Model):
         ('restriction_applied', 'Restriction applied'),
         ('restriction_lifted', 'Restriction lifted'),
         ('subscription_force_deactivated', 'Subscription force-deactivated'),
+        ('membership_ended', 'Expired membership ended'),
+        ('membership_given_back', 'Membership given back'),
         ('subscription_email_resent', 'Subscription email resent'),
         ('claim_status_changed', 'Badge claim status changed'),
         ('trophy_groups_curated', 'Trophy groups curated'),

@@ -37,9 +37,8 @@ Each arm has its own reason for avoiding the service's usual entry points, and b
   calls run at stripe-python 14's pinned API version while the mirror is otherwise written by
   webhooks at the ACCOUNT's version, and those shapes differ (a prod row checked 2026-09-06 has
   `plan` but no `current_period_end`). Writing one version's payload over another's is how a field
-  silently vanishes from a row, and `update_user_subscription`'s four fall-throughs to
-  `deactivate_subscription` are a risk taken for nothing when the target slug is already known.
-  See `_write_tier`.
+  silently vanishes from a row, and re-deriving the tier is a risk taken for nothing when the target
+  slug is already known. See `_write_tier`.
 - PAYPAL avoids `activate_subscription` because it clears `paypal_cancel_at` for
   `provider='paypal'`, which would resurrect a member who is mid-cancellation.
 
@@ -52,8 +51,7 @@ and the `premium_months` milestone survive intact. `Profile.display_mark` does n
 single user either: `worn_supporter_level` already collapsed the legacy slugs onto their ladder
 level, so every name on the site renders identically before and after.
 
-VERIFY, NEVER NARRATE. Both arms confirm the tier actually landed before printing success, the lesson
-`audit_subscription_status._repoint` already encodes: after a Stripe modify the money has already
+VERIFY, NEVER NARRATE. Both arms confirm the tier actually landed before printing success: after a Stripe modify the money has already
 moved, so a green line the operator's eye slides past is the worst possible outcome.
 
 RE-RUNNABLE, INCLUDING AFTER A CRASH. The dangerous window is between the Stripe modify returning and
@@ -180,7 +178,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.MIGRATE_HEADING('\nNeeds a human'))
             for user in stranded:
                 self.stdout.write(self.style.ERROR(
-                    f'  [NO PROVIDER] {user.email} ({self._psn(user)}) - tier={user.premium_tier}, '
+                    f'  [NO PROVIDER] user {user.pk} ({self._psn(user)}) - tier={user.premium_tier}, '
                     f'subscription_provider={user.subscription_provider!r}'
                 ))
                 results['errors'] += 1
@@ -233,6 +231,13 @@ class Command(BaseCommand):
             ))
         self.stdout.write('')
 
+    def _report_changed(self, user, label, was, results, note=''):
+        """A payment event got there first, so what this run decided no longer fits. Never write over it."""
+        self.stdout.write(self.style.ERROR(
+            f'  [CHANGED] {label} - had {was} when this run started and has {user.premium_tier!r} now. {note}Their tier was left alone.'
+        ))
+        results['errors'] += 1
+
     # ── Stripe arm ───────────────────────────────────────────────────────
 
     def _find_mirror(self, customer_id):
@@ -249,7 +254,7 @@ class Command(BaseCommand):
         return subs.filter(stripe_data__status__in=MODIFIABLE_STATUSES).first() or subs.first()
 
     def _migrate_stripe(self, user, fix, results):
-        label = f'{user.email} ({self._psn(user)})'
+        label = f'user {user.pk} ({self._psn(user)})'
         target_slug = LEGACY_TIER_LEVEL_MAP[user.premium_tier]
 
         if not user.stripe_customer_id:
@@ -263,7 +268,7 @@ class Command(BaseCommand):
         if not mirrored:
             self.stdout.write(self.style.ERROR(
                 f'  [NO SUB] {label} - no subscription under this customer. The likely cause is '
-                f'the duplicate-customer case: run `audit_subscription_status --fix` to repoint '
+                f'the duplicate-customer case: `audit_subscription_status` will say so. Correct their '
                 f'stripe_customer_id, then re-run this command.'
             ))
             results['errors'] += 1
@@ -276,7 +281,7 @@ class Command(BaseCommand):
             sub = stripe.Subscription.retrieve(mirrored.id)
         except stripe.error.StripeError as exc:
             self.stdout.write(self.style.ERROR(f'  [STRIPE ERROR] {label} - retrieve failed: {exc}'))
-            logger.exception('migrate_legacy_tiers: retrieve failed for %s', user.email)
+            logger.exception('migrate_legacy_tiers: retrieve failed for user %s', user.pk)
             results['errors'] += 1
             return
 
@@ -284,7 +289,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING(
                 f'  [SKIP status] {label} - subscription is {sub.get("status")}; leave it alone. '
                 f'(If they ARE still paying, this may be a dead row under a duplicate customer: '
-                f'run `audit_subscription_status --fix` to repoint, then re-run.)'
+                f'`audit_subscription_status` will say so. Correct their customer id, then re-run.)'
             ))
             results['skipped'] += 1
             return
@@ -383,13 +388,13 @@ class Command(BaseCommand):
             )
         except stripe.error.StripeError as exc:
             self.stdout.write(self.style.ERROR(f'  [STRIPE ERROR] {label} - modify failed: {exc}'))
-            logger.exception('migrate_legacy_tiers: modify failed for %s', user.email)
+            logger.exception('migrate_legacy_tiers: modify failed for user %s', user.pk)
             results['errors'] += 1
             return
 
         logger.info(
-            'migrate_legacy_tiers: %s swapped %s -> %s/%s (%s)',
-            user.email, current_price, target_slug, interval, target_price,
+            'migrate_legacy_tiers: user %s swapped %s -> %s/%s (%s)',
+            user.pk, current_price, target_slug, interval, target_price,
         )
         self._write_tier(user, label, target_slug, target_price, results, bucket='migrated')
 
@@ -406,10 +411,8 @@ class Command(BaseCommand):
            has NO `current_period_end` (the period moved onto the subscription item), and four
            production call sites still read that key. Writing a differently-versioned payload over a
            mirror row is how a field silently disappears from it.
-        2. `update_user_subscription` has four fall-throughs to `deactivate_subscription`. Every one
-           of them would null the tier, close the period carrying the member's tenure, and pull their
-           Discord role, moments after their card was moved onto the new price. Re-deriving is a
-           gamble taken for no gain here, because the target slug is already known.
+        2. `update_user_subscription` decides about the whole membership, not just its tier. Re-deriving
+           is a gamble taken for no gain here, because the target slug is already known.
         3. A lost or delayed webhook would otherwise stall the migration.
 
         So the mirror is left alone for the `customer.subscription.updated` webhook that this
@@ -422,6 +425,10 @@ class Command(BaseCommand):
         """
         was = user.premium_tier
         with transaction.atomic():
+            SubscriptionService.lock_member(user)
+            if user.premium_tier not in (was, target_slug):
+                self._report_changed(user, label, was, results, 'The price HAS moved. ')
+                return
             user.premium_tier = target_slug
             user.save(update_fields=['premium_tier'])
             # No provider_hint: already premium and staying premium, so reconcile deliberately
@@ -430,12 +437,11 @@ class Command(BaseCommand):
 
         user.refresh_from_db(fields=['premium_tier'])
         if user.premium_tier != target_slug:
-            # VERIFY THE OUTCOME INSTEAD OF NARRATING THE INTENT, the lesson
-            # `audit_subscription_status._repoint` already encodes. The money has moved by this
+            # VERIFY THE OUTCOME INSTEAD OF NARRATING THE INTENT. The money has moved by this
             # point, so a green line the operator's eye slides past is the worst possible outcome.
             logger.error(
-                'migrate_legacy_tiers: %s expected %s after write, got %r',
-                user.email, target_slug, user.premium_tier,
+                'migrate_legacy_tiers: user %s expected %s after write, got %r',
+                user.pk, target_slug, user.premium_tier,
             )
             self.stdout.write(self.style.ERROR(
                 f'  [TIER WRONG] {label} - expected {target_slug}, got {user.premium_tier!r}. '
@@ -464,7 +470,7 @@ class Command(BaseCommand):
         """
         from users.services.paypal_service import PayPalService
 
-        label = f'{user.email} ({self._psn(user)})'
+        label = f'user {user.pk} ({self._psn(user)})'
         target_slug = LEGACY_TIER_LEVEL_MAP[user.premium_tier]
 
         if not user.paypal_subscription_id:
@@ -502,6 +508,10 @@ class Command(BaseCommand):
 
         was = user.premium_tier
         with transaction.atomic():
+            SubscriptionService.lock_member(user)
+            if user.premium_tier not in (was, target_slug):
+                self._report_changed(user, label, was, results)
+                return
             user.premium_tier = target_slug
             user.save(update_fields=['premium_tier'])
             # The one premium truth-writer. No provider_hint: the user is already premium and stays
@@ -524,7 +534,7 @@ class Command(BaseCommand):
             f'  [ADOPTED] {label} - {was} -> {target_slug}, still billing on plan {plan_id}{note}'
         ))
         logger.info(
-            'migrate_legacy_tiers: %s adopted %s -> %s (PayPal plan %s left in place)',
-            user.email, was, target_slug, plan_id,
+            'migrate_legacy_tiers: user %s adopted %s -> %s (PayPal plan %s left in place)',
+            user.pk, was, target_slug, plan_id,
         )
         results['migrated'] += 1

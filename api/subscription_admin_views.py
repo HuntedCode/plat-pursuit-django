@@ -81,6 +81,10 @@ class SubscriptionAdminActionView(APIView):
                 notes = request.data.get('notes', '')
                 if not user.premium_tier:
                     return Response({'error': 'User is not currently premium'}, status=status.HTTP_400_BAD_REQUEST)
+                if user.gifted_tier and not user.subscription_provider:
+                    return Response(
+                        {'error': 'This membership was a gift. To end it, clear "Gifted tier" in the admin first.'},
+                        status=status.HTTP_400_BAD_REQUEST)
                 provider = user.subscription_provider or 'stripe'
                 SubscriptionService.deactivate_subscription(user, provider, 'admin_manual')
                 EmailLog.objects.create(
@@ -96,7 +100,8 @@ class SubscriptionAdminActionView(APIView):
                         'force_deactivate': True,
                     },
                 )
-                return Response({'success': True, 'message': f'Deactivated {user.email}'})
+                outcome = ' They keep the premium they were given.' if user.premium_tier else ''
+                return Response({'success': True, 'message': f'Deactivated {user.email}.{outcome}'})
 
             elif action == 'send_welcome_email':
                 tier_name = SubscriptionService.get_tier_display_name(user.premium_tier) if user.premium_tier else 'Premium'

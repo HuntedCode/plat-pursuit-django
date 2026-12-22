@@ -154,7 +154,7 @@ def test_the_denorm_follows_activation_and_deactivation():
     profile.refresh_from_db()
     assert profile.display_mark == 'benefactor'
 
-    SubscriptionService.deactivate_subscription(user, 'stripe')
+    SubscriptionService.deactivate_subscription(user, 'stripe', 'admin_manual')
     profile.refresh_from_db()
     assert profile.display_mark == ''
 

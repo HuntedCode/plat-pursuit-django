@@ -15,7 +15,6 @@ from django.utils.html import strip_tags
 
 from users.constants import PREMIUM_PERKS
 from users.services.marks import worn_level_dict
-from users.services.subscription_service import format_charge
 
 SITE = 'https://platpursuit.com'
 PORTAL = 'https://billing.stripe.com/p/session/live_YWNjdF8xMjM0/abcdef123456'
@@ -165,61 +164,6 @@ def test_every_billing_cta_is_reachable_in_plaintext():
     ]
     for body, url in cases:
         assert url in _plain(body), 'the CTA vanishes for a plaintext reader'
-
-
-# --- the receipt's guarded rows ---
-
-def test_the_receipt_states_the_amount_when_it_has_one():
-    body = _render('payment_succeeded.html', tier_name='Patron',
-                   manage_url=f'{SITE}/users/subscription/',
-                   amount='$4.99 USD', next_billing_date='September 01, 2026')
-
-    assert 'Amount charged' in body and '$4.99 USD' in body
-    assert 'Next billing date' in body and 'September 01, 2026' in body
-
-
-def test_the_receipt_omits_rows_it_cannot_fill():
-    """PayPal renewals and admin resends carry no invoice: an unguarded row would print
-    'Next billing date: None' to a paying customer.
-
-    The keys are passed as None rather than left out, because that is what the sender does --
-    omitting them renders '' and the 'None' pin below cannot fail.
-    """
-    body = _render('payment_succeeded.html', tier_name='Patron',
-                   manage_url=f'{SITE}/users/subscription/',
-                   amount=None, next_billing_date=None)
-
-    assert 'None' not in _plain(body)
-    assert 'Amount charged' not in body
-    assert 'Next billing date' not in body
-    assert 'Patron' in body, 'the subscription row is unconditional'
-
-
-# --- the money itself ---
-
-def test_the_charge_is_formatted_from_the_invoice_minor_unit():
-    assert format_charge(499, 'usd') == '$4.99 USD'
-    assert format_charge(2500, 'USD') == '$25.00 USD'
-    assert format_charge(499) == '$4.99 USD', 'currency defaults to the only one we mint'
-
-
-def test_the_charge_does_not_divide_a_zero_decimal_currency():
-    """Stripe sends JPY and friends in MAJOR units. Dividing by 100 understates the charge on a
-    receipt by 100x, which is the worst direction for that error to run."""
-    assert format_charge(500, 'jpy') == '500 JPY'
-    assert format_charge(50000, 'KRW') == '50000 KRW'
-
-
-def test_the_charge_never_puts_a_dollar_sign_on_another_currency():
-    """"$4.99 EUR" gives the reader two contradictory currencies to choose between."""
-    assert format_charge(499, 'eur') == '4.99 EUR'
-    assert '$' not in format_charge(499, 'gbp')
-
-
-def test_the_charge_is_omitted_rather_than_guessed():
-    """No invoice in hand (PayPal, admin resend) must leave the receipt row out entirely."""
-    assert format_charge(None, 'usd') is None
-    assert format_charge('oops', 'usd') is None
 
 
 def test_the_billing_senders_dropped_the_dead_preference_token():

@@ -928,6 +928,9 @@ anytime, LIVE only at rebuild cutover** — prod's `main` build deactivates subs
 id it does not recognise, and webhooks fan out to every registered endpoint. `bootstrap_support_skus`
 refuses live mode without `--live-ok` for exactly this reason.
 
+> **Superseded 2026-12-13.** Do not recreate this cron. `--fix` is gone and the report asks Stripe itself.
+> See [cron-jobs.md](../../guides/cron-jobs.md).
+
 **Cron: the weekly subscription-audit pair must exist after cutover.** Created on prod 2026-08-21
 (PR #58): `djstripe_sync_models Subscription` then `audit_subscription_status --fix`, in that order
 (the audit reads only djstripe's local mirror; a stale mirror is how a paying subscriber reads as
@@ -1412,7 +1415,7 @@ adoption that makes no billing change. Full reasoning in the `migrate_legacy_tie
 - [ ] **Expect `past_due` / `canceled` / cancelling members under `errors` or `skipped`, not
       migrated.** They are deliberately left alone. A `[NO SUB]` line means no subscription exists
       under that customer at all, most likely the duplicate-customer case: run
-      `audit_subscription_status --fix` to repoint, then re-run this command.
+      `audit_subscription_status` to confirm it, correct their customer id, then re-run this command.
 - [ ] **Verify by re-running `python manage.py migrate_legacy_tiers`** (no flags). It should report
       no legacy holders. Do NOT use `audit_subscription_status` for this: it branches on
       subscription STATUS and never compares the tier to the product, so it cannot see a member left
@@ -1834,3 +1837,36 @@ rebuilds in that window keep labels as they are rather than improving them. That
 
 - [ ] **1. `migrate`** (trophies 0360: any series still typed "Franchise" becomes "Series"; challenges 0012: the same in
       saved Optimizer answers). Both are small updates. Nothing else to run: no badge, hold, point or title changes.
+
+## 2026-12-06 - Catalogue deletion guards and the worker drain (branch `feature/catalogue/deletion-guards`)
+
+No migration. The founder holds every step; the full procedure is kept in the private operations notes.
+
+- [ ] **1. Before deploying:** a quiet hour; the `refresh_profiles` cron suspended about 30 minutes ahead; no staff
+      concept actions or manual commands in the window; the staff token monitor (`/monitoring/tokens/`) shows the
+      queues empty and no instance busy. The deploy that ships the drain is still stopped by the old handler, so the
+      old workers should be idle when it lands.
+- [ ] **2. Baseline:** `python manage.py check_catalogue_integrity` from the worker shell (read-only); keep the output.
+- [ ] **3. After deploying:** the worker runs the merge commit; its logs show whether the new worker hit
+      `TokenKeeper already running` while the old one shut down (Render overlaps them; note how long it lasted);
+      `check_catalogue_integrity` again, and nothing new compared with the baseline; re-enable `refresh_profiles`.
+- [ ] **4. Platform setting (any time after):** raise the worker's shutdown delay and set
+      `TOKEN_KEEPER_DRAIN_SECONDS` to match (shutdown delay = drain seconds + at least 10 s). Starting point
+      until job durations are measured from the logs: 120 s and 105 s. Untouched, the defaults (30 s and 20 s) still
+      fit. Check step 3's overlap first: a longer drain lengthens it. See [token-keeper.md](../../architecture/token-keeper.md), Graceful Shutdown.
+
+## 2026-12-13 - Checked concept merges (branch `feature/catalogue/checked-merge`)
+
+No migration and no new environment variable. The founder holds every step.
+
+- [ ] **1. Before deploying:** a quiet hour; `refresh_profiles` suspended about 30 minutes ahead; no staff concept
+      actions or manual commands in the window, because the web service and the workers change over at different
+      moments and the old code does not take the new locks; queues empty on the token monitor. Keep the output of
+      `python manage.py check_catalogue_integrity` as the baseline.
+- [ ] **2. After deploying, sweep still paused:** the web service and both workers run the merge commit, and no old
+      instance is left; both workers are healthy; `check_catalogue_integrity` compared with the baseline line by line
+      (new, changed and disappeared entries all need an explanation).
+- [ ] **3. Then** re-enable `refresh_profiles` and staff concept work, and check that syncs finish.
+- [ ] **4. For the first three days, in the worker and web logs:** `merge committed` is the normal line. Look into
+      `merge attempt refused` (staff must resolve the two concepts it names), `merge attempt failed` (above all with
+      `MergeInvariantError`), `LockOrderError`, `while holding catalogue locks`, `lock error recorded`, and `given up`.

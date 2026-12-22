@@ -189,14 +189,14 @@ class Command(BaseCommand):
             if not EmailPreferenceService.should_send_email(user, 'monthly_recap'):
                 self.stdout.write(
                     self.style.WARNING(
-                        f"  ⊘ {user.email} ({recap.profile.psn_username}) - opted out"
+                        f"  ⊘ user {user.pk} ({recap.profile.psn_username}) - opted out"
                     )
                 )
                 skipped += 1
                 continue
 
             self.stdout.write(
-                f"  • {user.email} ({recap.profile.psn_username})\n"
+                f"  • user {user.pk} ({recap.profile.psn_username})\n"
                 f"    {month_name} {recap.year}: {recap.total_trophies_earned} trophies, "
                 f"{recap.platinums_earned} platinum(s)"
             )
@@ -297,7 +297,7 @@ class Command(BaseCommand):
 
         # Check email preferences - skip if user opted out
         if not EmailPreferenceService.should_send_email(user, 'monthly_recap'):
-            logger.info(f"Skipping recap email for {user.email} - opted out of monthly recaps")
+            logger.info(f"Skipping recap email for user {user.pk} - opted out of monthly recaps")
             EmailService.log_suppressed('monthly_recap', user, subject, 'management_command')
             return False
 

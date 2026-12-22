@@ -255,6 +255,48 @@ def test_a_pack_a_badge_stage_counts_cannot_be_removed():
     assert _groups(game)[5] == 'pp001'
 
 
+def test_a_pack_with_a_written_roadmap_cannot_be_removed():
+    # Reverses the 2026-11 call to let a roadmap cascade (D1, founder decision D-g3): staff writing is content.
+    from trophies.models import Roadmap
+
+    game, _ = _bioshock()
+    _split(game)
+    Roadmap.objects.create(concept=game.concept, concept_trophy_group=_ctg(game), introduction='Start here.')
+
+    with pytest.raises(CuratedGroupError, match='written roadmap'):
+        _split(game, [])
+    assert _groups(game)[5] == 'pp001'
+
+
+def test_an_empty_roadmap_shell_goes_with_its_pack():
+    from trophies.models import Roadmap
+
+    game, _ = _bioshock()
+    _split(game)
+    shell = Roadmap.objects.create(concept=game.concept, concept_trophy_group=_ctg(game))
+
+    _split(game, [])
+
+    assert not ConceptTrophyGroup.objects.filter(concept=game.concept, trophy_group_id='pp001').exists()
+    assert not Roadmap.objects.filter(pk=shell.pk).exists()
+
+
+def test_content_that_arrives_after_the_early_check_still_refuses_the_whole_split(monkeypatch):
+    # The early check reads without locks; the guarded delete recounts under them and its refusal rolls the
+    # split back.
+    from trophies.services import curated_group_service
+
+    game, _ = _bioshock()
+    _split(game)
+    monkeypatch.setattr(curated_group_service, '_refuse_if_in_use', lambda game, group_id: None)
+    UserConceptRatingFactory(concept=game.concept, concept_trophy_group=_ctg(game))
+
+    with pytest.raises(CuratedGroupError, match='gained content'):
+        _split(game, [])
+    assert _groups(game)[5] == 'pp001'
+    assert _ctg(game)
+
+
 def test_undoing_keeps_a_list_with_psns_own_dlc_grouped():
     game, _ = _bioshock()
     TrophyGroupFactory(game=game, trophy_group_id='001', created_at=LONG_AGO)

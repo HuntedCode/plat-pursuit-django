@@ -25,7 +25,7 @@ Key relationships:
 - `concept` FK to `Concept` (nullable, PROTECT: a Concept with Games cannot be deleted)
 
 ### Concept
-The cross-stack unifier. All regional/platform variants of the same game share one Concept. Stores publisher info, release date, genres, media URLs, and a `slug` for URL routing. The `absorb(other)` method is critical: it migrates all related data (comments, ratings, checklists, featured guides, badge references, stages, etc.) from one Concept to another when a game is reassigned. Any new model with a relationship to Concept **must** update `absorb()`.
+The cross-stack unifier. All regional/platform variants of the same game share one Concept. Stores publisher info, release date, genres, media URLs, and a `slug` for URL routing. When its last Game moves away, a Concept is merged into the one the Game went to, with everything hunters and staff put on it. Any new model with a relationship to Concept **must** be classified in `concept_merge.REGISTRY` and, if it moves, get a branch in `Concept.absorb()` ([concept-model.md](concept-model.md)).
 
 Key relationships:
 - `family` FK to `GameFamily` (nullable)
@@ -524,12 +524,13 @@ Key relationships:
   the legacy model. The site's word "game" is the Concept; a `Game` is one trophy list. Keyed on
   `Game`, a backlog held Elden Ring twice, once per platform stack.
 
-Because entries point at `Concept`, **`Concept.absorb()` carries a `GameListItem` branch** — see the
-`absorb()` contract in CLAUDE.md for the dedup rule and why it cannot be a bare `.update()`.
+Because entries point at `Concept`, a concept merge moves them. A list holding both concepts loses the duplicate
+only when nothing a hunter wrote or ordered is lost with it, and otherwise the merge is refused (the collision rules
+in [concept-model.md](concept-model.md)).
 
 `position` is **dense** and that is load-bearing beyond ordering: `gamelists.services.covers`
 composes the browse tile's cover mosaic with `position__lt=4`, so a gap renders a three-cover mosaic
-on a four-game list. The service re-compacts on removal and `absorb()` repairs after a merge.
+on a four-game list. The service re-compacts on removal, and a merge closes the gap it makes.
 
 ### gamelists.GameListSection
 
@@ -575,7 +576,7 @@ Logs PSN API calls for token monitoring: endpoint, status code, response time, r
 ## User & Account Models (users app)
 
 ### CustomUser
-Extends Django's AbstractUser with email-based authentication. Key fields: `stripe_customer_id`, `paypal_subscription_id`, `subscription_provider` (stripe/paypal), `premium_tier`, `user_timezone`, `email_preferences` (JSON), `play_celebrations` (auto-play celebration moments, default on; see [moments.md](../features/moments.md)). (`default_region` was deleted 2026-08: zero consumers.) The `is_premium()` method checks subscription status against both Stripe and PayPal.
+Extends Django's AbstractUser with email-based authentication. Key fields: `stripe_customer_id`, `paypal_subscription_id`, `subscription_provider` (stripe/paypal), `premium_tier`, `stripe_access_until` and `paypal_cancel_at` (the end of the paid time, once the provider has stopped collecting), `user_timezone`, `email_preferences` (JSON), `play_celebrations` (auto-play celebration moments, default on; see [moments.md](../features/moments.md)). (`default_region` was deleted 2026-08: zero consumers.) The `is_premium()` method checks subscription status against both Stripe and PayPal.
 
 It still carries AbstractUser's unique `username` column, though nothing signs in with it. Leaving it empty works once, then the next empty one breaks the unique constraint. So `CustomUser.save()` fills an empty one through allauth's `populate_username` (the same call signup makes), which covers signup, the admin's "Add user" form, `UserManager.create_user` (and so `manage.py createsuperuser`), and the shell. An older row saved with an empty one is filled the next time it saves (a sign-in's `last_login` write is enough: the fill adds `username` to `update_fields`). `UserFactory` sets its own via a sequence.
 
@@ -590,6 +591,18 @@ Tracks individual subscription periods for loyalty milestone calculations. A new
 
 Key relationships:
 - `user` FK to `CustomUser`
+
+### MembershipEnding
+One row per ended membership: provider, subscription, tier, the date it was paid for until, the evidence, and whether the farewell email went out. Unique on provider, subscription and paid-through date. See [When a Membership Ends](payment-webhooks.md#when-a-membership-ends).
+
+Key relationships:
+- `user` FK to `CustomUser` (nullable, SET_NULL: the record outlives the account)
+
+### PaymentEvent
+One row per webhook event from Stripe or PayPal, and whether our work for it was finished. It is the duplicate check and the list of what still needs attention. It holds no payload, email or amount. See [Payment & Webhooks](payment-webhooks.md#how-an-event-is-processed).
+
+Key relationships:
+- `user` FK to `CustomUser` (nullable, SET_NULL: the record outlives the account)
 
 ---
 
@@ -675,6 +688,7 @@ The diagram below shows the major entities and their primary connections. FK arr
 CustomUser
   |-- 1:1 --> Profile
   |-- 1:N --> SubscriptionPeriod
+  |-- 1:N --> MembershipEnding
   |-- 1:N --> Notification (as recipient)
   |-- 1:N --> EmailLog
   |-- 1:N --> Donation
@@ -784,13 +798,13 @@ Notification
 - **Concept as unifier**: Regional/platform stacks are separate Game rows, but all user-facing content (comments, ratings, reviews, checklists) is attached to the shared Concept.
 - **Stage-Badge linkage**: Stages connect to a series by a bare `series_slug` string rather than a direct FK, which is what lets one stage list back several `GroupBadge` editions and lets `StageAdmin` duplicate a stage set onto a new slug. (The tier-era `Stage.required_tiers` filter that this bullet used to describe was dropped in migration `0340`; the current engine routes stages by PLATFORM, not by tier.)
 - **JSON flexibility**: Fields like `defined_trophies`, `earned_trophies`, `title_platform`, `region`, `title_ids`, `metadata`, and recap data use JSONField for schema-flexible storage.
-- **Concept.absorb()**: The critical migration method that must be updated whenever a new model references Concept. See CLAUDE.md for the full list of currently handled relationships.
+- **Concept merges**: every relationship into Concept or ConceptTrophyGroup is classified in `concept_merge.REGISTRY`, which is the full list. See [concept-model.md](concept-model.md).
 
 ---
 
 ## Related Docs
 
-- `CLAUDE.md`: Project instructions including the Concept.absorb() contract, responsive design standards, and quality workflow
+- `CLAUDE.md`: Project instructions including the rule for new relationships to Concept, responsive design standards, and quality workflow
 - `docs/architecture/igdb-integration.md`: IGDB-layer models (Company, ConceptCompany, Franchise, ConceptFranchise, IGDBMatch) are documented there rather than here, since they're a supplementary enrichment layer on top of the core PSN-sourced model chain
 - `docs/features/review-hub.md`: Community reviews and ratings hub design (formerly `community-hub.md`; renamed because the new `community-hub.md` describes the site-wide Community Hub destination)
 - `docs/features/franchise-system.md`: Franchise and collection browse + detail pages

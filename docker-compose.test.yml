@@ -12,7 +12,10 @@ services:
     # Disposable Postgres for tests. Data lives in tmpfs (RAM): fast and wiped on
     # stop. Django creates/drops test_<dbname> inside it. settings_test defaults
     # to localhost:5544 with these credentials.
-    image: postgres:15
+    # 18 matches production and CI. From 18 the image keeps its data under /var/lib/postgresql/18/docker,
+    # so the tmpfs is mounted on the parent: a mount on the old /var/lib/postgresql/data would leave the data
+    # on the container's disk instead of in RAM.
+    image: postgres:18
     environment:
       POSTGRES_DB: plat_pursuit_dev
       POSTGRES_USER: plat_user
@@ -20,4 +23,4 @@ services:
     ports:
       - "5544:5432"
     tmpfs:
-      - /var/lib/postgresql/data
+      - /var/lib/postgresql

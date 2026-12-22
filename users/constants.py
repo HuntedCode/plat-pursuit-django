@@ -356,9 +356,8 @@ for _mode_plans in PAYPAL_LADDER_PLANS.values():
 # price, and the plan is simply read as Backer from here on.
 #
 # THIS MAP IS A DRIFT GUARD and that is the whole reason it exists. Nothing in the PayPal path
-# re-derives a tier on its own: PAYMENT.SALE.COMPLETED only sends an email, and the audit command's
-# PayPal arm checks presence and expiry but never the plan. The one exception is
-# BILLING.SUBSCRIPTION.ACTIVATED, which fires on re-activation after a suspension and would
+# re-derives a tier on an ordinary renewal. When a membership starts or comes back it does
+# (BILLING.SUBSCRIPTION.ACTIVATED, or a payment after it had stopped), and that would
 # otherwise hand these users their legacy slug back.
 #
 # The INTERVAL rides along because `describe_billing` needs it: after adoption the slug is `backer`,
@@ -384,6 +383,20 @@ LEGACY_PLAN_ADOPTION = {
 # ORDER MATTERS: this deliberately OVERRIDES the PAYPAL_PLANS-derived entries written by the loops
 # above, so those two ids no longer round-trip PAYPAL_PLANS. That override IS the drift guard.
 PAYPAL_PLAN_TO_TIER.update({_pid: _slug for _pid, (_slug, _iv) in LEGACY_PLAN_ADOPTION.items()})
+
+# PayPal plan ID -> how long one payment lasts ('month' | 'year'). The tier cannot answer this, because the
+# two intervals share a slug. The legacy `supporter` plan was only ever sold monthly.
+PAYPAL_PLAN_CYCLE = {
+    _pid: 'year' if _interval == 'yearly' else 'month'
+    for _mode_plans in PAYPAL_LADDER_PLANS.values()
+    for _intervals in _mode_plans.values()
+    for _interval, _pid in _intervals.items() if _pid
+}
+PAYPAL_PLAN_CYCLE.update({
+    _pid: 'year' if _tier == 'premium_yearly' else 'month'
+    for _mode_plans in PAYPAL_PLANS.values()
+    for _tier, _pid in _mode_plans.items() if _pid
+})
 
 # Our interval key -> the word Stripe and the display layer use.
 # `bootstrap_support_skus.INTERVALS` is the fuller table that adds PayPal's spelling.

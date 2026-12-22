@@ -16,6 +16,7 @@ import pytest
 
 from tests.factories import ConceptFactory, GameFactory, ProfileFactory, ProfileGameFactory
 from trophies.models import Concept, Game
+from trophies.services.checked_merge import MergeInvariantError
 from trophies.services.concept_anchor_service import (
     PLACED_ANCHORED,
     PLACED_ELSEWHERE,
@@ -318,21 +319,26 @@ def test_sync_complete_still_reconciles_orphans():
 
 def test_deleting_a_concept_that_still_has_games_raises():
     # Under SET_NULL this silently orphaned the Games (an admin delete skipped absorb() entirely).
+    # The database layer under the catalogue delete guard: even a delete the guard allows cannot take a game.
     from django.db.models import ProtectedError
+
+    from trophies.catalogue_guard import deletion_allowed
 
     concept = ConceptFactory()
     game = GameFactory(concept=concept)
 
-    with pytest.raises(ProtectedError):
+    with pytest.raises(ProtectedError), deletion_allowed(Concept, [concept.pk]):
         concept.delete()
     game.refresh_from_db()
     assert game.concept == concept
 
 
 def test_an_empty_concept_still_deletes():
+    from trophies.services.concept_merge import guarded_delete
+
     concept = ConceptFactory()
 
-    concept.delete()
+    guarded_delete(concept)
 
     assert not Concept.objects.filter(pk=concept.pk).exists()
 
@@ -360,26 +366,21 @@ def test_token_keeper_has_no_inline_anchor_or_stub_copies():
     assert len(_calls(tree, 'place_concept_less_game')) >= 2
 
 
-def test_merge_in_keeps_a_concept_that_gained_a_game_instead_of_raising(monkeypatch):
-    # The race PROTECT turns loud: a Game attaches between the caller's empty-check and the delete.
-    # absorb() has already run and cannot roll back, so the concept is kept (it is not orphaned) and
-    # the sync that triggered the merge carries on instead of failing after its own save.
+def test_a_game_on_the_doomed_concept_at_the_end_of_a_merge_undoes_the_merge(monkeypatch):
+    # The merge's lock keeps a Game from attaching while it runs, so this cannot happen by a race.
+    # If some future step attached one anyway, the check before the delete must catch it.
     survivor, doomed = ConceptFactory(), ConceptFactory()
     late = GameFactory(concept=None)
     real_absorb = Concept.absorb
 
-    def absorb_then_race(self, other):
+    def absorb_then_attach(self, other):
         real_absorb(self, other)
         Game.objects.filter(pk=late.pk).update(concept=other)
 
-    monkeypatch.setattr(Concept, 'absorb', absorb_then_race)
+    monkeypatch.setattr(Concept, 'absorb', absorb_then_attach)
 
-    assert survivor.merge_in(doomed) is False
+    with pytest.raises(MergeInvariantError, match='trophies.Game.concept'):
+        survivor.merge_in(doomed, source='command')
     assert Concept.objects.filter(pk=doomed.pk).exists()
-
-
-def test_merge_in_deletes_an_empty_concept():
-    survivor, doomed = ConceptFactory(), ConceptFactory()
-
-    assert survivor.merge_in(doomed) is True
-    assert not Concept.objects.filter(pk=doomed.pk).exists()
+    late.refresh_from_db()
+    assert late.concept_id is None

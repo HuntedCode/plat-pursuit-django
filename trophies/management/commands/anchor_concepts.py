@@ -1,21 +1,29 @@
 """Migrate Concepts to IGDB-anchored identity.
 
-Each batch processes one GameFamily (its Concepts and their Games) inside a
-single transaction. Per Game we run `IGDBService.match_game` to get its
-canonical IGDB id, group by that id, and then for each group either:
+Each batch is one GameFamily (its Concepts and their Games), or one Concept
+without a family. All its IGDB work comes first, without locks. Then its moves,
+merges and reviews are saved in one transaction, all or none
+(`checked_merge.apply_plan`). A batch that fails is reported and left as it was,
+the run goes on, and the command exits with an error at the end.
 
-  - auto-move the Games to a Concept whose `concept_id = str(canonical_id)`
-    (creating the target if needed, refreshing its IGDBMatch against the
-    canonical so media is captured), or
+Per Game we run `IGDBService.match_game` to get its IGDB id (the specific
+version, "raw") and its family's canonical id, group by raw id, and then for
+each group either:
+
+  - auto-move the Games to the Concept standing for that version, created at
+    `concept_id = str(raw_igdb_id)` if there is none (`find_target`), with its
+    IGDBMatch refreshed so media is captured, or
   - flag the Game with a `ConceptJoinReview` entry when the trophy-metric
     fingerprint diverges from the target's existing Games, the identity
     cross-check trips a soft signal, or a concept_id collision is detected
-    (an existing Concept owns `str(canonical_id)` but isn't IGDB-resolved
-    to the same canonical).
+    (a Concept of another family owns `str(raw_igdb_id)`).
 
-Source Concepts emptied by all-Games-moved-out get auto-deleted via the
-existing `Game.add_concept` -> `Concept.absorb` cascade. Source Concepts
-left with NO_MATCH-only Games stay in place (no timestamp) and get
+A Concept can be both a target and a source in one batch. Games that arrived on
+it earlier in the batch are then judged again with its own, so the Games of one
+version all end up on one Concept.
+
+Source Concepts emptied by all-Games-moved-out are merged into the Concept
+their last Game went to. Source Concepts left with NO_MATCH-only Games stay in place (no timestamp) and get
 re-evaluated on a future run when IGDB enrichment may have improved.
 
 If a source Concept's Games split across multiple canonical IGDB ids, the
@@ -35,27 +43,27 @@ Note: there's no concept_id collision pre-flight pass. PSN concept_ids that
 happen to be bare integers exist throughout the DB and are typically far
 larger than any IGDB game id, so a "look for bare-integer concept_ids" scan
 would refuse to start on legitimate state. The mid-batch collision check
-inside `_get_or_create_target_concept` is the actual safety net: when the
-migration tries to create a target Concept at `str(canonical_id)` and finds
-an existing Concept already owning that PK, it verifies the existing one's
-IGDBMatch canonical-resolves to the same id. If not, the Game is flagged
-with `concept_id_collision` and the batch moves on.
+inside `find_target` is the actual safety net: when a Concept already owns
+`str(raw_igdb_id)`, it verifies that one's IGDBMatch resolves to the same
+canonical id. If not, the Game is flagged with `concept_id_collision` and the
+batch moves on.
 """
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from django.core.management.base import BaseCommand, CommandError
-from django.db import transaction
 from django.utils import timezone
 
 from trophies.models import (
-    Concept, ConceptJoinReview, GameFamily,
+    Concept, ConceptJoinReview, GameFamily, IGDBMatch,
 )
+from trophies.services.checked_merge import Plan, apply_plan
 from trophies.services.concept_anchor_service import (
-    allocate_sibling_concept_id, build_family_raw_igdb_map,
-    compare_trophy_metrics, identity_cross_check, trophy_fingerprint,
+    TargetCollision, TargetPreparer, compare_trophy_metrics, find_target, identity_cross_check, stamp_anchored,
+    trophy_fingerprint,
 )
 from trophies.services.igdb_service import IGDBService
+from trophies.util_modules.db_errors import drop_broken_connection
 
 
 class Command(BaseCommand):
@@ -123,17 +131,8 @@ class Command(BaseCommand):
         if self.verbosity >= 3:
             IGDBService._debug_scoring = True
 
-        # Counters
-        self.batches_processed = 0
-        self.concepts_processed = 0
-        self.concepts_anchored = 0
-        self.concepts_deferred_no_match = 0
-        self.concepts_deferred_split = 0
-        self.concepts_deferred_collision = 0
-        self.games_moved = 0
-        self.games_flagged_for_review = 0
-        self.targets_created = 0
-        self.targets_reused = 0
+        self.totals = Counter()
+        self.failed = 0
         self.start_time = time.time()
 
         if options['concept'] is not None:
@@ -154,17 +153,21 @@ class Command(BaseCommand):
                 self._process_orphans(limit=None)
 
         self._print_summary()
+        if self.failed:
+            raise CommandError(f'{self.failed} batch(es) failed and were left as they were. See above, then run again.')
 
     # ------------------------------------------------------------------
     # Top-level iteration
     # ------------------------------------------------------------------
 
     def _process_families(self, families_qs, limit):
+        # Keys first: a failed batch may cost the connection, and an open cursor with it.
         count = 0
-        for family in families_qs.iterator(chunk_size=50):
+        for pk in list(families_qs.values_list('pk', flat=True)):
             if limit is not None and count >= limit:
                 break
-            if self._family_is_done(family):
+            family = GameFamily.objects.filter(pk=pk).first()
+            if family is None or self._family_is_done(family):
                 continue
             self._process_family_batch(family)
             count += 1
@@ -179,24 +182,16 @@ class Command(BaseCommand):
             f'\n=== Family #{family.pk} "{family.canonical_name}" '
             f'(igdb_id={family.igdb_id}) ==='
         ))
-        if self.dry_run:
-            self._run_batch_logic(family.concepts.filter(
-                anchor_migration_completed_at__isnull=True
-            ))
-        else:
-            with transaction.atomic():
-                self._run_batch_logic(family.concepts.filter(
-                    anchor_migration_completed_at__isnull=True
-                ))
-        self.batches_processed += 1
+        # Busiest Concepts first: their Games are the reference the others are compared with.
+        concepts = list(family.concepts.filter(anchor_migration_completed_at__isnull=True))
+        concepts.sort(key=lambda c: -c.games.count())
+        self._run_batch(concepts)
 
     def _process_single_concept(self, concept_id):
         """Run the per-game matcher on every Game in one Concept.
 
-        Mirrors `_process_family_batch`'s transaction wrapping so the
-        Concept's games either all migrate or none do, but skips the
-        family-level batching machinery (we already know which Concept
-        we're processing).
+        One batch, like a family: the Concept's Games either all migrate or
+        none do.
 
         Resolves the input by `concept_id` (string), not by pk — that's
         what staff see in admin output and verbose traces.
@@ -216,12 +211,7 @@ class Command(BaseCommand):
             f'\n=== Concept {concept.concept_id!r} '
             f'"{concept.unified_title}" ({family_label}) ==='
         ))
-        if self.dry_run:
-            self._process_concept(concept)
-        else:
-            with transaction.atomic():
-                self._process_concept(concept)
-        self.batches_processed += 1
+        self._run_batch([concept])
 
     def _exclude_all_shovelware_families(self, families_qs):
         """Restrict a GameFamily queryset to families with at least one Game
@@ -256,23 +246,65 @@ class Command(BaseCommand):
             f'\n=== Orphan Concepts (no Family) ==='
         ))
         count = 0
-        for source_concept in qs.iterator(chunk_size=50):
+        for pk in list(qs.values_list('pk', flat=True)):
             if limit is not None and count >= limit:
                 break
-            if self.dry_run:
-                self._process_concept(source_concept)
-            else:
-                with transaction.atomic():
-                    self._process_concept(source_concept)
+            source_concept = Concept.objects.filter(pk=pk).first()
+            if source_concept is None:
+                continue    # merged into another Concept since the list was read
+            self._run_batch([source_concept])
             count += 1
 
-    def _run_batch_logic(self, concepts_qs):
-        # Order by game count descending so the busiest Concepts process first
-        # (their movement cascades resolve more in fewer iterations).
-        concepts = list(concepts_qs)
-        concepts.sort(key=lambda c: -c.games.count())
-        for source_concept in concepts:
-            self._process_concept(source_concept)
+    # ------------------------------------------------------------------
+    # One batch: match, plan, apply, report
+    # ------------------------------------------------------------------
+
+    def _run_batch(self, concepts):
+        try:
+            matched = [(concept, self._match_games(concept)) for concept in concepts]
+            preparer = TargetPreparer()
+            if self.dry_run:
+                plan = self._make_plan(matched, preparer)
+            else:
+                plan = apply_plan(
+                    lambda: self._make_plan(matched, preparer), source='command', record=self._record,
+                )
+        except Exception as exc:
+            self.failed += 1
+            names = ', '.join(repr(concept.concept_id) for concept in concepts)
+            self.stderr.write(self.style.ERROR(f'  {names}: failed, nothing moved: {exc}'))
+            drop_broken_connection()
+            return
+        # Only now: a plan that went stale and was made again must not be counted or shown twice.
+        self.totals.update(plan.details['counts'])
+        self.totals['batches_processed'] += 1
+        for line in plan.details['lines']:
+            self.stdout.write(line)
+
+    def _make_plan(self, matched, preparer):
+        plan = Plan()
+        plan.details = {'counts': Counter(), 'lines': [], 'empty': [], 'reviews': [], 'moved': set(), 'targets': {},
+                        'settled': {}}
+        by_game = {p['game'].pk: p for _, proposals in matched for p in proposals}
+        for source_concept, _ in matched:
+            self._plan_concept(plan, preparer, source_concept, by_game)
+        counts, created = plan.details['counts'], list(plan.details['targets'].values())
+        counts.update(targets_created=sum(created), targets_reused=len(created) - sum(created),
+                      games_moved=len(plan.details['moved']))
+        return plan
+
+    def _record(self, plan):
+        settled = {concept.pk: concept for _, concept in plan.moves.values()}
+        for concept in [*settled.values(), *plan.details['empty']]:
+            stamp_anchored(concept)
+        for review in plan.details['reviews']:
+            # Its target may have been merged away by this same batch: the review follows the games that were there,
+            # unless they belong to another version. Then it names none, and approving finds or creates the right one.
+            target = review['target'] and plan.final(review['target'])
+            if target != review['target'] and not IGDBMatch.objects.filter(
+                    concept=target, igdb_id=review['proposal']['match']['raw_igdb_id']).exists():
+                target = None
+            self._write_review(review['proposal'], target, review['flags'])
 
     # ------------------------------------------------------------------
     # Per-Concept logic
@@ -287,40 +319,23 @@ class Command(BaseCommand):
         if self.verbosity >= level:
             self.stdout.write(message)
 
-    def _process_concept(self, source_concept):
-        self.concepts_processed += 1
+    def _match_games(self, source_concept):
+        """Ask IGDB about every Game of the Concept. No lock is held and nothing is decided yet.
 
+        Strictly per Game: the Concept's existing IGDBMatch is NOT an input, it was the old
+        PSN-concept-as-a-unit model.
+        """
         # Mark the source Concept as touched by the migration, regardless of
         # outcome. Used by the admin's "Attempted but not anchored" filter to
         # distinguish concepts the migration actually tried (and deferred for
         # NO_MATCH / SPLIT / COLLISION / fingerprint-mismatch reasons) from
-        # ones it hasn't reached yet. `Concept.objects.filter().update()` is
-        # safe even if the source gets absorbed/deleted later in this call.
+        # ones it hasn't reached yet.
         if not self.dry_run:
             Concept.objects.filter(pk=source_concept.pk).update(
                 anchor_migration_last_attempt_at=timezone.now()
             )
-
-        games = list(source_concept.games.all())
-        n_games = len(games)
-        if not games:
-            self.stdout.write(
-                f'  {source_concept.concept_id!r}: empty — marking done'
-            )
-            if not self.dry_run:
-                source_concept.anchor_migration_completed_at = timezone.now()
-                source_concept.save(update_fields=['anchor_migration_completed_at'])
-            return
-
-        ctx = f'{source_concept.concept_id!r} ({n_games} game(s))'
-
-        # Match every Game in the source concept. Decisions are strictly
-        # per-game — the source concept's existing IGDBMatch is NOT used as
-        # an input; it was the old PSN-concept-as-a-unit model. Each game
-        # determines its own destination concept based solely on its own
-        # IGDB match.
         proposals = []
-        for game in games:
+        for game in source_concept.games.order_by('pk'):
             match_result = self._safe_match_game(game)
             if match_result:
                 cross = identity_cross_check(
@@ -338,7 +353,7 @@ class Command(BaseCommand):
                     f'(canonical={match_result["canonical_igdb_id"]}, '
                     f'conf={match_result["confidence"]:.2f})'
                 )
-                if cross and cross.get('flag_reasons'):
+                if cross['flag_reasons']:
                     self._vlog(
                         f'      cross-check flags: {", ".join(cross["flag_reasons"])}'
                     )
@@ -353,383 +368,190 @@ class Command(BaseCommand):
                     f'    pk={game.pk} "{game.title_name}" '
                     f'(trophy_group="{trophy_group_title}") -> NO_MATCH'
                 )
-            proposals.append({
-                'game': game,
-                'match': match_result,
-                'cross_check': cross,
-            })
+            proposals.append({'game': game, 'match': match_result, 'cross_check': cross})
+        return proposals
+
+    def _plan_concept(self, plan, preparer, source_concept, by_game):
+        """Decide where each of this Concept's Games goes, and write it on `plan`.
+
+        "Its Games" are those on it now, as the plan so far leaves it: its own, less any that left since they were
+        matched, plus any an earlier Concept of the batch sent here. A Game that joined meanwhile and nobody asked
+        IGDB about stays, and the Concept with it. `by_game`: game pk -> its proposal, for the whole batch.
+        """
+        counts, lines = plan.details['counts'], plan.details['lines']
+        counts['concepts_processed'] += 1
+        here = {game.pk: game for game in plan.games_of(source_concept)}
+        if not here:
+            lines.append(f'  {source_concept.concept_id!r}: empty, marking done')
+            plan.details['empty'].append(source_concept)
+            return
+        proposals = [{**by_game[pk], 'game': game} for pk, game in here.items() if pk in by_game]
+        ctx = f'{source_concept.concept_id!r} ({len(proposals)} game(s))'
 
         # Group proposals by canonical_igdb_id (None == NO_MATCH).
-        by_canonical = defaultdict(list)
+        matched_groups = defaultdict(list)
         for p in proposals:
-            cid = p['match']['canonical_igdb_id'] if p['match'] else None
-            by_canonical[cid].append(p)
-
-        matched_groups = {k: v for k, v in by_canonical.items() if k is not None}
+            if p['match']:
+                matched_groups[p['match']['canonical_igdb_id']].append(p)
 
         # Case 1: source's Games split across multiple canonical ids → review.
         if len(matched_groups) > 1:
-            self.stdout.write(
+            lines.append(
                 f'  {ctx}: SPLIT across {len(matched_groups)} canonical ids '
                 f'— escalating to review'
             )
+            extra = ['region_split_suspected_japan'] if self._looks_like_japan_split(matched_groups) else []
             for p in proposals:
                 if p['match']:
-                    extra = (
-                        ['region_split_suspected_japan']
-                        if self._looks_like_japan_split(matched_groups) else []
-                    )
-                    is_new = self._create_review_entry(
-                        p, target=None, extra_flags=extra,
-                    )
-                    flags = list(p['cross_check']['flag_reasons']) if p['cross_check'] else []
-                    flags.extend(f for f in extra if f not in flags)
-                    self._log_per_game_review(p, is_new, flags)
-            self.concepts_deferred_split += 1
+                    self._plan_review(plan, p, target=None, extra_flags=extra)
+            counts['concepts_deferred_split'] += 1
             return
 
         # Case 2: no Game matched IGDB at all → leave source as-is.
         if not matched_groups:
-            self.stdout.write(f'  {ctx}: NO_MATCH for all games — deferred')
-            self.concepts_deferred_no_match += 1
+            lines.append(f'  {ctx}: NO_MATCH for all games, deferred')
+            counts['concepts_deferred_no_match'] += 1
             return
 
         # Case 3: single canonical family. Subdivide by raw_igdb_id (specific
         # IGDB version) so each version gets its own Concept with version-
-        # specific metadata (cover, summary, companies, screenshots, etc.).
+        # specific metadata. A single source Concept can rarely contain Games
+        # from multiple versions (e.g., PSN merged PS3 original + Remastered
+        # into one concept_id).
         canonical_id, group = next(iter(matched_groups.items()))
-
-        # Subdivide by raw_igdb_id within the canonical family. A single
-        # source Concept can rarely contain Games from multiple versions
-        # (e.g., PSN merged PS3 original + Remastered into one concept_id) —
-        # each raw subgroup gets its own destination Concept.
         by_raw = defaultdict(list)
         for p in group:
-            raw_id = p['match']['raw_igdb_id']
-            by_raw[raw_id].append(p)
+            by_raw[p['match']['raw_igdb_id']].append(p)
 
-        raw_map = build_family_raw_igdb_map(
-            canonical_id, exclude_concept_pk=source_concept.pk,
-        )
-
-        anchored_a_game = False
-        moved_count = 0
-        moves_by_destination = defaultdict(int)
-        new_review_count = 0
-        preserved_review_count = 0
-        per_game_lines = []
-        any_collision = False
-        target_concept_id = None  # for summary line
-        target_name = ''  # for summary line (IGDB name of the destination)
-
+        summary_at = len(lines)     # the summary goes above the per-Game lines
+        moved = Counter()           # destination -> Games
+        reviews = Counter()
+        collision = False
+        destination = ''
         for raw_igdb_id, subgroup in by_raw.items():
             raw_data = subgroup[0]['match']['igdb_data']
-            target, collision = self._get_or_create_target_for_raw(
-                raw_igdb_id, canonical_id, raw_data, raw_map,
-            )
-
-            if collision:
-                any_collision = True
-                self.stdout.write(self.style.WARNING(
+            try:
+                target = self._target_for(plan, preparer, raw_igdb_id, canonical_id, raw_data, source_concept)
+            except TargetCollision as exc:
+                collision = True
+                lines.append(self.style.WARNING(
                     f'  {ctx}: COLLISION on concept_id slot for raw IGDB '
                     f'{raw_igdb_id} — escalating to review'
                 ))
                 for p in subgroup:
-                    is_new = self._create_review_entry(
-                        p, target=target,
-                        extra_flags=['concept_id_collision'],
-                    )
-                    flags = list(p['cross_check']['flag_reasons']) if p['cross_check'] else []
-                    flags.append('concept_id_collision')
-                    self._log_per_game_review(p, is_new, flags)
+                    self._plan_review(plan, p, target=exc.concept, extra_flags=['concept_id_collision'])
                 continue
 
-            # Refresh target's IGDBMatch with the RAW data so this Concept
-            # represents the SPECIFIC IGDB version it anchors (not canonical).
-            if target is not None:
-                self._refresh_target_match(target, raw_data)
-                if raw_igdb_id not in raw_map:
-                    raw_map[raw_igdb_id] = target  # update for downstream lookups
+            # None: a dry run that would have created it.
+            name = (target.unified_title if target else '') or raw_data.get('name', '')
+            destination = f'{target.concept_id if target else str(raw_igdb_id)!r}' + (f' "{name}"' if name else '')
 
-            # Reference Game = an existing Game in target that isn't part of
-            # this source's subgroup. Used for trophy-fingerprint vetting.
-            existing_target_games = (
-                list(target.games.exclude(pk__in=[p['game'].pk for p in subgroup]))
-                if target and target.pk
-                else []
-            )
-            reference_game = existing_target_games[0] if existing_target_games else None
-            subgroup_anchored_a_game = False
-
+            # Reference Game = a Game in target that isn't part of this
+            # source's subgroup. Used for trophy-fingerprint vetting.
+            own = {p['game'].pk for p in subgroup}
+            reference = next((g for g in plan.games_of(target) if g.pk not in own), None) if target else None
             for p in subgroup:
                 game = p['game']
-                cross_flags = list(p['cross_check']['flag_reasons']) if p['cross_check'] else []
-                game_fp = trophy_fingerprint(game)
+                fingerprint_flags = compare_trophy_metrics(game, reference)['flag_reasons'] if reference else []
+                if p['cross_check']['flag_reasons'] or fingerprint_flags:
+                    is_new = self._plan_review(plan, p, target=target, extra_flags=fingerprint_flags)
+                    reviews['new' if is_new else 'preserved'] += 1
+                    continue
+                # Whatever its concept_lock: the migration is a deliberate
+                # staff-initiated move, not automated sync.
+                if target is not None:
+                    (plan.redirect if game.pk in plan.moves else plan.move)(game, target)
+                moved[destination] += 1
+                plan.details['moved'].add(game.pk)
+                reference = reference or game
 
-                fingerprint_flags = []
-                if reference_game:
-                    metric = compare_trophy_metrics(game, reference_game)
-                    fingerprint_flags = metric['flag_reasons']
+        if collision:
+            counts['concepts_deferred_collision'] += 1
+        elif moved:
+            counts['concepts_anchored'] += 1
 
-                flag_reasons = cross_flags + [
-                    fr for fr in fingerprint_flags if fr not in cross_flags
-                ]
+        parts = []
+        if moved:
+            breakdown = ', '.join(f'{where} ({n})' for where, n in sorted(moved.items()))
+            parts.append(f'{sum(moved.values())} moved' + (f' [{breakdown}]' if len(moved) > 1 else ''))
+        if reviews['new']:
+            parts.append(f'{reviews["new"]} new review(s)')
+        if reviews['preserved']:
+            parts.append(f'{reviews["preserved"]} preserved review(s)')
+        summary = ', '.join(parts)
+        if moved:
+            prefix = '[DRY] Would anchor' if self.dry_run else 'Anchored'
+            lines.insert(summary_at, f'  {prefix} {ctx} → {destination}: {summary}')
+        elif reviews:
+            lines.insert(summary_at, f'  {ctx}: no clean anchor; {summary} (target {destination} not anchored)')
 
-                if flag_reasons:
-                    is_new = self._create_review_entry(p, target=target, extra_flags=flag_reasons)
-                    if is_new:
-                        new_review_count += 1
-                        per_game_lines.append(
-                            f'    pk={game.pk}: review created '
-                            f'({", ".join(flag_reasons)})'
-                        )
-                    else:
-                        preserved_review_count += 1
-                        per_game_lines.append(
-                            f'    pk={game.pk}: review preserved (already resolved)'
-                        )
-                else:
-                    if not self.dry_run and target is not None:
-                        # force=True bypasses concept_lock — migration is a
-                        # deliberate staff-initiated move, not automated sync.
-                        game.add_concept(target, force=True)
-                    self.games_moved += 1
-                    moved_count += 1
-                    if target is not None:
-                        moves_by_destination[target.concept_id] += 1
-                    anchored_a_game = True
-                    subgroup_anchored_a_game = True
-                    if reference_game is None:
-                        reference_game = game
+    def _target_for(self, plan, preparer, raw_igdb_id, canonical_id, raw_data, source_concept):
+        """The Concept for this IGDB version, created and refreshed unless this is a dry run (None when a dry run
+        would have created it). Raises `TargetCollision`: a Concept of another family has the slot.
 
-            # Stamp this version's target if any clean Game landed in it.
-            if subgroup_anchored_a_game and target is not None and not self.dry_run:
-                target.anchor_migration_completed_at = timezone.now()
-                target.save(update_fields=['anchor_migration_completed_at'])
-
-            # Record a target_concept_id + name for the summary line. When
-            # multiple versions are anchored from one source, the summary
-            # shows the breakdown in moves_by_destination anyway. The name
-            # falls back to the IGDB raw_data when the target Concept hasn't
-            # been created yet (dry-run mode).
-            if target is not None:
-                target_concept_id = target.concept_id
-                target_name = target.unified_title or (raw_data.get('name', '') if raw_data else '')
-            elif target_concept_id is None:
-                target_concept_id = str(canonical_id)
-                target_name = raw_data.get('name', '') if raw_data else ''
-
-        if any_collision:
-            self.concepts_deferred_collision += 1
-            return
-        if anchored_a_game:
-            self.concepts_anchored += 1
-
-        # Per-Concept summary line, then per-Game detail lines indented under
-        # it. The destination breakdown shows when fingerprint-aware sibling
-        # routing landed Games at non-primary Concepts in the same family.
-        summary_parts = []
-        if moved_count:
-            if len(moves_by_destination) > 1:
-                breakdown = ', '.join(
-                    f'{cid!r} ({n})'
-                    for cid, n in sorted(moves_by_destination.items())
-                )
-                summary_parts.append(f'{moved_count} moved [{breakdown}]')
-            else:
-                summary_parts.append(f'{moved_count} moved')
-        if new_review_count:
-            summary_parts.append(f'{new_review_count} new review(s)')
-        if preserved_review_count:
-            summary_parts.append(f'{preserved_review_count} preserved review(s)')
-        summary = ', '.join(summary_parts) or 'no changes'
-
-        prefix = '[DRY] Would anchor' if self.dry_run else 'Anchored'
-        name_suffix = f' "{target_name}"' if target_name else ''
-        if anchored_a_game:
-            self.stdout.write(
-                f'  {prefix} {ctx} → {target_concept_id!r}{name_suffix}: {summary}'
-            )
-        elif new_review_count or preserved_review_count:
-            self.stdout.write(
-                f'  {ctx}: no clean anchor; {summary} '
-                f'(target {target_concept_id!r}{name_suffix} not anchored)'
-            )
-        for line in per_game_lines:
-            self.stdout.write(line)
-
-    def _log_per_game_review(self, proposal, is_new, flag_reasons):
-        """Emit a one-line per-Game review attribution line.
-
-        Used by the split / collision branches to indent the per-Game work
-        under the Concept summary line. `is_new` is True when a fresh review
-        was created (or would be in dry-run), False when an existing resolved
-        review was preserved.
+        The whole batch uses the Concept the version was last given. Looking it up again would read the catalogue as
+        it was before this plan, and could find a Concept the plan has already emptied. Only that Concept's own turn
+        may look again, when it doesn't have the version's natural id: its Games, arrivals included, then move on.
         """
-        game = proposal['game']
-        if is_new:
-            flag_summary = ', '.join(flag_reasons) or 'no flags'
-            self.stdout.write(
-                f'    pk={game.pk}: review created ({flag_summary})'
-            )
+        settled = plan.details['settled']
+        if raw_igdb_id in settled:
+            target = settled[raw_igdb_id]
+            if target is None or target.pk != source_concept.pk or target.concept_id == str(raw_igdb_id):
+                return target
+        if self.dry_run:
+            target, _ = find_target(raw_igdb_id, canonical_id, exclude_pk=source_concept.pk)
+            created = target is None
         else:
-            self.stdout.write(
-                f'    pk={game.pk}: review preserved (already resolved)'
-            )
-
-        # If NO_MATCH Games remain in source after the moves, source stays
-        # un-timestamped — it'll be re-evaluated when those Games either get
-        # matched or stop being NO_MATCH. If source has no Games left at all,
-        # it was absorbed and deleted by add_concept's cascade.
-
-    # ------------------------------------------------------------------
-    # Target Concept lifecycle
-    # ------------------------------------------------------------------
-
-    def _get_or_create_target_for_raw(self, raw_igdb_id, canonical_id, raw_data, raw_map):
-        """Find or create the per-version Concept for `raw_igdb_id` in the family.
-
-        Returns (target_concept_or_None, collision_bool).
-
-        Concept_id naming: `concept_id = str(raw_igdb_id)` for the natural
-        slot (one Concept per IGDB version). Duplicates only when the same
-        raw needs multiple Concepts (e.g., Our World Is Ended-style: same
-        IGDB game, materially different trophy lists) — those go to
-        `allocate_sibling_concept_id(raw_igdb_id)` returning
-        `str(raw)-N` slots.
-
-        Reuses existing Concept from `raw_map` when one anchors this raw.
-        Detects collisions when the slot is owned by a Concept in a
-        DIFFERENT canonical family — staff resolves manually.
-
-        Returns target=None when dry-running a create.
-        """
-        # Existing per-version Concept anchors this raw_igdb_id?
-        if raw_igdb_id in raw_map:
-            self.targets_reused += 1
-            return (raw_map[raw_igdb_id], False)
-
-        # Natural slot for this version: concept_id directly = raw IGDB id.
-        target_concept_id = str(raw_igdb_id)
-
-        existing = Concept.objects.filter(concept_id=target_concept_id).first()
-        if existing:
-            existing_match = getattr(existing, 'igdb_match', None)
-            if existing_match and existing_match.igdb_id:
-                existing_canonical = IGDBService._resolve_canonical_igdb_id(
-                    existing_match.raw_response or {}, existing_match.igdb_id
-                )
-                if existing_canonical != canonical_id:
-                    # Different family owns this slot — true collision.
-                    return (existing, True)
-                # Same family, but existing's raw doesn't match — would have
-                # been in raw_map otherwise. Possible legacy state. Allocate
-                # a same-raw suffix slot so we don't trample.
-                if existing_match.igdb_id != raw_igdb_id:
-                    target_concept_id = allocate_sibling_concept_id(raw_igdb_id)
-                else:
-                    self.targets_reused += 1
-                    return (existing, False)
-            else:
-                # No IGDBMatch on existing — safe to reuse the slot.
-                self.targets_reused += 1
-                return (existing, False)
-
-        if self.dry_run:
-            self.targets_created += 1
-            return (None, False)
-
-        target = Concept.objects.create(
-            concept_id=target_concept_id,
-            unified_title=raw_data.get('name', '') if raw_data else '',
-        )
-        self.targets_created += 1
-        return (target, False)
-
-    def _refresh_target_match(self, target, raw_data):
-        """Refresh target's IGDBMatch against this Concept's RAW IGDB data.
-
-        The Concept represents one specific IGDB version. process_match writes
-        IGDBMatch.igdb_id = raw_data['id'] (this version), pulls in
-        version-specific metadata (cover, summary, companies, etc.), and
-        links Concept to its GameFamily via canonical resolution.
-        """
-        if self.dry_run:
-            return None
-        if not raw_data:
-            self.stderr.write(self.style.WARNING(
-                f'    No IGDB data; leaving target Concept '
-                f'{target.concept_id!r} without a refresh'
-            ))
-            return None
-        # confidence=1.0 forces auto_accepted status; method='manual' signals
-        # this match was anchored by the migration.
-        return IGDBService.process_match(target, raw_data, confidence=1.0, method='manual')
+            target = preparer.target(raw_igdb_id, canonical_id, raw_data, exclude_pk=source_concept.pk)
+            plan.expect_match(target, raw_igdb_id)
+            created = target.pk in preparer.created
+        # By version where there is nothing yet. Several Concepts of a batch may share a target, which counts once.
+        plan.details['targets'][target.pk if target else f'version {raw_igdb_id}'] = created
+        settled[raw_igdb_id] = target
+        return target
 
     # ------------------------------------------------------------------
     # Review queue
     # ------------------------------------------------------------------
 
-    def _create_review_entry(self, proposal, target, extra_flags):
+    def _plan_review(self, plan, proposal, target, extra_flags):
+        """Put a Game in the review queue when the plan is applied. Returns False if staff already resolved one.
+
+        Staff decisions stand: a resolved review (approved/rejected/deferred) is never set back to pending.
+        """
         game = proposal['game']
-        match = proposal['match']
-        cross = proposal['cross_check']
-
-        flag_reasons = []
-        if cross:
-            flag_reasons.extend(cross['flag_reasons'])
-        for fr in extra_flags:
-            if fr not in flag_reasons:
-                flag_reasons.append(fr)
-        # Validate against the model's enum so a typo here can't write garbage.
-        flag_reasons = [
-            fr for fr in flag_reasons
-            if fr in ConceptJoinReview.FLAG_REASON_CHOICES
-        ]
-
-        canonical_id = match['canonical_igdb_id'] if match else None
-        raw_igdb_id = match['raw_igdb_id'] if match else None
-        identity_data = cross or {}
-        # Strip flag_reasons from identity_data (already promoted to its own column).
-        identity_data_clean = {
-            k: v for k, v in identity_data.items() if k != 'flag_reasons'
-        }
-        if match:
-            identity_data_clean['match_confidence'] = match['confidence']
-            identity_data_clean['match_method'] = match['match_method']
-            identity_data_clean['raw_igdb_id'] = match['raw_igdb_id']
-            identity_data_clean['trophy_group_title'] = match['trophy_group_title']
-
-        fingerprint = trophy_fingerprint(game)
-
-        # Idempotency: if staff has already resolved a prior review for this
-        # game (status approved/rejected/deferred), preserve their decision —
-        # never clobber a non-pending review back to pending on re-run.
-        # Returns False to signal "preserved an existing resolution" so the
-        # caller can count preserved-vs-new reviews separately. Returns True
-        # when a new pending review was created (or would be in dry-run).
-        existing = ConceptJoinReview.objects.filter(game=game).first()
-        if existing and existing.status != 'pending':
+        flags = list(proposal['cross_check']['flag_reasons'])
+        flags += [flag for flag in extra_flags if flag not in flags]
+        if ConceptJoinReview.objects.filter(game=game).exclude(status='pending').exists():
+            plan.details['lines'].append(f'    pk={game.pk}: review preserved (already resolved)')
             return False
+        plan.details['counts']['games_flagged_for_review'] += 1
+        plan.details['lines'].append(f'    pk={game.pk}: review created ({", ".join(flags) or "no flags"})')
+        plan.details['reviews'].append({'proposal': proposal, 'target': target, 'flags': flags})
+        plan.refer_to(game, target)
+        return True
 
-        self.games_flagged_for_review += 1
-
-        if self.dry_run:
-            return True
-
+    def _write_review(self, proposal, target, flags):
+        game, match = proposal['game'], proposal['match']
+        if ConceptJoinReview.objects.filter(game=game).exclude(status='pending').exists():
+            return
+        # flag_reasons has a column of its own.
+        identity = {k: v for k, v in proposal['cross_check'].items() if k != 'flag_reasons'}
+        identity.update({key: match[key] for key in ('match_method', 'raw_igdb_id', 'trophy_group_title')})
+        identity['match_confidence'] = match['confidence']
         ConceptJoinReview.objects.update_or_create(
             game=game,
             defaults={
-                'proposed_canonical_igdb_id': canonical_id or 0,
-                'proposed_raw_igdb_id': raw_igdb_id,
-                'proposed_concept': target if target and target.pk else None,
-                'flag_reasons': flag_reasons,
-                'trophy_fingerprint': fingerprint,
-                'identity_check_data': identity_data_clean,
+                'proposed_canonical_igdb_id': match['canonical_igdb_id'] or 0,
+                'proposed_raw_igdb_id': match['raw_igdb_id'],
+                'proposed_concept': target,     # None for a split: approving finds or creates the right one
+                # Validated against the model's list so a typo here can't write garbage.
+                'flag_reasons': [flag for flag in flags if flag in ConceptJoinReview.FLAG_REASON_CHOICES],
+                'trophy_fingerprint': trophy_fingerprint(game),
+                'identity_check_data': identity,
                 'status': 'pending',
             },
         )
-        return True
 
     # ------------------------------------------------------------------
     # Helpers
@@ -766,16 +588,16 @@ class Command(BaseCommand):
         self.stdout.write('')
         self.stdout.write(self.style.SUCCESS('=== Migration summary ==='))
         self.stdout.write(f'  Elapsed:                       {elapsed:.1f}s')
-        self.stdout.write(f'  Batches processed:             {self.batches_processed}')
-        self.stdout.write(f'  Concepts processed:            {self.concepts_processed}')
-        self.stdout.write(f'  Concepts anchored (target):    {self.concepts_anchored}')
-        self.stdout.write(f'  Concepts deferred (no match):  {self.concepts_deferred_no_match}')
-        self.stdout.write(f'  Concepts deferred (split):     {self.concepts_deferred_split}')
-        self.stdout.write(f'  Concepts deferred (collision): {self.concepts_deferred_collision}')
-        self.stdout.write(f'  Targets created:               {self.targets_created}')
-        self.stdout.write(f'  Targets reused:                {self.targets_reused}')
-        self.stdout.write(f'  Games moved:                   {self.games_moved}')
-        self.stdout.write(f'  Games flagged for review:      {self.games_flagged_for_review}')
+        self.stdout.write(f'  Batches processed:             {self.totals["batches_processed"]}')
+        self.stdout.write(f'  Concepts processed:            {self.totals["concepts_processed"]}')
+        self.stdout.write(f'  Concepts anchored (target):    {self.totals["concepts_anchored"]}')
+        self.stdout.write(f'  Concepts deferred (no match):  {self.totals["concepts_deferred_no_match"]}')
+        self.stdout.write(f'  Concepts deferred (split):     {self.totals["concepts_deferred_split"]}')
+        self.stdout.write(f'  Concepts deferred (collision): {self.totals["concepts_deferred_collision"]}')
+        self.stdout.write(f'  Targets created:               {self.totals["targets_created"]}')
+        self.stdout.write(f'  Targets reused:                {self.totals["targets_reused"]}')
+        self.stdout.write(f'  Games moved:                   {self.totals["games_moved"]}')
+        self.stdout.write(f'  Games flagged for review:      {self.totals["games_flagged_for_review"]}')
         if self.dry_run:
             self.stdout.write(self.style.WARNING(
                 '\n[DRY RUN] No writes were made. Re-run without --dry-run to apply.'

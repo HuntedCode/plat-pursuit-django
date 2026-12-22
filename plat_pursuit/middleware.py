@@ -4,7 +4,6 @@ import time
 
 from django.contrib.auth.views import redirect_to_login
 from django.http import (
-    HttpResponse,
     HttpResponseForbidden,
     HttpResponsePermanentRedirect,
     HttpResponseRedirect,
@@ -295,8 +294,9 @@ class TimezoneMiddleware:
 # checks the role too, 2026-08-23):
 #   - anonymous visitors are redirected to the login page,
 #   - logged-in non-team accounts get a 403,
-#   - the auth flow (/accounts/), static assets and a /healthz/ probe stay open
-#     so the team can actually sign in and Render's health check passes,
+#   - the auth flow (/accounts/) and static assets stay open so the team can
+#     actually sign in (Render's /healthz/ check never gets here: HealthCheckMiddleware
+#     answers it first),
 #   - every served response is stamped noindex so beta never gets crawled.
 #
 # Entirely inert when IS_BETA is False, so it's a no-op on production.
@@ -312,10 +312,6 @@ class BetaStaffGateMiddleware:
     def __call__(self, request):
         if not getattr(settings, 'IS_BETA', False):
             return self.get_response(request)
-
-        # Answer the health probe directly so Render's check never trips the gate.
-        if request.path == '/healthz/':
-            return HttpResponse('ok')
 
         if not self._is_allowed(request):
             if not request.user.is_authenticated:

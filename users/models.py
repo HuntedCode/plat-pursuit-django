@@ -98,7 +98,16 @@ class CustomUser(AbstractUser):
     paypal_subscription_id = models.CharField(max_length=255, blank=True, null=True, help_text="PayPal Subscription ID for active subscription.")
     subscription_provider = models.CharField(max_length=10, blank=True, null=True, choices=[('stripe', 'Stripe'), ('paypal', 'PayPal')], help_text="Which payment provider manages the current subscription.")
     paypal_cancel_at = models.DateTimeField(blank=True, null=True, help_text="When the PayPal subscription will expire after cancellation.")
+    stripe_access_until = models.DateTimeField(
+        blank=True, null=True,
+        help_text="When access ends, for a Stripe subscription that has stopped with paid time left.")
     premium_tier = models.CharField(max_length=50, blank=True, null=True, choices=PREMIUM_TIER_CHOICES, help_text="User's subscription tier.")
+    gifted_tier = models.CharField(
+        max_length=50, blank=True, null=True, choices=PREMIUM_TIER_CHOICES,
+        help_text="Complimentary premium: the tier this account was GIVEN. Protects it from anything a payment "
+                  "provider does, and is what the account returns to when a paid membership ends. Setting it "
+                  "does not grant premium by itself, so set Premium tier too.",
+    )
     email_preferences = models.JSONField(default=dict, blank=True, help_text="User's email notification preferences")
     browse_defaults = models.JSONField(default=dict, blank=True, help_text="Per-page saved filter defaults. Keys: 'games', 'trophies', 'profiles'.")
     ui_flags = models.JSONField(default=dict, blank=True, help_text="One-shot UI education flags. Presence of a key means dismissed. Keys: 'career_explainer'.")
@@ -219,18 +228,6 @@ class CustomUser(AbstractUser):
         from users.services.subscription_service import SubscriptionService
         return SubscriptionService.get_tier_display_name(self.premium_tier)
 
-    def update_subscription_status(self, event_type: str = None):
-        """
-        Update user's subscription status from Stripe data.
-
-        This method delegates to SubscriptionService for the actual logic.
-        Maintained for backward compatibility with existing code.
-
-        Args:
-            event_type: Optional Stripe event type for logging/notifications
-        """
-        from users.services.subscription_service import SubscriptionService
-        SubscriptionService.update_user_subscription(self, event_type)
 
 
 class SubscriptionPeriod(models.Model):
@@ -287,6 +284,98 @@ class SubscriptionPeriod(models.Model):
             return 0
         end = self.ended_at or timezone.now()
         return (end - self.started_at).days
+
+
+class PaymentEvent(models.Model):
+    """One event a payment provider sent us, and whether OUR work for it was finished.
+
+    The row is saved before anything is done with the event, and completed in the same transaction as the change
+    it causes (`users/services/payment_events.py`). So a row without `completed_at` is an event that still has to
+    be handled: the provider sends it again until we answer with success, and after that the membership report
+    lists it.
+
+    It holds no payload, email or amount. The provider keeps those.
+    """
+    HANDLED, IGNORED, CLOSED = 'handled', 'ignored', 'closed'
+    RESULTS = [
+        (HANDLED, 'Handled'),
+        (IGNORED, 'Nothing to do (out of date, or no member)'),
+        (CLOSED, 'Closed by staff'),
+    ]
+
+    provider = models.CharField(max_length=10, choices=[('stripe', 'Stripe'), ('paypal', 'PayPal')])
+    event_id = models.CharField(max_length=255, help_text="The provider's id for this event.")
+    event_type = models.CharField(max_length=100)
+    subscription_id = models.CharField(max_length=255, blank=True, default='')
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='payment_events',
+    )
+    received_at = models.DateTimeField(auto_now_add=True)
+    completed_at = models.DateTimeField(null=True, blank=True, help_text="Empty until our work for it is saved.")
+    result = models.CharField(max_length=10, blank=True, default='', choices=RESULTS)
+    attempts = models.PositiveIntegerField(default=0)
+    last_error = models.CharField(
+        max_length=200, blank=True, default='',
+        help_text="Why the last attempt failed. Empty on an unfinished event means it was interrupted.",
+    )
+    unlinked_subscription_id = models.CharField(
+        max_length=255, blank=True, default='',
+        help_text="A PayPal subscription of this member that the event left without a link. It is asked about "
+                  "before their membership ends, because PayPal may still be charging for it.",
+    )
+
+    class Meta:
+        ordering = ['-received_at']
+        constraints = [
+            models.UniqueConstraint(fields=['provider', 'event_id'], name='payment_event_once'),
+        ]
+
+    def __str__(self):
+        return f'{self.provider} {self.event_type} ({self.result or "not finished"})'
+
+
+class MembershipEnding(models.Model):
+    """One membership that ended: what the member had, what was paid for, and why it ended.
+
+    One row per EPISODE, which is a subscription and the time that was paid for. Somebody who pays again and stops
+    again has a later paid-through date, so that is a new episode. The same one is never recorded or announced twice.
+
+    It is how a wrong ending can be put right, and how a farewell email that did not go out can be found.
+    """
+    NOT_NEEDED, DUE, SENT, SUPPRESSED = 'not_needed', 'due', 'sent', 'suppressed'
+    FAREWELLS = [
+        (NOT_NEEDED, 'Not needed (ended by staff, or they keep a gift)'),
+        (DUE, 'Not sent yet'),
+        (SENT, 'Sent'),
+        (SUPPRESSED, 'Not wanted by the member'),
+    ]
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='membership_endings',
+    )
+    provider = models.CharField(max_length=10, choices=[('stripe', 'Stripe'), ('paypal', 'PayPal')])
+    subscription_id = models.CharField(max_length=255, blank=True, default='')
+    tier = models.CharField(max_length=50, blank=True, default='', help_text="What they had.")
+    paid_through = models.DateTimeField(null=True, blank=True, help_text="The end of the time they had paid for.")
+    evidence = models.CharField(
+        max_length=200, blank=True, default='', help_text="What the provider said when the membership was ended.")
+    event_type = models.CharField(max_length=100, blank=True, default='')
+    ended_at = models.DateTimeField(auto_now_add=True)
+    farewell = models.CharField(max_length=10, default=NOT_NEEDED, choices=FAREWELLS)
+    given_back_until = models.DateTimeField(
+        null=True, blank=True,
+        help_text="Staff gave access back until this date although it was not paid for. Nothing automatic ends it "
+                  "earlier, and it earns no tenure.")
+
+    class Meta:
+        ordering = ['-ended_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['provider', 'subscription_id', 'paid_through'], name='membership_ending_once'),
+        ]
+
+    def __str__(self):
+        return f'{self.provider} {self.tier} ended {self.ended_at:%Y-%m-%d}'
 
 
 class UserRestriction(models.Model):

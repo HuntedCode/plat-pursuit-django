@@ -21,6 +21,7 @@ from trophies.models import (
 from trophies.services.review_service import ReviewService
 from trophies.services.review_hub_service import ReviewHubService
 from trophies.services.checklist_service import ChecklistService
+from trophies.services.concept_trophy_group_service import ConceptTrophyGroupService
 from api.utils import safe_int
 
 logger = logging.getLogger('psn_api')
@@ -68,13 +69,7 @@ def _get_concept_and_group(concept_id, group_id_str):
         )
 
     if group_id_str == 'default':
-        # Auto-create the base game group if it doesn't exist yet (may not
-        # have been synced). Matches ConceptTrophyGroupService.ensure_base_group().
-        ctg, _ = ConceptTrophyGroup.objects.get_or_create(
-            concept=concept,
-            trophy_group_id='default',
-            defaults={'display_name': 'Base Game', 'sort_order': 0},
-        )
+        ctg = ConceptTrophyGroupService.ensure_base_group(concept)
     else:
         try:
             ctg = ConceptTrophyGroup.objects.get(

@@ -29,8 +29,11 @@ What it does per Concept
 5. No-match Concept (all Games NO_MATCH from match_game):
    - Skip; nothing to refresh.
 
-Idempotent. Re-running on already-correct Concepts is a no-op (still
-re-fetches IGDB data — pay the API cost only when needed via --skip-correct).
+For each Concept all the IGDB work comes first; then its Games move in one
+transaction, all or none (`checked_merge.apply_plan`). A Concept that fails is
+reported, the run goes on to the next, and the command exits with an error.
+
+Idempotent. Re-running on already-correct Concepts only refreshes their data.
 
 Usage
 -----
@@ -42,16 +45,13 @@ Usage
 import time
 from collections import defaultdict
 
-from django.core.management.base import BaseCommand
-from django.db import transaction
-from django.utils import timezone
+from django.core.management.base import BaseCommand, CommandError
 
 from trophies.models import Concept
-from trophies.services.concept_anchor_service import (
-    allocate_sibling_concept_id,
-    build_family_raw_igdb_map,
-)
+from trophies.services.checked_merge import Plan, apply_plan
+from trophies.services.concept_anchor_service import TargetCollision, TargetPreparer, stamp_anchored
 from trophies.services.igdb_service import IGDBService
+from trophies.util_modules.db_errors import drop_broken_connection
 
 
 class Command(BaseCommand):
@@ -120,6 +120,7 @@ class Command(BaseCommand):
                 self.stderr.write(self.style.ERROR(
                     f'  {concept.concept_id!r}: failed — {exc}'
                 ))
+                drop_broken_connection()
 
         elapsed = time.time() - start
         self.stdout.write('')
@@ -134,6 +135,8 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING(
                 '\n[DRY RUN] No writes were made.'
             ))
+        if errors:
+            raise CommandError(f'{errors} Concept(s) failed. See above, then run again.')
 
     def _process_concept(self, concept):
         """Returns one of: 'refreshed', 'split', 'no_match', 'noop'."""
@@ -177,98 +180,83 @@ class Command(BaseCommand):
         raw_id, group = next(iter(by_raw.items()))
         raw_data = group[0][1]['igdb_data']
 
-        # Check if concept_id matches the intended raw_id. If not, rename
-        # by creating a Concept at the correct slot and absorbing the old.
-        # We can't simply update concept_id because it's part of the unique
-        # constraint and is FK'd by 20+ models — let Concept.absorb handle
-        # the data migration via the established pattern.
-        expected_concept_id = str(raw_id)
-        bare_concept_id = concept.concept_id
-        rename_needed = bare_concept_id != expected_concept_id
+        # A concept_id names the version its Concept stands for: `raw`, or
+        # `raw-N` for a second trophy list of it. Under any other id (the old
+        # canonical-based naming), the Games move to the right Concept and the
+        # old one is merged into it. The id is never edited in place: it is
+        # how sync finds the Concept, and another may already have the new one.
+        expected = str(raw_id)
+        current = concept.concept_id
+        rename_needed = current != expected and not current.startswith(f'{expected}-')
 
         if rename_needed:
             self.stdout.write(
-                f'  {bare_concept_id!r}: RENAME → {expected_concept_id!r} '
+                f'  {current!r}: RENAME → {expected!r} '
                 f'(IGDBMatch.igdb_id should be {raw_id}, concept_id was using '
                 f'canonical-based naming)'
             )
         else:
-            current_match = getattr(concept, 'igdb_match', None)
-            current_id = current_match.igdb_id if current_match else None
+            match = getattr(concept, 'igdb_match', None)
+            current_id = match.igdb_id if match else None
             if current_id == raw_id:
                 self.stdout.write(
-                    f'  {bare_concept_id!r}: already at raw IGDB {raw_id} '
+                    f'  {current!r}: already at raw IGDB {raw_id} '
                     f'— refreshing metadata anyway (clean slate)'
                 )
             else:
                 self.stdout.write(
-                    f'  {bare_concept_id!r}: refreshing '
+                    f'  {current!r}: refreshing '
                     f'IGDBMatch.igdb_id {current_id} → {raw_id}'
                 )
 
         if self.dry_run:
             return 'refreshed'
+        if not rename_needed:
+            TargetPreparer().refresh(concept, raw_data)
+            return 'refreshed'
 
-        with transaction.atomic():
-            if rename_needed:
-                # Allocate Concept at correct slot. If the slot is taken by
-                # an unrelated Concept (collision), bail. If taken by a same-
-                # family Concept, use same-raw-suffix to avoid trampling.
-                target = self._rename_concept(
-                    concept, expected_concept_id, raw_data,
-                )
-                if target is None:
-                    self.stderr.write(self.style.ERROR(
-                        f'    Failed to rename {bare_concept_id!r}; left as-is'
-                    ))
-                    return 'noop'
-                # Refresh target with the raw data (process_match was called
-                # inside _rename_concept; this is the post-absorb refresh).
-                IGDBService.process_match(
-                    target, raw_data, confidence=1.0, method='manual',
-                )
-            else:
-                IGDBService.process_match(
-                    concept, raw_data, confidence=1.0, method='manual',
-                )
+        # Every Game, the ones IGDB could not match included: the Concept as a whole is this version. A slot another
+        # family has is for staff (`TargetCollision`): merging the whole Concept elsewhere is not ours to decide.
+        self._move(concept, lambda games: [(raw_id, raw_data, games)], group[0][1]['canonical_igdb_id'])
         return 'refreshed'
 
-    def _rename_concept(self, old_concept, new_concept_id, raw_data):
-        """Move all Games from old_concept to a Concept at new_concept_id.
+    def _move(self, concept, group_games, canonical_id, *, sibling_on_collision=False):
+        """Move Games of `concept` to the Concepts of other versions, in one transaction.
 
-        Creates target if needed (with raw_data's metadata), moves games,
-        absorbs old_concept's social data via Game.add_concept's cascade,
-        which auto-deletes old_concept when its last Game leaves.
-
-        Returns the target Concept, or None on collision.
+        `group_games(games)` splits the Concept's current Games into `(raw id, its IGDB data, games)`. If none stay,
+        the Concept is merged into the last version's. When another family has a version's slot, that version gets a
+        new `raw-N` Concept (`sibling_on_collision`), or `TargetCollision` is raised before anything moves.
         """
-        target = Concept.objects.filter(concept_id=new_concept_id).first()
-        if target is None:
-            target = Concept.objects.create(
-                concept_id=new_concept_id,
-                unified_title=raw_data.get('name', ''),
-            )
-            IGDBService.process_match(
-                target, raw_data, confidence=1.0, method='manual',
-            )
-            target.anchor_migration_completed_at = timezone.now()
-            target.save(update_fields=['anchor_migration_completed_at'])
+        preparer = TargetPreparer()
 
-        # Move every Game from old → target. The last move triggers
-        # Concept.absorb + delete via add_concept's cascade.
-        for game in list(old_concept.games.all()):
-            game.add_concept(target, force=True)
+        def make_plan():
+            plan = Plan()
+            groups = group_games(plan.games_of(concept))
+            plan.details['targets'] = []
+            for raw_id, raw_data, games in groups:
+                if not games:
+                    continue
+                try:
+                    target = preparer.target(raw_id, canonical_id, raw_data, exclude_pk=concept.pk)
+                except TargetCollision:
+                    if not sibling_on_collision:
+                        raise
+                    target = preparer.empty_sibling(raw_id, raw_data)
+                    preparer.refresh(target, raw_data)
+                plan.expect_match(target, raw_id)
+                plan.details['targets'].append(target)
+                for game in games:
+                    plan.move(game, target)
+            return plan
 
-        # Defensive: if cascade didn't fire (we've seen this before), do it
-        # explicitly. Safe — refresh_from_db raises if old_concept is gone.
-        try:
-            stale = Concept.objects.get(pk=old_concept.pk)
-        except Concept.DoesNotExist:
-            stale = None
-        if stale and stale.games.count() == 0:
-            target.merge_in(stale)
+        def record(plan):
+            for target in plan.details['targets']:
+                if target.anchor_migration_completed_at is None:
+                    stamp_anchored(target)
 
-        return target
+        plan = apply_plan(make_plan, source='command', record=record)
+        for game, target in plan.moves.values():
+            self.stdout.write(f'    pk={game.pk} → {target.concept_id!r}')
 
     def _split_multi_version(self, concept, by_raw):
         # Multiple raw IGDB ids in one Concept — needs split. Determine which
@@ -303,45 +291,17 @@ class Command(BaseCommand):
         if self.dry_run:
             return 'split'
 
-        with transaction.atomic():
-            # Refresh keeper's IGDBMatch to the keeper raw's data.
-            keeper_data = by_raw[keeper_raw][0][1]['igdb_data']
-            IGDBService.process_match(
-                concept, keeper_data, confidence=1.0, method='manual',
-            )
+        def group_games(games):
+            here = {game.pk: game for game in games}
+            return [
+                (raw_id, group[0][1]['igdb_data'], [here[g.pk] for g, _ in group if g.pk in here])
+                for raw_id, group in by_raw.items() if raw_id != keeper_raw
+            ]
 
-            raw_map = build_family_raw_igdb_map(
-                canonical_id, exclude_concept_pk=concept.pk,
-            )
-
-            for raw_id, group in by_raw.items():
-                if raw_id == keeper_raw:
-                    continue
-                target = raw_map.get(raw_id)
-                if target is None:
-                    # Natural slot for this version: str(raw_id). Fall back
-                    # to same-raw-suffix if taken (rare).
-                    natural = str(raw_id)
-                    if Concept.objects.filter(concept_id=natural).exists():
-                        target_concept_id = allocate_sibling_concept_id(raw_id)
-                    else:
-                        target_concept_id = natural
-                    raw_data = group[0][1]['igdb_data']
-                    target = Concept.objects.create(
-                        concept_id=target_concept_id,
-                        unified_title=raw_data.get('name', ''),
-                    )
-                    IGDBService.process_match(
-                        target, raw_data, confidence=1.0, method='manual',
-                    )
-                    target.anchor_migration_completed_at = timezone.now()
-                    target.save(update_fields=['anchor_migration_completed_at'])
-                    raw_map[raw_id] = target
-                for game, _ in group:
-                    self.stdout.write(
-                        f'    pk={game.pk} → {target.concept_id!r}'
-                    )
-                    game.add_concept(target, force=True)
+        self._move(concept, group_games, canonical_id, sibling_on_collision=True)
+        # Last: the Concept stands for the keeper's version once the others have left. If this fails the Games have
+        # moved all the same, and the next run finds one version here and refreshes it.
+        TargetPreparer().refresh(concept, by_raw[keeper_raw][0][1]['igdb_data'])
         return 'split'
 
     def _canonical_for_concept(self, concept, by_raw):

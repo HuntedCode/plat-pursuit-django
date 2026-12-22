@@ -277,12 +277,12 @@ backwards compat and direct API access; consider removing in a follow-up.
 ## Integration Points
 
 - [Roadmap System (base)](roadmap-system.md): the underlying authoring data model the lock + revision layer wraps.
-- [Concept absorb()](../architecture/data-model.md): when two concepts merge and both have roadmaps, the source concept's lock + revisions cascade-delete with its roadmap (target's roadmap survives). See gotcha below.
+- [Concept merges](../architecture/concept-model.md): a roadmap moves with its lock and revisions. See gotcha below.
 
 ## Gotchas and Pitfalls
 
 - **Admin shell bypasses locks.** `Roadmap.objects.update(...)` or any direct ORM write skips the merge service entirely. No revision is created, no role check runs, no lock interaction. Reserve admin shell edits for emergencies and follow up with a manual `RoadmapRevision` capture if the change is significant.
-- **Concept.absorb() and roadmap history.** When a concept absorption fires and both source and target have a roadmap, the existing absorb logic keeps the target's roadmap and lets the source's cascade-delete (taking its `RoadmapEditLock` and `RoadmapRevision` rows with it). This is intentional for v1: re-pointing source revisions to target produces snapshots that no longer match target's structure. If a writer is actively editing the source roadmap when an absorption fires, their session terminates without warning. Vanishingly rare in practice; document if it ever bites.
+- **Concept merges and roadmap history.** A roadmap with a lock, a revision or any written content is never dropped in a merge. If both concepts have a written one for the same trophy group, the merge is refused and staff choose. A writer saving during a merge waits a moment, then saves to the roadmap where it now is.
 - **Revision snapshot growth.** A guide with 200+ trophy guides + extensive step descriptions can produce a large JSON snapshot. Postgres TOAST handles per-row compression transparently, so this is a non-issue at current scale, but the snapshot field is unindexed so a future "search revisions by content" feature would need to be designed carefully.
 - **Writer deletes intentionally gated.** Writers can never delete sections, even ones they themselves created. This is by design: in a wiki workflow, deletion of authored content requires editor approval. If you find yourself wanting writers to delete their own work, consider making them an editor instead.
 - **`payload_version` is the upgrade lever.** If the branch payload schema ever changes (e.g. adding a new attribution field, restructuring tabs), bump `RoadmapEditLock.PAYLOAD_VERSION`. The merge service refuses unknown versions; the acquire endpoint always seeds the current version. Older `RoadmapRevision` snapshots can be migrated lazily by a one-shot management command.

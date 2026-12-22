@@ -10,7 +10,9 @@ PlatPursuit has custom management commands in 8 Django apps: `trophies` (most of
 
 | Command | Purpose | Key Flags | Typical Usage |
 |---------|---------|-----------|---------------|
-| `start_token_keeper` | Starts the TokenKeeper singleton process for managing PSN API tokens and job queues. Long-running daemon. | (none) | `python manage.py start_token_keeper` |
+| `start_token_keeper` | Starts the TokenKeeper singleton process for managing PSN API tokens and job queues. Long-running daemon. On SIGTERM it drains: takes no new jobs, lets in-flight ones finish for up to `TOKEN_KEEPER_DRAIN_SECONDS` (default 20), re-queues any still running, then exits ([token-keeper.md](../architecture/token-keeper.md), Graceful Shutdown). | (none) | `python manage.py start_token_keeper` |
+| `cleanup_empty_concepts` | Delete gameless concepts. With a canonical IGDB target: lock, recheck, merge. Without one, the catalogue's guarded delete decides, and a concept still holding hunters' content is kept and reported. | `--dry-run`, `--pp-only`, `--concept-id`, `--limit` | `python manage.py cleanup_empty_concepts --dry-run` |
+| `check_catalogue_integrity` | **Read-only** (one `READ ONLY` transaction; Postgres refuses any write). Lists gameless concepts that still hold hunters' content, the trace of a merge cut off part-way. Run before and after a deploy and compare. Safe on production: one query per protected relationship narrows the gameless concepts first, so its cost does not grow with their number. | (none) | `python manage.py check_catalogue_integrity` |
 | `token_keeper_control` | Control TokenKeeper lifecycle: start, stop, or restart. | `--start`, `--stop`, `--restart` (mutually exclusive, required) | `python manage.py token_keeper_control --restart` |
 | `populate_profile_plats` | Recalculate platinum counts for all profiles by calling `update_plats()` on each. | (none) | `python manage.py populate_profile_plats` |
 | `populate_profilegame_stats` | Recalculate earned/unearned trophy counts, `has_plat`, and most recent trophy date for a single profile's ProfileGame records. | `--username` (required), `--batch_size` (default: 100) | `python manage.py populate_profilegame_stats --username Jlowe` |
@@ -19,7 +21,7 @@ PlatPursuit has custom management commands in 8 Django apps: `trophies` (most of
 | `sync_series_titles` | Reconcile `UserTitle` against the badges actually held: a series' title through Ultra HD / Legacy HD, a curated badge's own title through that badge. Grants titles the one-shot `award` path missed, and adopts rows another system wrote on a shared Title. Fixes under-counted title rarity and "Be the first" on a title you hold. | `--series`, `--dry-run`, `--prune` | `python manage.py sync_series_titles --dry-run` |
 | `populate_banned_words` | Seed the BannedWord table with a default list of inappropriate words and spam indicators. | `--clear`, `--dry-run` | `python manage.py populate_banned_words --dry-run` |
 | `lock_admin_concepts` | Lock `concept_lock` on games whose concept has an admin-duplicate suffix (`-1`, `-2`, etc.) or `PP_` stub prefix. | `--dry-run` | `python manage.py lock_admin_concepts --dry-run` |
-| `backfill_default_concepts` | Create stub `PP_` Concepts for games that don't have one. | `--dry-run`, `--batch-size` (default: 50) | `python manage.py backfill_default_concepts --dry-run` |
+| `backfill_default_concepts` | Create stub `PP_` Concepts for games that don't have one. | `--dry-run` | `python manage.py backfill_default_concepts --dry-run` |
 | `sync_all_discord_roles` | Bulk sync Discord roles (badge, milestone, premium) for all verified users. | `--dry-run`, `--profile`, `--batch-size` (default: 100) | `python manage.py sync_all_discord_roles --dry-run` |
 | `backfill_stub_concept_icons` | Copy `title_icon_url` from associated games to `PP_` stub Concepts missing icons. | `--dry-run`, `--batch-size` (default: 100) | `python manage.py backfill_stub_concept_icons` |
 | `clean_titles` | Strip TM/registered symbols, normalize Unicode Roman numerals, and remove "trophy set" suffixes from Game, Concept, Trophy, and GameFamily titles. | `--dry-run` | `python manage.py clean_titles --dry-run` |
@@ -112,7 +114,9 @@ PlatPursuit has custom management commands in 8 Django apps: `trophies` (most of
 | Command | Purpose | Key Flags | Typical Usage |
 |---------|---------|-----------|---------------|
 | `backfill_subscription_periods` | Create SubscriptionPeriod records for existing premium subscribers who don't have one, using a specified start date. | `--start` (required, format: YYYY-MM-DD), `--dry-run` | `python manage.py backfill_subscription_periods --start 2026-01-20 --dry-run` |
-| `audit_subscription_status` | Audit users marked as premium against actual Stripe/PayPal subscription status. Optionally revoke premium for users with unpaid or missing subscriptions. | `--fix`, `--dry-run` | `python manage.py audit_subscription_status --fix --dry-run` |
+| `audit_subscription_status` | Report where premium and payment disagree, by asking Stripe and PayPal. Read only: it has no option that changes anything. Refuses to run outside live mode. | `--no-email` | `python manage.py audit_subscription_status` |
+| `end_expired_memberships` | The nightly membership check: the report above, and who would lose access because their paid time is over. Ends nobody unless `MEMBERSHIP_ENDINGS_ENABLED` is set. A step of `nightly`. | none | `python manage.py end_expired_memberships` |
+| `correct_membership` | Look at one member, end a membership whose paid time is over, or give back one that ended. Changes nothing without `--apply`. See [Put One Member Right](../architecture/payment-webhooks.md#put-one-member-right). | `--end`, `--give-back`, `--until`, `--reason`, `--apply` | `python manage.py correct_membership 123 --give-back --until 2027-01-31 --reason "Jo: ..."` |
 | `bootstrap_support_skus` | Idempotently create the supporter ladder's Stripe products/prices and PayPal products/plans, then print the constants blocks to paste. Never edits source. | `--provider`, `--dry-run`, `--live-ok` | `python manage.py bootstrap_support_skus --dry-run` |
 | `migrate_legacy_tiers` | Move grandfathered tier holders onto the supporter ladder. Stripe gets a real price swap; PayPal is adopted in place (its plan keeps billing). One-time, but safe to re-run: a matching price still re-derives the tier, which is how an interrupted run is repaired. | `--fix`, `--provider`, `--live-ok` | `python manage.py migrate_legacy_tiers` (report), then `--fix --provider paypal` |
 
@@ -176,6 +180,7 @@ Commands for staff to run manually as needed.
 | `backfill_shovelware` | One-shot wipe + rebuild of shovelware state (use after migrations / major data corrections) |
 | `lock_admin_concepts` | Lock concepts with admin-duplicate suffixes |
 | `audit_subscription_status` | Verify premium users against payment provider status |
+| `correct_membership` | End or give back the membership of one member (preview first) |
 | `sync_all_discord_roles` | Re-push Discord roles for all verified users |
 | `clean_titles` | Strip symbols and normalize titles across all models |
 | `test_email_system` | Send preview emails for any template |
@@ -279,7 +284,7 @@ Many commands accept a PSN username to target a single profile instead of proces
 
 Controls the number of records processed per database batch. Used by commands that handle large datasets:
 
-- `populate_profilegame_stats`, `backfill_default_concepts`, `backfill_concept_slugs`, `backfill_stub_concept_icons`, `recalc_earn_rates`, `sync_all_discord_roles`, `send_monthly_recap_emails`, `send_weekly_digest`
+- `populate_profilegame_stats`, `backfill_concept_slugs`, `backfill_stub_concept_icons`, `recalc_earn_rates`, `sync_all_discord_roles`, `send_monthly_recap_emails`, `send_weekly_digest`
 
 ### `--verbose`
 

@@ -66,8 +66,14 @@ class CustomAccountAdapter(DefaultAccountAdapter):
                 claimed_psn.remember(request, user)
         return user
 
+    def set_password(self, user, password):
+        """Saves the password only. The default saves the whole account as it was read, so a membership that
+        changed while the password was being set would be put back."""
+        user.set_password(password)
+        user.save(update_fields=['password'])
+
     def confirm_email(self, request, email_address):
-        logger.debug(f"Confirming email: {email_address.email} for user {email_address.user}")
+        logger.debug(f"Confirming email address {email_address.pk} for user {email_address.user_id}")
         # The RETURN is load-bearing and was missing for the override's whole life: allauth
         # treats a falsy result as "confirmation failed", so the address got verified in the
         # DB while the flow reported failure -- which silently disabled login-on-confirmation
@@ -116,9 +122,9 @@ class CustomAccountAdapter(DefaultAccountAdapter):
                 log_user=user,
                 log_triggered_by=triggered_by,
             )
-            logger.info(f"Email verification sent to {email} for user {user.id} (triggered_by={triggered_by})")
+            logger.info(f"Email verification sent for user {user.id} (triggered_by={triggered_by})")
         except Exception as e:
-            logger.exception(f"Failed to send verification email to {email}: {e}")
+            logger.exception(f"Failed to send verification email for user {user.id}: {e}")
             raise  # Re-raise so allauth knows sending failed
 
         # "Check your inbox" names this address and offers a resend and a fix (FV-08). Recorded only after
@@ -157,7 +163,7 @@ class CustomAccountAdapter(DefaultAccountAdapter):
                 log_user=user,
                 log_triggered_by='system',
             )
-            logger.info(f"Password reset email sent to {email} for user {user.id}")
+            logger.info(f"Password reset email sent for user {user.id}")
         except Exception as e:
-            logger.exception(f"Failed to send password reset email to {email}: {e}")
+            logger.exception(f"Failed to send password reset email for user {user.id}: {e}")
             raise  # Re-raise so allauth knows sending failed

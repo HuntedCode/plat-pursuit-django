@@ -225,8 +225,7 @@ def test_absorb_keeps_a_stage_member_on_a_doomed_duplicate_group():
     stage = StageFactory(series_slug='kh')
     stage.trophy_groups.add(dup, unique)
 
-    survivor.absorb(other)
-    other.delete()
+    survivor.merge_in(other, source='command')
 
     kept = ConceptTrophyGroup.objects.filter(stages=stage)
     assert {(g.concept_id, g.trophy_group_id) for g in kept} == {(survivor.id, '001'), (survivor.id, '002')}
@@ -240,8 +239,7 @@ def test_absorb_does_not_duplicate_a_group_the_stage_already_had():
     stage = StageFactory(series_slug='kh')
     stage.trophy_groups.add(kept, dup)
 
-    survivor.absorb(other)
-    other.delete()
+    survivor.merge_in(other, source='command')
 
     assert list(stage.trophy_groups.all()) == [kept]
 
