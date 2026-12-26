@@ -4,22 +4,25 @@ card, which keeps a cached copy of the opening's half of the rule.
 THE CLOCK IS THE ONLY SCHEDULER. Release is `release_at <= now`, worked out on the request that asks. There is no
 job to run, no deploy to time, and nothing to undo: moving a release time moves the release, in either direction.
 
-A LOCKED TROPHY IS JUST A NUMBER. `Slot.entry` is None until the trophy is public, so a template cannot leak a name,
-an image or a description it was never handed. Keep it that way: a public template gets slots, never a `Campaign`,
-which holds every row. Only the team's preview bar is given one.
+A LOCKED TROPHY IS A NUMBER AND A DATE. `Slot.entry` is None until the trophy is public, so a template cannot leak a
+name, an image or a description it was never handed. Keep it that way: a public template gets slots, never a `Campaign`,
+which holds every row. Only the preview bar is given one. The one other thing said about locked trophies is
+`grade_totals`, which counts the set without saying which is which.
 """
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from django.core.cache import cache
 from django.db import transaction
 from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
-from django.utils import timezone
+from django.utils import dateformat, timezone
 
-from .models import CHAPTERS, OPENING, PLATINUM, TROPHIES, AnniversaryEntry
+from core.previews import previewing
+
+from .models import CHAPTERS, FINAL_CHAPTER, OPENING, PLATINUM, TROPHIES, AnniversaryEntry
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +34,9 @@ INVITATION_KEY = 'anniversary:invitation'
 INVITATION_TTL = 60
 _NO_INVITATION = {}
 
+#: `?preview=anniversary`, on the anniversary pages and the homepage. See `previewing_campaign`.
+PREVIEW = 'anniversary'
+
 #: One log line an hour for a trophy that is due but unfinished, however many visitors ask.
 _OVERDUE_KEY = 'anniversary:overdue:{}'
 _OVERDUE_TTL = 3600
@@ -41,13 +47,31 @@ class Slot:
     """One of the eight trophy positions, as a template may see it."""
     position: int
     entry: AnniversaryEntry | None     # None: locked
+    at: datetime | None                # when it opens or opened. None: locked with no date to give ("Coming soon")
+
+    def _eastern(self, form):
+        return dateformat.format(timezone.localtime(self.at, EASTERN), form)
+
+    @property
+    def day(self):
+        return self._eastern('M j')
+
+    @property
+    def date(self):
+        return self._eastern('M j, Y')
+
+    @property
+    def time(self):
+        """"10 AM ET", or "10:30 AM ET" when there are minutes to give."""
+        at = timezone.localtime(self.at, EASTERN)
+        return dateformat.format(at, 'g:i A' if at.minute else 'g A') + ' ET'
 
 
 @dataclass
 class Campaign:
     """The campaign as it stands at `now`.
 
-    `preview` is the team's view: it ignores the switch, so staged content can be read before it is on.
+    `preview` is the superusers' view: it ignores the switch, so staged content can be read before it is on.
     """
     now: datetime
     preview: bool = False
@@ -81,9 +105,22 @@ class Campaign:
             return entry if earned else None
         return entry if self._is_due(entry) else None
 
+    def _scheduled(self, position):
+        """When `position` is due. The Platinum is due with the last of the seven."""
+        if position == PLATINUM:
+            times = [self._scheduled(n) for n in CHAPTERS]
+            return max(times) if all(times) else None
+        entry = self.entries.get(position)
+        return entry.release_at if entry else None
+
+    def _slot(self, position):
+        """A locked trophy whose time has passed gives no date: visitors are told it is coming, not that it is late."""
+        entry, at = self.released(position), self._scheduled(position)
+        return Slot(position, entry, at if entry or (at and at > self.now) else None)
+
     @property
     def slots(self):
-        return [Slot(n, self.released(n)) for n in TROPHIES]
+        return [self._slot(n) for n in TROPHIES]
 
     @property
     def unlocked(self):
@@ -94,6 +131,38 @@ class Campaign:
         """What the hub opens on: the newest chapter, or the opening before there is one. The Platinum arrives
         alongside the seventh chapter and is introduced from there, so it is never the one featured."""
         return next(filter(None, (self.released(n) for n in reversed(CHAPTERS))), self.opening)
+
+    @property
+    def _archive_starts(self):
+        """Midnight Eastern at the end of the final chapter's day, or None without a final release time."""
+        finale = self._scheduled(FINAL_CHAPTER)
+        if finale is None:
+            return None
+        return datetime.combine(timezone.localtime(finale, EASTERN).date() + timedelta(days=1), time(), EASTERN)
+
+    @property
+    def is_archive(self):
+        """Has the hub changed over from the Journey to the finished Trophy List? Only once every trophy is out, so a
+        chapter that is running late keeps the Journey in front."""
+        return self.unlocked == len(TROPHIES) and self.now >= self._archive_starts
+
+    @property
+    def grade_totals(self):
+        """[(grade, label, count)] over the whole set, locked trophies included, or [] while any grade is unwritten: a
+        total that is about to change is worse than none."""
+        grades = [self.entries[n].trophy_grade if n in self.entries else '' for n in CHAPTERS]
+        if not all(grades):
+            return []
+        order = [('platinum', 'Platinum'), *reversed(AnniversaryEntry.Grade.choices)]
+        counts = {'platinum': 1, **{grade: grades.count(grade) for grade in grades}}
+        return [(grade, label, counts[grade]) for grade, label in order if grade in counts]
+
+    @property
+    def moments(self):
+        """The times worth previewing, as (label, the `&at=` for it)."""
+        found = [('Opening' if n == OPENING else f'Trophy {n}', self._scheduled(n)) for n in (OPENING, *CHAPTERS)]
+        return [(label, timezone.localtime(at, EASTERN).strftime('%Y-%m-%dT%H:%M:%S'))
+                for label, at in (*found, ('Archive', self._archive_starts)) if at]
 
     def report_overdue(self):
         """Log a trophy whose moment has come but whose content is unfinished. Visitors just see it locked."""
@@ -117,11 +186,20 @@ class Campaign:
                 found.append(f'{label}: not created yet.')
             elif entry.missing():
                 found.append(f'{label}: needs {", ".join(entry.missing())}.')
+                if position != OPENING and entry.release_at and entry.release_at <= timezone.now():
+                    found[-1] += (' Its time has passed: move the release time to the moment it is ready, because that is '
+                                  'the date visitors will see on it.')
         timed = [e for n, e in sorted(self.entries.items()) if e.release_at]
         for earlier, later in zip(timed, timed[1:]):
             if later.release_at <= earlier.release_at:
                 found.append(f'{later} is set to release no later than {earlier}.')
         return found
+
+
+def previewing_campaign(request):
+    """Whether this request may see unreleased content. SUPERUSERS ONLY, on the founder's decision: the other previews
+    on the site open for staff and moderators, and this one must not. Every anniversary surface asks here."""
+    return previewing(request, PREVIEW) and request.user.is_superuser
 
 
 def _invitation_settings():
@@ -168,7 +246,7 @@ def _drop_cached_invitation(**kwargs):
 
 
 def preview_invitation():
-    """The card as staged, whatever the switch and the clock say. For the team's homepage preview."""
+    """The card as staged, whatever the switch and the clock say. For the homepage preview."""
     opening = AnniversaryEntry.objects.filter(position=OPENING).first()
     if not opening or not opening.invitation_title:
         return None

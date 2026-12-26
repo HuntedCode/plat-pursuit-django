@@ -1,4 +1,4 @@
-"""The anniversary hub in a real browser: selection, history, focus, motion, layout, and what gets downloaded.
+"""The anniversary in a real browser, Journey and Trophy List: selection, history, focus, motion, layout, and what gets downloaded.
 
 HERMETIC: there is no server. Playwright hands every request to `Site.answer`, which asks the Django test client (in
 this thread and this transaction) for pages, reads /static/ and /media/ from disk, and refuses everything else.
@@ -11,6 +11,7 @@ The clock is `site.now`, patched into `timezone.now` alone. freezegun would also
 loop runs on.
 """
 import asyncio
+import datetime as dt
 import mimetypes
 from contextlib import contextmanager
 from pathlib import Path
@@ -43,7 +44,11 @@ pytestmark = [pytest.mark.django_db, pytest.mark.skipif(_SKIP_REASON is not None
 
 ORIGIN = 'http://testserver'
 HUB = '/anniversary/2027/'
+TROPHIES = f'{HUB}trophies/'
 WIDTHS = [320, 375, 768, 1280, 1440]
+#: 19 to 23 characters, about as long as a trophy name gets.
+LONG_NAMES = {1: 'Placehold Name Alpha', 2: 'Another Sample of Nine', 3: 'Words Kept Whole Always', 4: 'Every Sample Stands',
+              5: 'Together With Samples', 6: 'Second to Last Sample', 7: 'Before the Last One', 8: 'The Whole Set at Last'}
 
 
 @contextmanager
@@ -58,7 +63,7 @@ def outside_the_loop():
 
 class Site:
     def __init__(self, media):
-        self.client, self.media, self.now = Client(), Path(media), AFTER
+        self.client, self.media, self.now = Client(), Path(media), release(7)      # everything out, Journey in front
         self.asked, self.sent, self.broken = [], {}, set()
 
     def answer(self, route):
@@ -144,6 +149,17 @@ def _choose(page, n):
     page.wait_for_function(f"document.querySelector('[data-anniversary-heading]')?.innerText === 'Placeholder heading {n}'")
 
 
+def _switch_to(page, name):
+    page.locator('.anv-switch').get_by_role('link', name=name).click()
+    page.wait_for_function(f"document.querySelector('.anv-switch [aria-current]')?.innerText === '{name}'")
+
+
+def _long_names():
+    with outside_the_loop():
+        for n, name in LONG_NAMES.items():
+            AnniversaryEntry.objects.filter(position=n).update(trophy_name=name)
+
+
 def _settled(page):
     """Past the entrance, so a measurement is of the resting layout."""
     page.evaluate("Promise.all(document.querySelector('#anniversary-stage').getAnimations({subtree: true})"
@@ -160,7 +176,7 @@ def test_a_selection_swaps_the_display_without_reloading_the_page(site, campaign
     assert page.locator('#anniversary-stage').count() == 1
     assert page.locator('.anv-tile[aria-current]').count() == 1
     assert 'Placeholder trophy 2' in page.locator('.anv-tile[aria-current]').inner_text()
-    assert page.locator('.anv-show__scene img').get_attribute('alt') == 'Placeholder scene 2'
+    assert page.locator('.anv-scene img').get_attribute('alt') == 'Placeholder scene 2'
     assert page.errors == []
 
 
@@ -191,11 +207,19 @@ def test_the_whole_story_can_be_read_without_javascript(site, campaign, open_pag
     assert _heading(page) == 'Placeholder heading 7'
     page.locator('.anv-rail a').nth(1).click()
     assert page.url == f'{ORIGIN}{HUB}2/' and _heading(page) == 'Placeholder heading 2'
-    page.get_by_role('link', name='Read the introduction').click()
+    page.locator('.anv-timeline__head a').click()
     assert page.url == f'{ORIGIN}{HUB}opening/' and _heading(page) == 'Placeholder heading 0'
     page.locator('.anv-rail a').nth(6).click()
     page.locator('.anv-plat').click()
-    assert page.url == f'{ORIGIN}{HUB}8/' and _heading(page) == 'Placeholder heading 8'
+    assert page.url == f'{ORIGIN}{HUB}8/' and _heading(page) == 'Placeholder trophy 8'
+    page.locator('.anv-switch').get_by_role('link', name='Trophy List').click()
+    assert page.url == f'{ORIGIN}{TROPHIES}?chapter=8' and _heading(page) == 'Placeholder collection'
+    page.locator('.anv-row').nth(4).click()
+    assert page.url == f'{ORIGIN}{HUB}4/'
+    page.get_by_role('link', name='Next').click()
+    assert page.url == f'{ORIGIN}{HUB}5/'
+    page.locator('[data-anniversary-enlarge]').click()
+    assert page.url == ORIGIN + campaign[5].environment_image.url, 'the picture itself is the way to see it larger'
 
 
 def test_the_keyboard_reaches_every_open_trophy_and_lands_on_the_chapter(site, campaign, open_page):
@@ -224,7 +248,7 @@ def test_loading_the_page_does_not_move_focus(site, campaign, open_page):
 def test_reduced_motion_removes_the_transition(site, campaign, open_page):
     still = open_page(reduced_motion='reduce')
     moving = open_page(reduced_motion='no-preference')
-    names = "['.anv-show__scene img', '.anv-show__words'].map(s => getComputedStyle(document.querySelector(s)).animationName)"
+    names = "['.anv-scene img', '.anv-story'].map(s => getComputedStyle(document.querySelector(s)).animationName)"
     assert still.evaluate(names) == ['none', 'none']
     assert moving.evaluate(names) == ['anvScene', 'anvWords']
 
@@ -237,6 +261,13 @@ def test_only_what_is_on_the_page_is_downloaded(site, campaign, open_page):
     allowed = {campaign[3].environment_image.url, campaign[3].environment_small.url, campaign[3].trophy_image.url,
                *(campaign[n].trophy_small.url for n in (1, 2, 3))}
     assert site.images() and site.images() <= allowed
+    assert not {campaign[3].environment_image.url, campaign[3].environment_small.url} <= site.images(), 'the scene, twice'
+    site.asked.clear()
+    page.goto(ORIGIN + TROPHIES)
+    page.locator('.anv-row').last.scroll_into_view_if_needed()
+    page.wait_for_load_state('networkidle')
+    assert site.images() <= {campaign[0].environment_small.url, campaign[3].environment_small.url,
+                             *(campaign[n].trophy_small.url for n in (1, 2, 3))}
 
 
 @pytest.mark.parametrize('n', [1, 2, 4, 6, 7, 8])
@@ -253,49 +284,233 @@ def test_a_link_held_open_past_a_withdrawal_ends_somewhere_real(site, campaign, 
 def test_a_picture_that_will_not_load_steps_aside(site, campaign, open_page):
     site.broken = {campaign[2].environment_image.url, campaign[2].environment_small.url}
     page = open_page(HUB + '2/')
-    page.wait_for_function("document.querySelector('.anv-show__scene .anv-missing')")
-    assert page.locator('.anv-show__scene').inner_text() == 'Placeholder scene 2', 'the description went with it'
-    assert page.locator('.anv-show__scene img').count() == 0
-    scene = page.locator('.anv-show__scene').bounding_box()
+    page.wait_for_function("document.querySelector('.anv-scene .anv-missing')")
+    assert page.locator('.anv-scene').inner_text() == 'Placeholder scene 2', 'the description went with it'
+    assert page.locator('.anv-scene img, .anv-scene a').count() == 0, 'an offer to enlarge a picture that is not there'
+    scene = page.locator('.anv-scene').bounding_box()
     assert scene['height'] > 200, 'the display collapsed'
     assert _heading(page) == 'Placeholder heading 2'
 
 
+@pytest.mark.parametrize('with_cover', [False, True])
+def test_a_cover_that_will_not_load_leaves_its_shape_and_its_description(site, campaign, open_page, with_cover):
+    if with_cover:
+        with outside_the_loop():
+            AnniversaryEntry.objects.filter(position=OPENING).update(
+                cover_image='anniversary/no.webp', cover_small='anniversary/no-small.webp', cover_alt='Placeholder cover')
+    else:
+        site.broken = {campaign[0].environment_small.url}
+    page = open_page(TROPHIES)
+    page.wait_for_function("!document.querySelector('.anv-cover img')")
+    assert page.locator('.anv-cover').inner_text() == ('Placeholder cover' if with_cover else 'Placeholder scene 0')
+    box = page.locator('.anv-cover').bounding_box()
+    assert box['width'] / box['height'] == pytest.approx(3 / 4, rel=0.02)
+
+
+# ── The two views ─────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_switching_view_keeps_the_chapter_and_back_returns(site, campaign, open_page):
+    page = open_page(HUB + '3/')
+    page.evaluate('window.stillHere = true')
+    _switch_to(page, 'Trophy List')
+    assert page.url == f'{ORIGIN}{TROPHIES}?chapter=3' and page.title() == 'Placeholder collection - Platinum Pursuit'
+    assert 'Placeholder trophy 3' in page.locator('.anv-row[aria-current]').inner_text()
+    assert page.evaluate('document.activeElement.innerText') == 'Placeholder collection'
+    _switch_to(page, 'Journey')
+    assert page.url == f'{ORIGIN}{HUB}3/' and _heading(page) == 'Placeholder heading 3'
+    assert page.evaluate('window.stillHere') is True, 'the page was reloaded'
+    page.go_back()
+    page.wait_for_function("document.querySelector('.anv-rows')")
+    assert page.url == f'{ORIGIN}{TROPHIES}?chapter=3'
+    page.go_back()
+    page.wait_for_function("document.querySelector('[data-anniversary-heading]')?.innerText === 'Placeholder heading 3'")
+    assert page.errors == []
+
+
+def test_a_row_opens_its_chapter(site, campaign, open_page):
+    page = open_page(TROPHIES)
+    page.locator('.anv-row').nth(2).focus()
+    page.keyboard.press('Enter')
+    page.wait_for_function("document.activeElement.innerText === 'Placeholder heading 2'")
+    assert page.url == f'{ORIGIN}{HUB}2/'
+    assert page.locator('[data-anniversary-heading]').bounding_box()['y'] >= 58, 'the heading is under the site bar'
+
+
+def test_locked_rows_are_not_links(site, campaign, open_page):
+    site.now = release(2)
+    page = open_page(TROPHIES)
+    assert page.locator('a.anv-row').count() == 2 and page.locator('div.anv-row').count() == 6
+
+
+def test_the_archive_opens_on_the_list_and_leads_back_to_the_journey(site, campaign, open_page):
+    site.now = AFTER
+    page = open_page()
+    assert page.locator('.anv-row').count() == 8
+    _switch_to(page, 'Journey')
+    assert page.url == f'{ORIGIN}{HUB}7/' and _heading(page) == 'Placeholder heading 7'
+
+
+def test_the_finale_arrives_on_a_page_left_open(site, campaign, open_page):
+    """Open since the ninth, pressed after the last release: both new trophies are there, together."""
+    site.now = release(7) - dt.timedelta(seconds=1)
+    page = open_page()
+    assert _heading(page) == 'Placeholder heading 6' and page.locator('.anv-rail a').count() == 6
+    site.now = release(7)
+    _choose(page, 5)
+    assert page.locator('.anv-rail a').count() == 8
+
+
+def test_a_modified_press_is_left_to_the_browser(site, campaign, open_page):
+    """htmx takes Ctrl+click on a plain `hx-get` link for itself: the page changed and no tab opened."""
+    page = open_page(TROPHIES)
+    with page.context.expect_page() as opened:
+        page.locator('.anv-row').nth(3).click(modifiers=['ControlOrMeta'])
+    opened.value.wait_for_url(f'{ORIGIN}{HUB}3/')
+    assert page.url == ORIGIN + TROPHIES and page.locator('.anv-row').count() == 8
+
+
+def test_pressing_what_is_already_selected_adds_no_history(site, campaign, open_page):
+    page = open_page(HUB + '2/')
+    _choose(page, 3)
+    before = page.evaluate('history.length')
+    for link in ('.anv-tile[aria-current]', '.anv-switch [aria-current]'):
+        with page.expect_response(lambda response: response.url.endswith('/3/')):
+            page.locator(link).click()
+        page.wait_for_function("document.activeElement.matches('[data-anniversary-heading]')")
+    assert page.evaluate('history.length') == before and page.url == f'{ORIGIN}{HUB}3/'
+
+
+# ── The enlarged picture ──────────────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('leave', ['Escape', 'button', 'press'])
+def test_the_picture_enlarges_over_the_page_and_gives_focus_back(site, campaign, open_page, leave):
+    page = open_page(HUB + '2/', width=1440, height=900)
+    page.wait_for_load_state('networkidle')
+    site.asked.clear()
+    visible = page.evaluate('document.body.getBoundingClientRect().right')      # short of the space kept for a scrollbar
+    page.locator('[data-anniversary-enlarge]').focus()
+    page.keyboard.press('Enter')
+    light = page.locator('dialog.anv-light')
+    light.locator('img').wait_for()
+    assert page.url == f'{ORIGIN}{HUB}2/'
+    assert page.evaluate("document.activeElement.textContent") == 'Close'
+    picture, screen = light.locator('img').bounding_box(), light.bounding_box()
+    assert (screen['width'], screen['height']) == pytest.approx((visible, 900), abs=1)
+    assert picture['x'] >= 0 and picture['x'] + picture['width'] <= visible, 'an edge of the picture is out of sight'
+    assert picture['width'] / picture['height'] == pytest.approx(16 / 9, rel=0.01)
+    assert picture['width'] > page.locator('.anv-scene img').bounding_box()['width'], 'not an enlargement'
+    assert light.locator('img').get_attribute('alt') == 'Placeholder scene 2'
+    if leave == 'button':
+        light.get_by_role('button', name='Close').click()
+    elif leave == 'press':
+        page.mouse.click(720, 450)
+    else:
+        page.keyboard.press('Escape')
+    page.wait_for_function("!document.querySelector('dialog.anv-light')")
+    assert page.evaluate("document.activeElement.matches('[data-anniversary-enlarge]')"), 'focus was lost'
+
+
+@pytest.mark.parametrize('width,height', [(1280, 630), (812, 375)])
+def test_the_enlarged_picture_keeps_its_shape_on_a_short_screen(site, campaign, open_page, width, height):
+    page = open_page(HUB + '2/', width=width, height=height)
+    page.locator('[data-anniversary-enlarge]').click()
+    page.wait_for_function("document.querySelector('.anv-light img').naturalWidth > 0")
+    box = page.locator('.anv-light img').bounding_box()
+    assert box['width'] / box['height'] == pytest.approx(16 / 9, rel=0.01) and box['y'] + box['height'] <= height
+
+
+def test_an_upright_phone_gets_a_taller_picture_to_pan(site, campaign, open_page):
+    page = open_page(HUB + '2/', width=375, height=812)
+    small = page.locator('.anv-scene img').bounding_box()
+    page.locator('[data-anniversary-enlarge]').click()
+    page.wait_for_function("document.querySelector('.anv-light img').getBoundingClientRect().height > 100")
+    large = page.locator('.anv-light img').bounding_box()
+    assert large['height'] > small['height'] * 2.5
+    view = page.evaluate("(() => { const v = document.querySelector('.anv-light__view'); return [v.scrollLeft, v.scrollWidth, v.clientWidth]; })()")
+    assert view[1] > view[2] and view[0] == pytest.approx((view[1] - view[2]) / 2, abs=2), 'it does not open on the middle'
+
+
 # ── Layout ────────────────────────────────────────────────────────────────────────────────────────────────────
 
+#: What both views are held to: nothing off the side, nothing too small to read or to press, no word broken in two.
+MEASURE = """() => {
+    const stage = document.querySelector('#anniversary-stage');
+    const words = [...stage.querySelectorAll('*')].filter(e => [...e.childNodes].some(n => n.nodeType === 3 && n.data.trim())
+        && e.getBoundingClientRect().width > 1);
+    const names = [...stage.querySelectorAll('.anv-tile__name, .anv-row__name')];
+    const broken = [], cut = [];
+    for (const name of names) {
+        if (name.scrollHeight > name.clientHeight + 1 && getComputedStyle(name).overflow !== 'visible') { cut.push(name.innerText); }
+        for (const text of [...name.childNodes].filter(n => n.nodeType === 3)) {
+            for (const word of text.data.matchAll(/\\S+/g)) {
+                const range = document.createRange();
+                range.setStart(text, word.index); range.setEnd(text, word.index + word[0].length);
+                if (range.getClientRects().length > 1) { broken.push(word[0]); }
+            }
+        }
+    }
+    return { page: document.documentElement.scrollWidth, broken, cut, names: names.map(n => n.textContent.trim()),
+             type: Math.min(...words.map(e => parseFloat(getComputedStyle(e).fontSize))),
+             target: Math.min(...[...stage.querySelectorAll('a')].map(a => a.getBoundingClientRect().height)),
+             right: Math.max(...[...stage.querySelectorAll('*')].map(e => e.getBoundingClientRect().right)) }; }"""
+
+
+@pytest.mark.parametrize('path', [HUB + '2/', HUB + '8/', TROPHIES])
 @pytest.mark.parametrize('width', WIDTHS)
-def test_nothing_overflows_and_the_rail_has_its_shape(site, campaign, open_page, width):
-    with outside_the_loop():
-        AnniversaryEntry.objects.filter(position=2).update(
-            trophy_name='Unreasonablylongplaceholdername without mercy',
-            heading='Placeholderheadingwithoutanyspacesatallinit')
-    page = open_page(HUB + '2/', width=width)
+def test_everything_fits_and_every_name_is_whole(site, campaign, open_page, width, path):
+    _long_names()
+    page = open_page(path, width=width)
     _settled(page)
-    found = page.evaluate("""() => {
-        const box = (s) => document.querySelector(s).getBoundingClientRect();
-        const tiles = [...document.querySelectorAll('.anv-rail > li')].map(li => li.getBoundingClientRect());
-        const targets = [...document.querySelectorAll('.anv a')].map(a => a.getBoundingClientRect().height);
-        return { page: document.documentElement.scrollWidth, rows: new Set(tiles.map(t => Math.round(t.top))).size,
-                 inRow: tiles.filter(t => Math.round(t.top) === Math.round(tiles[0].top)).length,
-                 right: Math.max(...tiles.map(t => t.right)), scene: box('.anv-show__scene').toJSON(),
-                 words: box('.anv-show__words').toJSON(), smallest: Math.min(...targets) }; }""")
+    found = page.evaluate(MEASURE)
     assert found['page'] <= width and found['right'] <= width, found
-    assert (found['rows'], found['inRow']) == ((2, 4) if width < 768 else (1, 8)), found
-    assert found['smallest'] >= 44, f'a touch target of {found["smallest"]}px'
-    scene, words = found['scene'], found['words']
-    if width >= 1024:
-        assert scene['width'] / (scene['width'] + words['width']) == pytest.approx(0.6, abs=0.02)
-        assert words['top'] == pytest.approx(scene['top'], abs=2), 'words are not beside the picture'
-    else:
-        assert words['top'] >= scene['bottom'] - 1, 'the picture is not above the words'
-        assert scene['width'] / scene['height'] == pytest.approx(16 / 9, rel=0.02), 'the landscape shape was lost'
+    assert found['type'] >= 12, f'{found["type"]}px type'
+    assert found['target'] >= 44, f'a touch target of {found["target"]}px'
+    assert found['broken'] == [] and found['cut'] == [], found
+    assert set(found['names']) == set(LONG_NAMES.values())
 
 
-def test_a_short_laptop_shows_the_picture_and_the_words_without_scrolling(site, campaign, open_page):
-    page = open_page(width=1280, height=630)
+@pytest.mark.parametrize('path', [HUB, TROPHIES])
+@pytest.mark.parametrize('width', [320, 1280])
+def test_a_locked_page_fits_too(site, campaign, open_page, width, path):
+    site.now = release(0)
+    page = open_page(path, width=width)
     _settled(page)
-    assert page.locator('[data-anniversary-heading]').bounding_box()['y'] < 630
-    assert page.locator('.anv-show__scene').bounding_box()['y'] < 400
+    found = page.evaluate(MEASURE)
+    assert found['page'] <= width and found['right'] <= width and found['type'] >= 12 and found['target'] >= 44, found
+    assert found['cut'] == []
+
+
+def test_a_word_with_no_end_never_pushes_the_page_wide(site, campaign, open_page):
+    with outside_the_loop():
+        AnniversaryEntry.objects.filter(position=2).update(trophy_name='Unreasonablylongplaceholdernamewithoutmercy',
+                                                           heading='Placeholderheadingwithoutanyspacesatallinit')
+        AnniversaryEntry.objects.filter(position=0).update(collection_title='Placeholdercollectionwithoutanyspaces')
+    for path in (HUB + '2/', TROPHIES):
+        page = open_page(path, width=320)
+        assert page.evaluate(MEASURE)['page'] <= 320
+
+
+@pytest.mark.parametrize('width', WIDTHS)
+def test_the_timeline_has_its_shape(site, campaign, open_page, width):
+    page = open_page(HUB + '2/', width=width)
+    tops = page.evaluate("[...document.querySelectorAll('.anv-rail > li')].map(li => Math.round(li.getBoundingClientRect().top))")
+    assert (len(set(tops)), tops.count(tops[0])) == ((2, 4) if width < 768 else (1, 8))
+
+
+@pytest.mark.parametrize('width,height', [(320, 640), (375, 812), (812, 375), (768, 1024), (1280, 630), (1440, 900), (1920, 1080)])
+def test_the_picture_is_whole_and_fits_the_screen(site, campaign, open_page, width, height):
+    """Its own shape at every size, and nothing in front of it but the one small mark."""
+    page = open_page(HUB + '2/', width=width, height=height)
+    _settled(page)
+    frame, image = page.locator('.anv-scene__frame').bounding_box(), page.locator('.anv-scene img').bounding_box()
+    assert image['width'] / image['height'] == pytest.approx(16 / 9, rel=0.01), 'cropped or letterboxed'
+    assert image == pytest.approx(frame, abs=1)
+    if height >= 600:
+        assert image['y'] + image['height'] <= height, 'the bottom of the picture is off the first screen'
+    if width in (320, 375, 768):
+        assert image['width'] >= width - 60, 'narrower than it needs to be'
+    if width == 1280:
+        assert image['height'] >= 440, 'a short laptop shrank the picture to a stamp'
 
 
 @pytest.mark.parametrize('width,chosen', [(1440, 'environment_image'), (375, 'environment_small')])
@@ -322,22 +537,3 @@ def test_the_homepage_card_fits_every_state(site, campaign, open_page, state, wi
     button = page.locator('.anv-invite a')
     assert button.bounding_box()['height'] >= 44
     assert button.get_attribute('href') == HUB
-
-
-def test_the_picture_meets_longer_words_then_stays_with_them(site, campaign, open_page):
-    """Beside a long chapter the picture used to end early and leave a dead block under it."""
-    def picture(paragraphs):
-        with outside_the_loop():
-            AnniversaryEntry.objects.filter(position=2).update(body='\n\n'.join(['Placeholder words. ' * 8] * paragraphs))
-        page = open_page(HUB + '2/', width=1280, height=800)
-        _settled(page)
-        return page, page.locator('.anv-show__scene img').bounding_box(), page.locator('.anv-show__words').bounding_box()
-
-    page, image, words = picture(3)
-    assert image['height'] == pytest.approx(words['height'], abs=30), 'a gap under the picture'
-    assert image['x'] + image['width'] <= words['x'] + 1, 'the picture covers the words'
-    page, image, words = picture(14)
-    assert image['height'] <= 800 * 0.66 + 1 < words['height']
-    assert image['x'] + image['width'] <= words['x'] + 1, 'the picture covers the words'
-    page.evaluate('window.scrollTo({top: 500, behavior: "instant"})')
-    assert page.locator('.anv-show__scene img').bounding_box()['y'] == pytest.approx(72, abs=1), 'it scrolled away'

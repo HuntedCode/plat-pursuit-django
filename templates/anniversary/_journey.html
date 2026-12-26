@@ -1,0 +1,102 @@
+{% comment %} The Journey: one chapter's picture, whole and as large as the screen allows, then the timeline, then its words.
+{% endcomment %}
+<section class="anv-journey card bg-base-200/90 border-2 border-base-300 shadow-lg shadow-neutral mb-3" data-grade="{{ entry.grade }}">
+    <header class="anv-mast">
+        <div class="anv-mast__words">
+            <p class="anv-kicker">{{ collection }}<span aria-hidden="true"> / </span><span class="anv-kicker__at">{% if is_opening %}Introduction{% elif entry.grade == 'platinum' %}Platinum{% else %}Chapter {{ entry.position }}{% endif %}</span></p>
+            <h1 class="anv-title" tabindex="-1" data-anniversary-heading>{{ entry.title }}</h1>
+        </div>
+        {% include 'anniversary/_switch.html' %}
+    </header>
+
+    <div class="anv-scene">
+        <a class="anv-scene__frame" href="{{ scene.environment_image.url }}" data-anniversary-enlarge>
+            <img src="{{ scene.environment_image.url }}"
+                 {% if scene.environment_small %}srcset="{{ scene.environment_small.url }} 800w, {{ scene.environment_image.url }} 1600w" sizes="(min-width: 1280px) 1200px, 100vw"{% endif %}
+                 alt="{{ scene.environment_alt }}" width="1600" height="900" fetchpriority="high">
+            <span class="anv-scene__cue"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg><span class="max-md:sr-only">View artwork</span></span>
+        </a>
+    </div>
+
+    <nav class="anv-timeline" aria-label="Anniversary trophies">
+        <div class="anv-timeline__head">
+            {% with address=opening.get_absolute_url|add:suffix %}
+            <a class="anv-link" href="{{ address }}" hx-get="{{ address }}"{% if is_opening %} aria-current="true" hx-push-url="false"{% endif %}><span class="max-md:sr-only">Introduction:&nbsp;</span>{{ opening.heading }}</a>
+            {% endwith %}
+            <p>{{ unlocked }} of {{ total }} unlocked together</p>
+        </div>
+        <ol class="anv-rail" role="list">
+            {% for slot in slots %}
+            <li{% if slot.entry %} class="is-open"{% endif %}>
+                {% if slot.entry %}
+                {% with address=slot.entry.get_absolute_url|add:suffix %}
+                <a href="{{ address }}" hx-get="{{ address }}" class="anv-tile" data-grade="{{ slot.entry.grade }}"{% if slot.entry == entry %} aria-current="step" hx-push-url="false"{% endif %}>
+                    <span class="anv-tile__node"><img src="{{ slot.entry.trophy_small.url }}" alt="" width="192" height="192"></span>
+                    <span class="sr-only">Trophy {{ slot.position }} of {{ total }}, {{ slot.entry.grade_label }}: </span>
+                    <span class="anv-tile__name">{{ slot.entry.trophy_name }}</span>
+                </a>
+                {% endwith %}
+                {% else %}
+                <div class="anv-tile anv-tile--locked">
+                    <span class="anv-tile__node">{% include 'anniversary/_lock.html' %}</span>
+                    <span class="sr-only">Trophy {{ slot.position }} of {{ total }}, locked: </span>
+                    <span class="anv-tile__name">{% if slot.position == total %}<b>Platinum</b> {% endif %}{% if slot.at %}<span class="sr-only">opens </span><span class="anv-tile__line">{{ slot.day }}</span> <span class="anv-tile__line">{{ slot.time }}</span>{% else %}Coming soon{% endif %}</span>
+                </div>
+                {% endif %}
+            </li>
+            {% endfor %}
+        </ol>
+    </nav>
+</section>
+
+<article class="anv-story card bg-base-200/90 border-2 border-base-300 shadow-lg shadow-neutral mb-3{% if is_opening %} anv-story--opening{% endif %}" data-grade="{{ entry.grade }}">
+    {% if not is_opening %}
+    <div class="anv-award">
+        <img class="anv-award__art" src="{{ entry.trophy_small.url }}" srcset="{{ entry.trophy_small.url }} 192w, {{ entry.trophy_image.url }} 512w" sizes="(min-width: 1024px) 176px, 88px" alt="{{ entry.trophy_alt }}" width="512" height="512">
+        <div class="min-w-0">
+            <p class="anv-grade">{{ entry.grade_label }} trophy</p>
+            <h2 class="anv-award__name">{{ entry.trophy_name }}</h2>
+            <p class="anv-award__desc">{{ entry.trophy_description }}</p>
+            <p class="anv-award__when">Unlocked together <span>{{ slot.date }}</span></p>
+        </div>
+    </div>
+    {% endif %}
+
+    <div class="anv-words">
+        <div class="anv-words__body">{{ entry.body|linebreaks }}</div>
+
+        {% if entry.prompt or entry.link_url %}
+        <div class="anv-words__next">
+            {% if entry.prompt %}<p>{{ entry.prompt }}</p>{% endif %}
+            {% if entry.link_url %}<a class="pp-cta" href="{{ entry.link_url }}">{{ entry.link_label }}</a>{% endif %}
+        </div>
+        {% endif %}
+
+        {% if platinum %}
+        {% with address=platinum.get_absolute_url|add:suffix %}
+        <a class="anv-plat" data-grade="platinum" href="{{ address }}" hx-get="{{ address }}">
+            <img src="{{ platinum.trophy_small.url }}" alt="" width="192" height="192">
+            <span class="min-w-0"><span class="anv-grade">Platinum unlocked together</span><span class="anv-award__name">{{ platinum.trophy_name }}</span></span>
+            <span class="anv-plat__go" aria-hidden="true">&rarr;</span>
+        </a>
+        {% endwith %}
+        {% endif %}
+
+        <nav class="anv-steps" aria-label="Previous and next">
+            {% if previous %}
+            {% with address=previous.get_absolute_url|add:suffix %}
+            <a class="anv-step" href="{{ address }}" hx-get="{{ address }}" rel="prev"><small>&larr; Previous</small><span>{{ previous.title }}</span></a>
+            {% endwith %}
+            {% endif %}
+            {% if following %}
+            {% with address=following.get_absolute_url|add:suffix %}
+            <a class="anv-step anv-step--next" href="{{ address }}" hx-get="{{ address }}" rel="next"><small>Next &rarr;</small><span>{{ following.title }}</span></a>
+            {% endwith %}
+            {% elif upcoming %}
+            <p class="anv-step anv-step--next anv-step--locked"><small>Next</small><span>{% if upcoming.at %}Opens {{ upcoming.day }}, <span>{{ upcoming.time }}</span>{% else %}Coming soon{% endif %}</span></p>
+            {% else %}
+            <a class="anv-step anv-step--next" href="{{ trophies_url }}" hx-get="{{ trophies_url }}"><small>The full set &rarr;</small><span>Trophy List</span></a>
+            {% endif %}
+        </nav>
+    </div>
+</article>

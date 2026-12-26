@@ -8,7 +8,7 @@ from django.views.generic import TemplateView, View
 
 from trophies.mixins import StaffRequiredMixin
 from trophies.util_modules.cache import redis_client
-from anniversary.campaign import invitation, preview_invitation
+from anniversary.campaign import invitation, preview_invitation, previewing_campaign
 from core import whats_new
 from core.previews import previewing
 from core.services import home_service
@@ -229,7 +229,7 @@ class HomeView(TemplateView):
         context['home_state'] = state
         # The anniversary card, on every state. None almost always; see anniversary/campaign.py.
         context['anniversary_invitation'] = (
-            preview_invitation() if previewing(self.request, 'anniversary') else invitation())
+            preview_invitation() if previewing_campaign(self.request) else invitation())
 
         if state == 'synced':
             # The gamification Home: a glanceable Pursuer landing that routes into the

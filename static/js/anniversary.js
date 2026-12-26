@@ -1,10 +1,15 @@
 /**
- * The anniversary hub's keyboard and failure manners. The page works without this file: every trophy is a link.
+ * The anniversary's keyboard and failure manners, and the enlarged picture. The pages work without this file: every
+ * trophy, chapter and view is a link, and so is the picture.
  *
- * - After a selection swaps the display in, focus moves to the chapter heading. The link that was pressed has just
+ * - After a selection swaps the display in, focus moves to the page's heading. The link that was pressed has just
  *   been replaced, and without this a keyboard reader is dropped back at the top of the page.
+ * - Ctrl, Cmd, Shift or Alt with a press belongs to the browser: a new tab, a new window, a download. htmx takes those
+ *   presses for itself on any link that is not boosted, so they are kept from it.
  * - If a selection fails (the campaign was switched off, the network dropped), follow the link as an ordinary
  *   navigation, so the reader gets a real page rather than a button that does nothing.
+ * - The picture opens over the page instead of leaving it. Nothing is fetched until it is pressed, and then only if the
+ *   screen can use a larger copy than the page did.
  * - A picture that will not load steps aside for the backdrop drawn behind it, leaving its description in its place.
  */
 (function () {
@@ -29,6 +34,13 @@
         heading.scrollIntoView({ block: 'nearest', behavior: calm ? 'auto' : 'smooth' });
     });
 
+    const isTheBrowsers = (event) => event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey;
+
+    // Capture, and on the document: it has to be stopped before it reaches the link htmx is listening on.
+    document.addEventListener('click', (event) => {
+        if (isTheBrowsers(event) && event.target.closest(`#${STAGE_ID} a[hx-get]`)) { event.stopPropagation(); }
+    }, true);
+
     const followTheLink = (event) => {
         if (!isSelection(event)) { return; }
         selecting = false;
@@ -37,12 +49,67 @@
     document.body.addEventListener('htmx:responseError', followTheLink);
     document.body.addEventListener('htmx:sendError', followTheLink);
 
+    // ── The enlarged picture ──
+
+    const enlarge = (link, picture) => {
+        const dialog = document.createElement('dialog');
+        dialog.className = 'anv-light';
+        dialog.setAttribute('aria-label', 'Artwork');
+
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.className = 'anv-light__close';
+        close.textContent = 'Close';
+
+        const view = document.createElement('div');
+        view.className = 'anv-light__view';
+        view.tabIndex = 0;      // it scrolls on a phone, so the keyboard must be able to reach it
+        view.setAttribute('role', 'group');
+        view.setAttribute('aria-label', 'Enlarged picture');
+        const copy = new Image(picture.width, picture.height);
+        copy.alt = picture.alt;
+        // On an upright phone it fills the height, so it is drawn far wider than the screen.
+        copy.sizes = `${Math.ceil(Math.max(window.innerWidth, window.innerHeight))}px`;
+        copy.srcset = picture.srcset;
+        copy.src = picture.src;
+        copy.addEventListener('error', () => dialog.close());
+        view.append(copy);
+
+        dialog.append(close, view);
+        close.addEventListener('click', () => dialog.close());
+        view.addEventListener('click', () => dialog.close());      // anywhere: the picture leaves little room beside it
+        dialog.addEventListener('close', () => {      // Escape lands here too
+            dialog.remove();
+            link.focus({ preventScroll: true });
+        });
+        document.body.append(dialog);
+        dialog.showModal();
+        view.scrollLeft = (view.scrollWidth - view.clientWidth) / 2;
+    };
+
+    document.addEventListener('click', (event) => {
+        const link = event.target.closest('[data-anniversary-enlarge]');
+        if (!link || isTheBrowsers(event)) { return; }
+        const picture = link.querySelector('img');
+        if (!picture || !window.HTMLDialogElement) { return; }
+        event.preventDefault();
+        enlarge(link, picture);
+    });
+
+    // ── A picture that will not load ──
+
     const stepAside = (img) => {
         if (!img.alt) { img.hidden = true; return; }
+        const scene = img.closest('.anv-scene__frame');
         const words = document.createElement('p');
-        words.className = img.closest('.anv-show__scene') ? 'anv-missing' : 'sr-only';
+        words.className = scene ? 'anv-missing' : 'sr-only';
         words.textContent = img.alt;
-        img.replaceWith(words);
+        if (!scene) { img.replaceWith(words); return; }
+        // There is nothing to enlarge, so the frame stops being a link.
+        const frame = document.createElement('div');
+        frame.className = scene.className;
+        frame.append(words);
+        scene.replaceWith(frame);
     };
     // Capture: an image's error does not bubble.
     document.addEventListener('error', (event) => {

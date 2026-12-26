@@ -19,14 +19,19 @@ MAX_UPLOAD_MB = 25
 
 #: 16:9, with room for an export that is a pixel or two out.
 LANDSCAPE = 16 / 9
+#: 3:4, the shape of every game cover on the site.
+PORTRAIT = 3 / 4
 RATIO_TOLERANCE = 0.02
 
 ENVIRONMENT_WIDTHS = (1600, 800)
 TROPHY_WIDTHS = (512, 192)
 SOCIAL_WIDTH = 1200
+COVER_WIDTHS = (600, 300)
+#: Above the larger copy, so a cover is always scaled down to it and never up.
+COVER_MIN_WIDTH = 900
 
 #: Bytes each delivered size aims for. A target, not a promise: see `_encode`.
-BUDGETS = {1600: 250_000, 800: 90_000, 512: 50_000, 192: 15_000, SOCIAL_WIDTH: 300_000}
+BUDGETS = {1600: 250_000, 800: 90_000, 512: 50_000, 192: 15_000, SOCIAL_WIDTH: 300_000, 600: 110_000, 300: 40_000}
 
 #: Tried in order until one meets the budget. The last is the floor: very busy art goes over budget rather than
 #: below the quality where a painted sky starts to band.
@@ -62,11 +67,15 @@ def _encode(img, width, fmt='WEBP'):
     return out.getvalue()
 
 
-def _require_landscape(img, min_width):
+def _require(img, min_width, ratio, like):
     if img.width < min_width:
         raise ValidationError(f'That image is {img.width} px wide. It needs at least {min_width} px.')
-    if abs(img.width / img.height - LANDSCAPE) > LANDSCAPE * RATIO_TOLERANCE:
-        raise ValidationError(f'That image is {img.width} x {img.height}. It needs to be 16:9, like 1920 x 1080.')
+    if abs(img.width / img.height - ratio) > ratio * RATIO_TOLERANCE:
+        raise ValidationError(f'That image is {img.width} x {img.height}. It needs to be {like}.')
+
+
+def _require_landscape(img, min_width):
+    _require(img, min_width, LANDSCAPE, '16:9, like 1920 x 1080')
 
 
 def environment_sizes(upload):
@@ -86,6 +95,13 @@ def trophy_sizes(upload):
     if img.getchannel('A').getextrema()[0] == 255:
         raise ValidationError('That image has no transparency. Export the trophy as a PNG on a transparent background.')
     return tuple(_encode(img, width) for width in TROPHY_WIDTHS)
+
+
+def cover_sizes(upload):
+    """(large, small) WebP bytes of a 3:4 cover."""
+    img = _open(upload)
+    _require(img, COVER_MIN_WIDTH, PORTRAIT, '3:4, like 1200 x 1600')
+    return tuple(_encode(img.convert('RGB'), width) for width in COVER_WIDTHS)
 
 
 def social_card(upload):

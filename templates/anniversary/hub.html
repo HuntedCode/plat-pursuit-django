@@ -3,11 +3,11 @@
 
 {% comment %} THE ANNIVERSARY HUB. The page around the display; everything that changes with the selection lives in
 _stage.html, which an htmx request swaps whole. Rules for what may appear here: a locked trophy reaches these templates
-as a bare number (anniversary/campaign.py), so there is nothing to leak. `campaign` is set in the team preview only.
+as a number and a date (anniversary/campaign.py), so there is nothing to leak. `campaign` is set in the preview only.
 
 Link previews use the campaign's one neutral image on every address, so sharing a chapter never spoils its art. {% endcomment %}
 
-{% block title %}{{ entry.heading|default:"Anniversary" }}{% endblock %}
+{% block title %}{{ seo_title|default:"Anniversary" }}{% endblock %}
 {% block robots %}{% if preview %}noindex, nofollow{% else %}{{ block.super }}{% endif %}{% endblock %}
 {% block og_type %}article{% endblock %}
 {% block og_image %}{% if social_url %}{{ social_url }}{% else %}{{ block.super }}{% endif %}{% endblock %}

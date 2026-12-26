@@ -1,0 +1,57 @@
+{% extends "admin/base_site.html" %}
+
+{% comment %} Everything the campaign will say, in order, as plain text. A blank that has a fallback says what it will be. {% endcomment %}
+
+{% block breadcrumbs %}<div class="breadcrumbs"><a href="{% url 'admin:index' %}">Home</a> &rsaquo; <a href="{% url 'admin:anniversary_anniversaryentry_changelist' %}">Anniversary entries</a> &rsaquo; Proof sheet</div>{% endblock %}
+
+{% block extrastyle %}{{ block.super }}
+<style>
+.proof { max-width: 900px; margin-bottom: 28px; padding: 16px; border: 1px solid var(--hairline-color); break-inside: avoid; }
+.proof h2 { margin: 0 0 10px; font-size: 18px; }
+.proof dl { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 8px 16px; margin: 0; }
+.proof dt { font-weight: 700; color: var(--body-quiet-color); }
+.proof dd { margin: 0; font-size: 14px; white-space: pre-line; overflow-wrap: anywhere; }
+.proof dd img { display: block; max-width: 320px; height: auto; margin-bottom: 6px; }
+.proof .needs { margin: 0 0 10px; font-weight: 700; color: var(--error-fg); }
+@media (max-width: 700px) { .proof dl { grid-template-columns: minmax(0, 1fr); gap: 2px; } .proof dd { margin-bottom: 10px; } }
+</style>
+{% endblock %}
+
+{% block content %}
+<p>All times are US Eastern. {% if campaign.grade_totals %}The set: {% for grade, label, count in campaign.grade_totals %}{{ count }} {{ label }}{% if not forloop.last %}, {% endif %}{% endfor %}.{% else %}Grade totals stay off the Trophy List until every chapter has a grade.{% endif %}</p>
+{% for entry in entries %}
+<section class="proof">
+    <h2><a href="{% url 'admin:anniversary_anniversaryentry_change' entry.pk %}">{{ entry }}</a></h2>
+    {% if entry.missing %}<p class="needs">Still needs: {{ entry.missing|join:", " }}</p>{% endif %}
+    <dl>
+        <dt>Release time</dt><dd>{% if entry.position == 8 %}With the seventh trophy{% else %}{{ entry.release_at|date:"l, F j, Y, g:i A"|default:"(blank)" }}{% endif %}</dd>
+        {% if entry.position == 0 %}
+        <dt>Collection title</dt><dd>{{ entry.collection_title|default:default_title }}{% if not entry.collection_title %} (standard wording){% endif %}</dd>
+        <dt>Collection introduction</dt><dd>{{ entry.collection_intro|default:default_intro }}{% if not entry.collection_intro %} (standard wording){% endif %}</dd>
+        <dt>Cover</dt><dd>{% if entry.cover_small %}<img src="{{ entry.cover_small.url }}" alt="">{{ entry.cover_alt }}{% else %}None: the opening's picture is cropped to fit{% endif %}</dd>
+        {% else %}
+        <dt>Trophy name</dt><dd>{{ entry.trophy_name|default:"(blank)" }}{% if entry.trophy_name %} ({{ entry.trophy_name|length }} characters){% endif %}</dd>
+        <dt>Grade</dt><dd>{{ entry.grade_label|default:"(blank)" }}</dd>
+        <dt>Trophy description</dt><dd>{{ entry.trophy_description|default:"(blank)" }}</dd>
+        <dt>Trophy artwork</dt><dd>{% if entry.trophy_small %}<img src="{{ entry.trophy_small.url }}" alt="" width="96">{{ entry.trophy_alt|default:"(no description)" }}{% else %}(blank){% endif %}</dd>
+        {% endif %}
+        {% if entry.position != 8 %}
+        <dt>Heading</dt><dd>{{ entry.heading|default:"(blank)" }}</dd>
+        <dt>Picture</dt><dd>{% if entry.environment_small %}<img src="{{ entry.environment_small.url }}" alt="">{{ entry.environment_alt|default:"(no description)" }}{% else %}(blank){% endif %}</dd>
+        {% endif %}
+        <dt>{% if entry.position == 8 %}Closing message{% else %}Text{% endif %}</dt><dd>{{ entry.body|default:"(blank)" }}</dd>
+        {% if entry.prompt %}<dt>Discussion prompt</dt><dd>{{ entry.prompt }}</dd>{% endif %}
+        {% if entry.link_url %}<dt>Link</dt><dd>{{ entry.link_label }} ({{ entry.link_url }})</dd>{% endif %}
+        {% if entry.position == 0 %}
+        <dt>Homepage card</dt><dd>{% if entry.invitation_title %}{{ entry.invitation_title }}
+{{ entry.invitation_text }}
+Button: {{ entry.invitation_label }}
+Ends: {{ entry.invitation_ends_at|date:"l, F j, Y, g:i A" }}{% else %}None{% endif %}</dd>
+        <dt>Link preview image</dt><dd>{% if entry.social_image %}<img src="{{ entry.social_image.url }}" alt="">{% else %}None: links use the site's standard image{% endif %}</dd>
+        {% endif %}
+    </dl>
+</section>
+{% empty %}
+<p>Nothing has been entered yet.</p>
+{% endfor %}
+{% endblock %}

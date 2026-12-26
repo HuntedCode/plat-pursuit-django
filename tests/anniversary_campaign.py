@@ -4,7 +4,8 @@ NOTHING HERE IS, OR MAY BECOME, REAL CAMPAIGN CONTENT. This repository is public
 words are filler, the art is flat colour, and the dates are in 2031.
 
 Every entry's words carry its position ("Placeholder heading 3"), which is what lets the confidentiality tests search
-a page for anything belonging to a trophy that is still locked.
+a page for anything belonging to a trophy that is still locked. The collection's title is public from the opening and
+carries no number.
 """
 import datetime as dt
 from io import BytesIO
@@ -49,7 +50,9 @@ def make_entry(position, images=True, **overrides):
     markup and saves encoding eighteen pictures."""
     fields = {'position': position, 'heading': f'Placeholder heading {position}',
               'body': f'Placeholder body {position}.\n\nSecond paragraph {position}.'}
-    if position != PLATINUM:
+    if position == PLATINUM:
+        del fields['heading']
+    else:
         fields |= {'release_at': release(position), 'environment_alt': f'Placeholder scene {position}'}
     if position != OPENING:
         fields |= {'trophy_name': f'Placeholder trophy {position}', 'trophy_alt': f'Placeholder art {position}',
@@ -57,7 +60,8 @@ def make_entry(position, images=True, **overrides):
     if position in CHAPTERS:
         fields['trophy_grade'] = GRADES[position]
     if position == OPENING:
-        fields |= {'is_active': True, 'invitation_title': 'Placeholder invitation', 'invitation_label': 'Take a look',
+        fields |= {'collection_title': 'Placeholder collection', 'collection_intro': 'Placeholder collection line.',
+                   'is_active': True, 'invitation_title': 'Placeholder invitation', 'invitation_label': 'Take a look',
                    'invitation_text': 'Placeholder invitation text.', 'invitation_ends_at': INVITATION_ENDS}
     entry = AnniversaryEntry(**(fields | overrides))
     if images:

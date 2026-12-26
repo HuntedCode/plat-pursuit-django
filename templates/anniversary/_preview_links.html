@@ -1,0 +1,3 @@
+{% comment %} The hub at each release, the second it happens. Shared by the preview bar and the admin. {% endcomment %}
+{% url 'anniversary' as hub %}
+{% for label, at in campaign.moments %}<a class="underline" href="{{ hub }}?preview=anniversary&amp;at={{ at|urlencode }}">{{ label }}</a> {% endfor %}

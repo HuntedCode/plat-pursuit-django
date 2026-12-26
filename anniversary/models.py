@@ -1,16 +1,18 @@
 """The anniversary campaign's content: one table, one row per position.
 
-    0      the opening: the introduction, plus the campaign's own settings (the switch, the homepage invitation,
-           the link-preview image). One row holds both because the campaign cannot be open without an opening.
+    0      the opening: the introduction, plus the campaign's own settings (the switch, the collection's title and
+           cover, the homepage invitation, the link-preview image). One row holds both because the campaign cannot be
+           open without an opening.
     1-7    the editorial trophies, each with its chapter and its own release time.
-    8      the Platinum. NO release time, by constraint: it unlocks with the seventh trophy (`campaign.py`).
+    8      the Platinum. NO release time, by constraint: it unlocks with the seventh trophy (`campaign.py`). It has no
+           chapter either: a closing message, shown with the seventh's picture.
 
 Content only. Nothing here records a visitor, an account or an award.
 
 ROWS MAY BE SAVED UNFINISHED, because content is staged a piece at a time. `missing()` names what a row still
 lacks, and an unfinished row is never released, whatever its release time says. What `clean()`
 refuses is a contradiction: switching on without a finished opening, half a link, half a homepage card, a card that
-ends before it starts, a Platinum with a release time, or a picture of the wrong shape.
+ends before it starts, a cover nobody has described, a Platinum with a release time, or a picture of the wrong shape.
 """
 from uuid import uuid4
 
@@ -32,11 +34,16 @@ CHAPTERS = range(1, FINAL_CHAPTER + 1)
 TROPHIES = range(1, PLATINUM + 1)
 POSITION_COUNT = PLATINUM + 1
 
+#: What the Trophy List is called until the opening gives it a title and an introduction of its own.
+DEFAULT_TITLE = 'Platinum Pursuit Anniversary'
+DEFAULT_INTRO = 'Eight community trophies. When one unlocks, it unlocks for everyone.'
+
 #: Each upload field, and what it becomes: (render function, the fields its sizes are written to).
 _UPLOADS = {
     'environment_image': (images.environment_sizes, ('environment_image', 'environment_small')),
     'trophy_image': (images.trophy_sizes, ('trophy_image', 'trophy_small')),
     'social_image': (images.social_card, ('social_image',)),
+    'cover_image': (images.cover_sizes, ('cover_image', 'cover_small')),
 }
 
 
@@ -114,6 +121,20 @@ class AnniversaryEntry(models.Model):
     is_active = models.BooleanField(
         'campaign is on', default=False,
         help_text='Off: the pages are unavailable and the homepage shows nothing, whatever the release times say.')
+    collection_title = models.CharField(
+        max_length=80, blank=True,
+        help_text=f'The name of the whole set, public from the opening. Blank: "{DEFAULT_TITLE}".')
+    collection_intro = models.CharField(
+        'collection introduction', max_length=200, blank=True,
+        help_text=f'One line under the title. Blank: "{DEFAULT_INTRO}"')
+    cover_image = models.ImageField(
+        'cover artwork', upload_to=_media_path, blank=True,
+        help_text='Optional. 3:4 portrait, sRGB, ideally 1200 x 1600 and at least 900 px wide. Public from the opening, so '
+                  'keep it free of spoilers. Without one, the opening\'s picture is cropped around its focal point.')
+    cover_small = models.ImageField(upload_to=_media_path, blank=True, editable=False)
+    cover_alt = models.CharField(
+        'cover description', max_length=250, blank=True,
+        help_text='What the cover shows, for people who cannot see it.')
     invitation_title = models.CharField(
         max_length=80, blank=True, help_text='Homepage card. Leave blank for no homepage card.')
     invitation_text = models.CharField(max_length=200, blank=True)
@@ -154,11 +175,20 @@ class AnniversaryEntry(models.Model):
     def grade_label(self):
         return self.grade.capitalize()
 
+    @property
+    def title(self):
+        """What the page about this entry is called. The Platinum has no chapter, so it goes by its trophy's name."""
+        return self.trophy_name if self.position == PLATINUM else self.heading
+
     def missing(self):
-        """What this entry still needs before it can be public, in the words the admin uses. [] when finished."""
-        needs = {'heading': 'heading', 'body': 'text'}
-        if self.position != PLATINUM:      # the Platinum borrows the final chapter's picture when it has none
-            needs |= {'release_at': 'release time', 'environment_image': 'environment image'}
+        """What this entry still needs before it can be public, in the words the admin uses. [] when finished.
+
+        The collection's title, introduction and cover are not here: each has a fallback, so none can hold up a release.
+        """
+        needs = {'body': 'text'}
+        if self.position != PLATINUM:      # it has no chapter of its own
+            needs = {'heading': 'heading', **needs, 'release_at': 'release time',
+                     'environment_image': 'environment image'}
         if self.position != OPENING:
             needs |= {'trophy_name': 'trophy name', 'trophy_description': 'trophy description',
                       'trophy_image': 'trophy artwork'}
@@ -183,6 +213,8 @@ class AnniversaryEntry(models.Model):
                 errors['is_active'] = f'The opening is not finished. Still needed: {", ".join(self.missing())}.'
             if self.invitation_title and not (self.invitation_label and self.invitation_ends_at):
                 errors['invitation_title'] = 'A homepage card needs a button label and an end time.'
+            if self.cover_image and not self.cover_alt:
+                errors['cover_alt'] = 'Describe the cover, for people who cannot see it.'
             if self.release_at and self.invitation_ends_at and self.invitation_ends_at <= self.release_at:
                 errors['invitation_ends_at'] = 'The homepage card would end before the opening releases, so never show.'
         self._rendered = {}
