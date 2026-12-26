@@ -1,5 +1,6 @@
 from django.contrib.sitemaps import Sitemap
 from django.urls import reverse
+from anniversary.campaign import Campaign
 from challenges.models import Challenge
 from gamelists.models import GameList as RebuiltGameList
 from trophies.models import Game, Profile, Checklist, Roadmap
@@ -30,6 +31,8 @@ class StaticViewSitemap(Sitemap):
             # placeholder at the same URL, which is the reason to advertise them explicitly: a crawler
             # that saw the placeholder needs a reason to come back.
             'challenges', 'challenges_hall_of_fame',
+            # Only once it is public: before that the address is a 404, and advertising it would announce it.
+            *(['anniversary'] if Campaign.load().is_open else []),
         ]
 
     def location(self, item):

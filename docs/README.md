@@ -60,6 +60,7 @@ Self-contained feature documentation. Read the relevant doc when working on that
 |-----|-------------|
 | [Marks & Roles](features/marks-and-roles.md) | Site-wide name marks (staff/mod/supporter), precedence, the display_mark denorm, the role split |
 | [Support Roadmap](features/support-roadmap.md) | The public roadmap: certainty tiers, content constants, no-dates rules, the storefront band |
+| [Anniversary Hub](features/anniversary.md) | The commemorative hub at `/anniversary/2027/`: clock-driven chapter releases, content entry in the admin, artwork preparation, the team preview, activation and rollback |
 | [Badge Art Reveal](features/badge-art-reveal.md) | Community platinum-driven badge-artwork reveal event: site-wide progress banner + event page (carousel + grid), art auto-released as the community earns badge platinums |
 | [Challenge Systems](features/challenge-systems.md) | **Rebuilt from scratch, live and open to everyone (beta ended 2026-10).** Three types: A-Z and Job Coverage atomised on `Contract`, plus the Plat Calendar atomised on a DATE. The catch-up rules (scarcity hatch + first-run history import), detection, the Calendar's one lens (shovelware-free platinums) and completion model, the Challenge Optimizer (plan both boards at once), and what is not built yet |
 | [Comment System (Legacy)](features/comment-system.md) | Read-only legacy: surviving moderation/vote endpoints, why no new comments are accepted |
