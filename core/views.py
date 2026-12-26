@@ -8,7 +8,9 @@ from django.views.generic import TemplateView, View
 
 from trophies.mixins import StaffRequiredMixin
 from trophies.util_modules.cache import redis_client
+from anniversary.campaign import invitation, preview_invitation
 from core import whats_new
+from core.previews import previewing
 from core.services import home_service
 from trophies.services.career_service import claim_board_url
 from core.services.site_heartbeat import get_cached_heartbeat
@@ -193,8 +195,6 @@ class HomeView(TemplateView):
         the beta requires logging in, so reviewers need a door. Team-gated: the param is
         harmless (the landing is cached community data), but the front door should not grow an
         undocumented public mode."""
-        from core.previews import previewing
-
         return previewing(self.request, 'landing')
 
     def _team_previewing_syncing(self):
@@ -203,8 +203,6 @@ class HomeView(TemplateView):
         syncing hero is an onboarding surface worth reviewing. Note: a synced
         previewer has trophies, so `is_initial_sync` renders False -- the DEBUG dev panel on
         the page covers the initial-sync copy path."""
-        from core.previews import previewing
-
         return previewing(self.request, 'syncing')
 
     def _resolve_state(self):
@@ -229,6 +227,9 @@ class HomeView(TemplateView):
         context = super().get_context_data(**kwargs)
         state = self._resolve_state()
         context['home_state'] = state
+        # The anniversary card, on every state. None almost always; see anniversary/campaign.py.
+        context['anniversary_invitation'] = (
+            preview_invitation() if previewing(self.request, 'anniversary') else invitation())
 
         if state == 'synced':
             # The gamification Home: a glanceable Pursuer landing that routes into the
@@ -242,8 +243,6 @@ class HomeView(TemplateView):
             # not yet greeted (ui_flags), fully dormant while PP_LAUNCH_DATE is unset.
             # ?preview=launch-welcome (team-gated, mirroring the other preview doors) forces
             # it so the modal can be reviewed on prod without shell surgery.
-            from core.previews import previewing
-
             user = self.request.user
             context['show_launch_welcome'] = bool(
                 settings.PP_LAUNCH_DATE

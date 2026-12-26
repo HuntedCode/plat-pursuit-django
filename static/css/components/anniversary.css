@@ -1,0 +1,89 @@
+/* ============================================================================
+ * ANNIVERSARY -- the hub at /anniversary/2027/ and its homepage card.
+ *
+ * One accent at a time: the selected trophy's metal (`--anv-c`), carried by its tile, its label and the edge of the
+ * display. Everything else is the house surface, so the environment art is the only loud thing on the page.
+ * ========================================================================== */
+.anv, .anv-invite { --anv-c: var(--pp-primary); }
+.anv [data-grade="bronze"] { --anv-c: var(--pp-metal-bronze); }
+.anv [data-grade="silver"] { --anv-c: var(--pp-metal-silver); }
+.anv [data-grade="gold"] { --anv-c: var(--pp-metal-gold); }
+.anv [data-grade="platinum"] { --anv-c: var(--pp-metal-platinum); }
+
+.anv-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 24px; }
+.anv-head__progress { flex: 1 1 160px; max-width: 260px; color: var(--pp-text-dim); }
+.anv-head__progress > div { margin-top: 4px; }
+
+/* ---- The rail: two rows of four on a phone, one row of eight from tablet up. ---- */
+.anv-rail { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 10px 0 0; padding: 0; list-style: none; }
+@media (min-width: 768px) { .anv-rail { grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 10px; } }
+
+.anv-tile {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+    height: 100%; min-height: 84px; padding: 8px 4px; border-radius: var(--pp-radius-lg); text-align: center; text-decoration: none;
+    color: var(--pp-text-dim); background: var(--pp-bg-2); border: 1px solid var(--pp-border);
+    box-shadow: 0 0 0 0 transparent; transition: border-color var(--pp-dur-fast) ease, box-shadow var(--pp-dur) ease, color var(--pp-dur-fast) ease;
+}
+.anv-tile__art { width: 48px; height: 48px; object-fit: contain; }
+.anv-tile__name { max-width: 100%; font-size: 12px; font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; hyphens: auto; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+a.anv-tile:hover { color: var(--pp-text); border-color: color-mix(in oklab, var(--anv-c) 55%, var(--pp-border)); box-shadow: 0 0 14px -2px color-mix(in oklab, var(--anv-c) 35%, transparent); }
+/* Selected is a filled edge AND a bar, so it does not rest on colour alone. */
+.anv-tile[aria-current] { color: var(--pp-text); border-color: var(--anv-c); background: color-mix(in oklab, var(--anv-c) 12%, var(--pp-bg-2)); box-shadow: inset 0 -3px 0 0 var(--anv-c); }
+.anv-tile--locked { background: transparent; border-style: dashed; color: var(--pp-text-mute); }
+.anv-tile__lock { width: 24px; height: 24px; margin: 12px; }
+.anv-tile.htmx-request { opacity: 0.6; }
+
+/* ---- The display: picture beside words on a desktop, above them everywhere else. ---- */
+.anv-show { display: grid; grid-template-columns: minmax(0, 1fr); border-top: 3px solid var(--anv-c); }
+.anv-show.card { overflow: clip; }   /* not hidden: that would make the card the sticky picture's scroller */
+.anv-show__scene { position: relative; aspect-ratio: 16 / 9; background: radial-gradient(120% 90% at 50% 100%, color-mix(in oklab, var(--anv-c) 22%, transparent), transparent 70%), var(--pp-bg-1); }
+.anv-show__scene img { display: block; width: 100%; height: 100%; object-fit: cover; }
+/* A picture that failed leaves its description, centred on the backdrop (anniversary.js). */
+.anv-missing { position: absolute; inset: 0; display: grid; place-content: center; padding: 24px; text-align: center; font-size: 14px; color: var(--pp-text-dim); }
+.anv-show__words { padding: 16px; }
+@media (min-width: 768px) { .anv-show__words { padding: 20px 24px; } }
+@media (min-width: 1024px) {
+    .anv-show { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+    /* The picture grows to meet longer words, cropping toward its focal point, up to a height a short laptop can show.
+       Past that it stays in view while the words scroll by. */
+    /* Both halves are needed: an aspect ratio opts a grid item out of stretching, and once stretched it would widen the
+       picture to match, over the words. */
+    .anv-show__scene { align-self: stretch; width: 100%; }
+    .anv-show__scene img { position: sticky; top: 72px; max-height: max(300px, 66vh); }
+}
+
+.anv-trophy { display: flex; align-items: center; gap: 14px; padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--pp-divider); }
+.anv-trophy__art { flex: none; width: 88px; height: 88px; object-fit: contain; }
+.anv-trophy__grade { display: block; font-size: 12px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--anv-c); }
+.anv-trophy__name { display: block; font-family: var(--pp-font-display); font-size: 1.15rem; font-weight: 800; line-height: 1.2; color: var(--pp-text); overflow-wrap: anywhere; }
+.anv-trophy__desc { margin-top: 2px; font-size: 14px; color: var(--pp-text-dim); }
+
+.anv-show__heading { font-family: var(--pp-font-display); font-size: clamp(1.3rem, 2.4vw, 1.7rem); font-weight: 800; line-height: 1.15; color: var(--pp-text); scroll-margin: 96px; overflow-wrap: anywhere; }
+.anv-show__heading:focus { outline: none; }
+.anv-show__heading:focus-visible { outline: 2px solid var(--pp-primary); outline-offset: 4px; border-radius: 3px; }
+.anv-show__body { margin-top: 10px; max-width: 68ch; font-size: 15px; line-height: 1.65; color: color-mix(in oklab, var(--pp-text) 86%, transparent); overflow-wrap: break-word; }
+.anv-show__body p + p { margin-top: 0.8em; }
+.anv-show__next { margin-top: 18px; padding: 12px 14px; border-radius: var(--pp-radius-lg); background: rgba(255, 255, 255, 0.03); border: 1px solid var(--pp-border); }
+.anv-show__next p { font-weight: 600; }
+.anv-show__next p + .pp-cta { margin-top: 10px; }
+
+.anv-plat { display: flex; align-items: center; gap: 12px; margin-top: 18px; padding: 10px 14px; border-radius: var(--pp-radius-lg); text-decoration: none; background: color-mix(in oklab, var(--anv-c) 10%, var(--pp-bg-2)); border: 1px solid color-mix(in oklab, var(--anv-c) 50%, var(--pp-border)); box-shadow: 0 0 0 0 transparent; transition: box-shadow var(--pp-dur) ease; }
+.anv-plat:hover { box-shadow: 0 0 18px -2px color-mix(in oklab, var(--anv-c) 45%, transparent); }
+.anv-plat img { flex: none; width: 52px; height: 52px; object-fit: contain; }
+.anv-plat__go { margin-left: auto; color: var(--anv-c); }
+.anv-back { display: inline-flex; align-items: center; min-height: 44px; margin-top: 8px; font-size: 14px; font-weight: 600; color: var(--pp-primary); }
+.anv-back:hover { text-decoration: underline; }
+.anv-tile:focus-visible, .anv-plat:focus-visible, .anv-back:focus-visible { outline: 2px solid var(--pp-primary); outline-offset: 2px; }
+
+/* The picture and words settle in together on every selection. `backwards` holds the start state from the first
+   paint, so there is no flash and nothing to undo if the animation never runs. */
+@media (prefers-reduced-motion: no-preference) {
+    .anv-show__scene img { animation: anvScene 0.5s var(--pp-ease) backwards; }
+    .anv-show__words { animation: anvWords 0.32s var(--pp-ease) backwards; }
+}
+@keyframes anvScene { from { opacity: 0; } }
+@keyframes anvWords { from { opacity: 0; transform: translateY(6px); } }
+
+/* ---- The homepage card ---- */
+.anv-invite__row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; }
+.anv-invite__row > div { flex: 1 1 260px; }

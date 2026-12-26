@@ -1,0 +1,735 @@
+"""The anniversary hub: what is public, when, and what a page may say about the rest."""
+import datetime as dt
+import json
+import logging
+import re
+import time
+from io import BytesIO
+from unittest.mock import patch
+
+import pytest
+from django.core.cache import cache
+from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import IntegrityError, transaction
+from django.urls import reverse
+from PIL import Image
+
+from anniversary.campaign import INVITATION_KEY, Campaign, invitation
+from anniversary.models import CHAPTERS, OPENING, PLATINUM, AnniversaryEntry
+from core.sitemaps import StaticViewSitemap
+from tests.anniversary_campaign import (AFTER, INVITATION_ENDS, SECOND, make_campaign, make_entry, release,
+                                        trophy_upload, upload)
+from tests.factories import ProfileFactory, UserFactory
+from tests.images import photo_with_gps
+
+pytestmark = pytest.mark.django_db
+
+HUB = '/anniversary/2027/'
+OPENING_URL = f'{HUB}opening/'
+
+
+def chapter(n):
+    return f'{HUB}{n}/'
+
+
+def at(when):
+    """Stand at `when`. Django's clock alone, not freezegun: the first request in a process imports the URLconf, and
+    REST framework's throttles keep whatever `time.time` was at that moment, fake or not, for every later test."""
+    return patch('django.utils.timezone.now', lambda: when.astimezone(dt.timezone.utc))
+
+
+@pytest.fixture
+def media(settings, tmp_path):
+    settings.MEDIA_ROOT = str(tmp_path)
+    settings.STORAGES = {**settings.STORAGES, 'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'}}
+    return tmp_path
+
+
+def _superuser(client):
+    user = UserFactory(is_staff=True, is_superuser=True)
+    client.force_login(user)
+    return user
+
+
+# ── Nothing, off, unfinished ──────────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('url', [HUB, OPENING_URL, chapter(1), chapter(8)])
+def test_an_empty_table_leaves_the_pages_unavailable_and_the_site_alone(client, url):
+    assert client.get(url).status_code == 404
+    home = client.get('/')
+    assert home.status_code == 200 and 'anniversary' not in home.content.decode().lower().replace('css/', '')
+
+
+@pytest.mark.parametrize('url', [HUB, OPENING_URL, chapter(1)])
+def test_a_switched_off_campaign_is_unavailable_however_late_it_is(client, url):
+    make_campaign(is_active=False)
+    with at(AFTER):
+        assert client.get(url).status_code == 404
+
+
+def test_the_campaign_starts_switched_off():
+    assert AnniversaryEntry().is_active is False
+
+
+def test_an_unfinished_opening_keeps_the_whole_campaign_shut(client):
+    rows = make_campaign()
+    AnniversaryEntry.objects.filter(pk=rows[OPENING].pk).update(body='')
+    with at(AFTER):
+        assert client.get(HUB).status_code == 404
+        assert client.get(chapter(1)).status_code == 404
+        assert invitation() is None
+
+
+@pytest.mark.parametrize('field', ['heading', 'body', 'trophy_name', 'trophy_grade', 'trophy_description',
+                                   'trophy_image', 'trophy_alt', 'environment_image', 'environment_alt', 'release_at'])
+def test_an_unfinished_chapter_stays_locked_and_the_rest_carry_on(client, field):
+    rows = make_campaign()
+    AnniversaryEntry.objects.filter(pk=rows[3].pk).update(**{field: None if field == 'release_at' else ''})
+    with at(release(5)):
+        assert client.get(chapter(3)).status_code == 302
+        page = client.get(HUB)
+    assert page.context['entry'].position == 5
+    assert page.context['unlocked'] == 4
+
+
+def test_a_due_but_unfinished_chapter_is_reported_once_not_once_per_visit(client, caplog):
+    rows = make_campaign()
+    AnniversaryEntry.objects.filter(pk=rows[2].pk).update(body='')
+    with at(release(4)), caplog.at_level(logging.ERROR, logger='anniversary'):
+        client.get(HUB)
+        client.get(HUB)
+    assert [r.getMessage() for r in caplog.records if r.name.startswith('anniversary')] == [
+        'Anniversary trophy 2 is due but unfinished, so it is still locked. Missing: text.']
+
+
+def test_an_unfinished_platinum_is_reported_once_the_seven_are_out(client, caplog):
+    rows = make_campaign()
+    AnniversaryEntry.objects.filter(pk=rows[PLATINUM].pk).update(body='')
+    with caplog.at_level(logging.ERROR, logger='anniversary'):
+        with at(release(7) - SECOND):
+            client.get(HUB)
+        assert 'Anniversary trophy' not in caplog.text
+        with at(release(7)):
+            client.get(HUB)
+    assert 'Anniversary trophy 8 is due but unfinished' in caplog.text
+
+
+def test_a_preview_reports_nothing_overdue(client, caplog):
+    """Its clock is not the real one: it would raise a false alarm, and silence the true one for an hour."""
+    rows = make_campaign()
+    AnniversaryEntry.objects.filter(pk=rows[2].pk).update(body='')
+    with at(release(1)), caplog.at_level(logging.ERROR, logger='anniversary'):
+        _superuser(client)      # in here, or the session is years out of date and this is the public page
+        assert 'Team preview' in client.get(HUB + PREVIEW).content.decode()
+        assert 'Anniversary trophy' not in caplog.text
+    client.logout()
+    with at(release(2)), caplog.at_level(logging.ERROR, logger='anniversary'):
+        client.get(HUB)
+    assert 'Anniversary trophy 2 is due but unfinished' in caplog.text
+
+
+# ── The release boundaries ────────────────────────────────────────────────────────────────────────────────────
+
+def test_the_opening_goes_public_on_its_second(client):
+    make_campaign()
+    with at(release(OPENING) - SECOND):
+        assert client.get(HUB).status_code == 404
+    with at(release(OPENING)):
+        page = client.get(HUB)
+    assert page.status_code == 200
+    assert page.context['entry'].position == OPENING
+    assert page.context['unlocked'] == 0
+    assert page.content.decode().count('anv-tile--locked') == 8
+
+
+@pytest.mark.parametrize('n', CHAPTERS)
+def test_each_trophy_unlocks_on_its_second(client, n):
+    make_campaign()
+    with at(release(n) - SECOND):
+        assert Campaign.load().released(n) is None
+        early = client.get(chapter(n))
+        assert client.get(HUB).context['entry'].position == n - 1
+    assert (early.status_code, early['Location']) == (302, HUB)
+    with at(release(n)):
+        assert client.get(chapter(n)).context['entry'].position == n
+        hub = client.get(HUB)
+        assert hub.context['entry'].position == n, 'the hub features the newest chapter'
+        assert hub.context['unlocked'] == (8 if n == 7 else n)
+        for older in range(1, n):
+            assert client.get(chapter(older)).status_code == 200, f'trophy {older} was withdrawn'
+
+
+def test_the_platinum_arrives_with_the_seventh_and_not_a_second_before(client):
+    make_campaign()
+    with at(release(7) - SECOND):
+        assert client.get(chapter(PLATINUM)).status_code == 302
+        assert client.get(HUB).context['platinum'] is None
+    with at(release(7)):
+        assert client.get(chapter(PLATINUM)).context['entry'].position == PLATINUM
+        hub = client.get(HUB)
+    assert hub.context['entry'].position == 7 and hub.context['platinum'].position == PLATINUM
+    assert 'Platinum unlocked' in hub.content.decode()
+
+
+@pytest.mark.parametrize('held_back', [1, 4, 6])
+def test_the_platinum_needs_all_seven_not_just_the_last(client, held_back):
+    rows = make_campaign()
+    AnniversaryEntry.objects.filter(pk=rows[held_back].pk).update(heading='')
+    with at(AFTER):
+        assert client.get(chapter(7)).context['platinum'] is None
+        assert client.get(chapter(PLATINUM)).status_code == 302
+
+
+def test_the_platinum_cannot_be_given_a_release_time():
+    entry = make_entry(PLATINUM, images=False)
+    entry.release_at = AFTER
+    with pytest.raises(ValidationError):
+        entry.full_clean()
+    with pytest.raises(IntegrityError), transaction.atomic():
+        AnniversaryEntry.objects.filter(pk=entry.pk).update(release_at=AFTER)
+
+
+def test_the_platinum_borrows_the_final_picture_when_it_has_none(client):
+    make_campaign()
+    with at(AFTER):
+        page = client.get(chapter(PLATINUM))
+    assert page.context['scene'].position == 7
+    assert 'Placeholder scene 7' in page.content.decode()
+
+
+def test_the_opening_can_be_revisited_at_any_point(client):
+    make_campaign()
+    for when in (release(1), release(7), AFTER):
+        with at(when):
+            page = client.get(OPENING_URL)
+        assert page.context['entry'].position == OPENING
+        assert 'Placeholder body 0.' in page.content.decode()
+
+
+def test_the_archive_outlives_the_invitation(client):
+    make_campaign()
+    with at(INVITATION_ENDS + dt.timedelta(days=400)):
+        assert client.get(HUB).context['unlocked'] == 8
+        assert 'Placeholder invitation' not in client.get('/').content.decode()
+
+
+def test_switching_off_withdraws_everything_and_on_brings_it_back(client):
+    rows = make_campaign()
+    with at(release(5)):
+        assert 'Placeholder invitation' in client.get('/').content.decode()
+        AnniversaryEntry.objects.filter(pk=rows[OPENING].pk).update(is_active=False)
+        cache.delete(INVITATION_KEY)
+        assert client.get(chapter(2)).status_code == 404
+        assert 'Placeholder invitation' not in client.get('/').content.decode()
+        AnniversaryEntry.objects.filter(pk=rows[OPENING].pk).update(is_active=True)
+        assert client.get(chapter(2)).status_code == 200
+
+
+@pytest.mark.parametrize('bad', ['0/', '9/', '99/', 'nope/', '-1/'])
+def test_an_address_that_never_existed_is_a_404(client, bad):
+    make_campaign()
+    with at(AFTER):
+        assert client.get(HUB + bad).status_code == 404
+
+
+# ── Confidentiality ───────────────────────────────────────────────────────────────────────────────────────────
+
+def _secrets(n):
+    """Everything that belongs to position `n`, words and file names alike."""
+    words = ['heading', 'body', 'trophy', 'art', 'description', 'scene']
+    return [f'Placeholder {word} {n}' for word in words] + [f'{kind}-{n}.webp' for kind in
+                                                            ('scene', 'scene-small', 'art', 'art-small')]
+
+
+@pytest.mark.parametrize('htmx', [False, True])
+@pytest.mark.parametrize('n', range(0, 7))
+def test_no_page_says_anything_about_a_locked_trophy(client, n, htmx):
+    make_campaign()
+    headers = {'HTTP_HX_REQUEST': 'true'} if htmx else {}
+    with at(release(n)):
+        pages = [client.get(url, **headers) for url in
+                 [HUB, OPENING_URL, *(chapter(k) for k in range(1, 10))]] + [client.get('/')]
+    for response in pages:
+        said = response.content.decode() + json.dumps(dict(response.headers))
+        for locked in range(n + 1, 9):
+            for secret in _secrets(locked):
+                assert secret not in said, f'{response.request["PATH_INFO"]} gave away {secret!r}'
+            assert f'{HUB}{locked}/' not in response.content.decode(), f'a link to locked trophy {locked}'
+
+
+def test_a_public_template_is_never_handed_the_unreleased_rows(client):
+    """What a page prints is checked above. This checks what it could print if someone edited the template."""
+    make_campaign()
+    with at(release(3)):
+        response = client.get(HUB)
+    held = [value for layer in response.context for scope in layer.dicts for value in scope.values()]
+    assert not any(isinstance(value, Campaign) or isinstance(getattr(value, 'campaign', None), Campaign) for value in held)
+    entries = [v for v in held if isinstance(v, AnniversaryEntry)] + [s.entry for s in response.context['slots'] if s.entry]
+    assert {e.position for e in entries} == {1, 2, 3}
+
+
+def test_an_early_link_says_the_same_whatever_the_reason(client):
+    """Early, unfinished and never created must be indistinguishable, or a prober learns the state of the staging."""
+    rows = make_campaign()
+    AnniversaryEntry.objects.filter(pk=rows[4].pk).update(body='')
+    rows[5].delete()
+    with at(release(3)):
+        answers = {(r.status_code, r['Location'], r['Cache-Control'], r.content)
+                   for r in (client.get(chapter(n)) for n in (4, 5, 6, PLATINUM))}
+    assert len(answers) == 1
+
+
+def test_every_answer_is_private_and_unstorable(client):
+    make_campaign()
+    with at(release(2)):
+        for response in (client.get(HUB), client.get(chapter(1)), client.get(chapter(5)),
+                         client.get(HUB, HTTP_HX_REQUEST='true')):
+            assert 'no-store' in response['Cache-Control'] and 'private' in response['Cache-Control']
+            assert 'HX-Request' in response['Vary']
+
+
+def test_link_previews_use_the_neutral_image_on_every_page(client):
+    rows = make_campaign()
+    AnniversaryEntry.objects.filter(pk=rows[OPENING].pk).update(social_image='anniversary/neutral.jpg')
+    with at(AFTER):
+        for url in (HUB, chapter(3), chapter(8)):
+            html = client.get(url).content.decode()
+            for tag in ('og:image', 'twitter:image'):
+                value = re.search(rf'"{tag}" content="([^"]+)"', html).group(1)
+                assert value.startswith('http') and value.endswith('/anniversary/neutral.jpg'), value
+
+
+def test_the_sitemap_mentions_the_hub_only_once_it_is_open():
+    make_campaign()
+    with at(release(OPENING) - SECOND):
+        assert 'anniversary' not in StaticViewSitemap().items()
+    with at(release(OPENING)):
+        assert 'anniversary' in StaticViewSitemap().items()
+
+
+# ── htmx, and the page itself ─────────────────────────────────────────────────────────────────────────────────
+
+def test_an_htmx_selection_gets_the_display_alone_and_a_page_title(client):
+    make_campaign()
+    with at(release(3)):
+        body = client.get(chapter(2), HTTP_HX_REQUEST='true').content.decode()
+    assert '<html' not in body and body.count('id="anniversary-stage"') == 1
+    assert '<title>Placeholder heading 2 - Platinum Pursuit</title>' in body
+
+
+def test_an_htmx_request_for_a_locked_trophy_is_sent_to_the_hub(client):
+    """A plain redirect would swap the hub into the display under the locked trophy's address."""
+    make_campaign()
+    with at(release(3)):
+        response = client.get(chapter(6), HTTP_HX_REQUEST='true')
+    assert response.status_code == 200 and response['HX-Redirect'] == HUB
+
+
+def test_the_rail_names_each_trophy_its_grade_and_its_state(client):
+    make_campaign()
+    with at(release(3)):
+        html = ' '.join(re.sub(r'<[^>]+>', ' ', client.get(chapter(3)).content.decode()).split())
+        raw = client.get(chapter(3)).content.decode()
+    assert 'Trophy 3 of 8, Silver: Placeholder trophy 3' in html
+    assert 'Trophy 4 of 8: Locked' in html
+    assert '3 of 8 unlocked' in html
+    assert raw.count('aria-current="page"') == 1
+
+
+def test_editorial_text_is_shown_as_typed_never_as_markup(client):
+    rows = make_campaign()
+    AnniversaryEntry.objects.filter(pk=rows[1].pk).update(
+        body='<script>alert(1)</script>\n\n<b>bold</b>', heading='<i>h</i>', prompt='<u>p</u>')
+    with at(release(1)):
+        html = client.get(chapter(1)).content.decode()
+    for raw in ('<script>alert(1)', '<b>bold', '<i>h</i>', '<u>p</u>'):
+        assert raw not in html
+    assert '&lt;b&gt;bold&lt;/b&gt;' in html
+
+
+def test_a_prompt_and_its_link_appear_only_when_written(client):
+    rows = make_campaign()
+    with at(release(1)):
+        assert 'anv-show__next' not in client.get(chapter(1)).content.decode()
+        AnniversaryEntry.objects.filter(pk=rows[1].pk).update(
+            prompt='What was yours?', link_url='/badges/', link_label='See the badges')
+        html = client.get(chapter(1)).content.decode()
+    assert 'What was yours?' in html and '<a class="pp-cta" href="/badges/">See the badges</a>' in html
+
+
+def test_the_hub_reads_the_table_once(client, django_assert_num_queries):
+    make_campaign()
+    with at(AFTER), django_assert_num_queries(1):
+        Campaign.load().slots
+    with at(AFTER):
+        client.get(HUB)      # warm whatever the page chrome caches
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        with CaptureQueriesContext(connection) as queries:
+            client.get(HUB)
+    assert sum('anniversary_anniversaryentry' in q['sql'] for q in queries) == 1
+
+
+# ── The team preview ──────────────────────────────────────────────────────────────────────────────────────────
+
+PREVIEW = '?preview=anniversary'
+
+
+@pytest.mark.parametrize('who', ['anonymous', 'member'])
+def test_the_preview_door_is_shut_to_everyone_else(client, who):
+    make_campaign(is_active=False)
+    if who == 'member':
+        client.force_login(UserFactory())
+    for url in (HUB, chapter(3)):
+        assert client.get(url + PREVIEW).status_code == 404
+    assert 'Placeholder' not in client.get('/' + PREVIEW).content.decode()
+
+
+def test_the_preview_never_moves_the_clock_for_a_visitor(client):
+    make_campaign()
+    with at(release(2)):
+        response = client.get(f'{chapter(6)}{PREVIEW}&at=2031-06-01T10:00')
+    assert response.status_code == 302
+
+
+@pytest.mark.parametrize('role', [{'role': 'admin'}, {'role': 'moderator'}])
+def test_the_team_sees_staged_content_before_it_is_on(client, role):
+    make_campaign(is_active=False)
+    user = UserFactory()
+    for key, value in role.items():
+        setattr(user, key, value)
+    user.save()
+    client.force_login(user)
+    page = client.get(HUB + PREVIEW)
+    html = page.content.decode()
+    assert page.context['unlocked'] == 8 and 'Team preview' in html and 'The campaign is off' in html
+    assert 'content="noindex, nofollow"' in html and 'no-store' in page['Cache-Control']
+    assert f'href="{chapter(3)}?preview=anniversary"' in html, 'a preview link that leaves the preview'
+
+
+def test_the_preview_can_stand_at_a_moment(client):
+    make_campaign(is_active=False)
+    _superuser(client)
+    page = client.get(f'{HUB}{PREVIEW}&at=2031-03-05T10:00')
+    assert page.context['unlocked'] == 2
+    assert 'as of Mar 5, 2031, 10:00 AM Eastern' in page.content.decode()
+    assert client.get(f'{HUB}{PREVIEW}&at=2031-03-05T09:59').context['unlocked'] == 1
+    assert client.get(f'{HUB}{PREVIEW}&at=nonsense').context['unlocked'] == 8
+    assert client.get(f'{HUB}{PREVIEW}&at=2031-02-31T10:00').context['unlocked'] == 8
+
+
+def test_a_preview_with_nothing_staged_lists_the_work(client):
+    _superuser(client)
+    page = client.get(HUB + PREVIEW)
+    assert page.status_code == 200 and '9 things to finish' in page.content.decode()
+
+
+# ── The homepage ──────────────────────────────────────────────────────────────────────────────────────────────
+
+def _visit_home(client, state):
+    if state != 'anonymous':
+        profile = ProfileFactory(**{'no_psn': {'is_linked': False},
+                                    'syncing': {'is_linked': True, 'sync_status': 'syncing'},
+                                    'synced': {'is_linked': True, 'sync_status': 'synced'}}[state])
+        client.force_login(profile.user)
+    return client.get('/')
+
+
+STATES = ['anonymous', 'no_psn', 'syncing', 'synced']
+#: What each state's page is for. The card must never cost the visitor this.
+STATE_JOB = {'anonymous': 'data-land-search', 'no_psn': '/link-psn/', 'syncing': 'data-sync-card', 'synced': 'data-home-syncnow'}
+
+
+@pytest.mark.parametrize('state', STATES)
+def test_the_card_shows_on_every_homepage_inside_its_window_only(client, state):
+    make_campaign()
+    with at(INVITATION_ENDS - SECOND):
+        response = _visit_home(client, state)
+        assert response.context['home_state'] == state
+        html = response.content.decode()
+        assert html.count('Placeholder invitation text.') == 1 and f'href="{HUB}"' in html
+    for outside in (release(OPENING) - SECOND, INVITATION_ENDS):
+        with at(outside):
+            assert 'Placeholder invitation' not in client.get('/').content.decode()
+
+
+@pytest.mark.parametrize('state', STATES)
+def test_the_homepage_still_does_its_job_with_the_card_up(client, state):
+    make_campaign()
+    with at(release(3)):
+        html = _visit_home(client, state).content.decode()
+    assert STATE_JOB[state] in html
+    card = html.index('Placeholder invitation text.')
+    assert html.index('<h1') < card, 'the card sits above the page it is a guest on'
+
+
+@pytest.mark.parametrize('state', STATES)
+def test_a_broken_campaign_never_breaks_the_homepage(client, state, monkeypatch, caplog):
+    def boom():
+        raise RuntimeError('no table')
+    monkeypatch.setattr('anniversary.campaign._invitation_settings', boom)
+    assert _visit_home(client, state).status_code == 200
+    assert 'invitation could not be worked out' in caplog.text
+
+
+def test_the_card_costs_the_homepage_no_query_once_warm(django_assert_num_queries):
+    make_campaign()
+    with at(release(1)):
+        assert invitation()
+        with django_assert_num_queries(0):
+            assert invitation()
+    with at(INVITATION_ENDS):
+        assert invitation() is None, 'the window is checked on every call, not only when the cache refills'
+
+
+def test_the_card_survives_the_production_cache():
+    """Production's cache stores JSON and the test cache pickles. The first version cached datetimes: it passed here, and
+    live it would have shown the card once a minute and logged an error for everyone else."""
+    from django.conf import settings as live
+    from django.utils.module_loading import import_string
+
+    from plat_pursuit import settings as production
+    serializer = import_string(production.CACHES['default']['OPTIONS']['SERIALIZER'])({})
+    assert live.CACHES != production.CACHES, 'the test cache is the production one now: this test can go'
+    make_campaign()
+    with at(release(1)):
+        first = invitation()
+        cache.set(INVITATION_KEY, serializer.loads(serializer.dumps(cache.get(INVITATION_KEY))))
+        assert first and invitation() == first
+    with at(INVITATION_ENDS):
+        assert invitation() is None
+
+
+def test_no_campaign_is_cached_too(django_assert_num_queries):
+    assert invitation() is None
+    with django_assert_num_queries(0):
+        assert invitation() is None
+
+
+def test_saving_an_entry_drops_the_cached_card(django_capture_on_commit_callbacks):
+    rows = make_campaign()
+    with at(release(1)):
+        assert invitation()['title'] == 'Placeholder invitation'
+        with django_capture_on_commit_callbacks(execute=True):
+            rows[OPENING].is_active = False
+            rows[OPENING].save()
+        assert invitation() is None
+
+
+def test_the_team_can_preview_the_card(client):
+    make_campaign(is_active=False)
+    _superuser(client)
+    html = client.get('/' + PREVIEW).content.decode()
+    assert 'Placeholder invitation text.' in html and f'{HUB}?preview=anniversary' in html
+
+
+# ── Images ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def _files(root):
+    return sorted(p for p in root.rglob('*') if p.is_file())
+
+
+def test_only_renamed_reencoded_copies_ever_reach_storage(media):
+    entry = make_entry(1, images=False, environment_image='', trophy_image='')
+    entry.environment_image = upload(size=(1920, 1080))
+    entry.trophy_image = trophy_upload(size=1024)
+    entry.full_clean()
+    entry.save()
+    files = _files(media)
+    assert len(files) == 4, 'the original upload was stored'
+    for path in files:
+        assert re.fullmatch(r'[0-9a-f]{32}\.webp', path.name), f'{path.name} says something'
+    sizes = {f: Image.open(getattr(entry, f).path).size for f in
+             ('environment_image', 'environment_small', 'trophy_image', 'trophy_small')}
+    assert sizes == {'environment_image': (1600, 900), 'environment_small': (800, 450),
+                     'trophy_image': (512, 512), 'trophy_small': (192, 192)}
+    assert Image.open(entry.trophy_small.path).convert('RGBA').getpixel((0, 0))[3] == 0, 'transparency was lost'
+
+
+def test_encoding_a_detailed_trophy_is_nowhere_near_the_request_timeout():
+    """At WebP's highest effort this picture took over six seconds an attempt, and there are up to four attempts."""
+    from anniversary import images
+    noise = Image.effect_noise((128, 128), 90).resize((1024, 1024)).convert('RGBA')
+    noise.putalpha(Image.radial_gradient('L').resize((1024, 1024)))
+    out = BytesIO()
+    noise.save(out, format='PNG')
+    started = time.process_time()      # not the wall clock: CI shares its cores
+    images.trophy_sizes(SimpleUploadedFile('noise.png', out.getvalue()))
+    assert time.process_time() - started < 5
+
+
+def test_metadata_does_not_survive_the_upload(media):
+    entry = make_entry(OPENING, images=False)
+    entry.environment_image = photo_with_gps(size=(1600, 900))
+    entry.social_image = photo_with_gps(size=(1600, 900))
+    entry.full_clean()
+    entry.save()
+    assert entry.social_image.name.endswith('.jpg')
+    for path in _files(media):
+        img = Image.open(path)
+        assert not dict(img.getexif()) and not {'exif', 'xmp', 'icc_profile', 'comment'} & set(img.info), path.name
+
+
+@pytest.mark.parametrize('field,file,words', [
+    ('environment_image', lambda: upload(size=(1600, 1200)), '16:9'),
+    ('environment_image', lambda: upload(size=(1280, 720)), 'at least 1600'),
+    ('environment_image', lambda: upload(name='x.png', fmt='TIFF'), 'Accepted'),
+    ('trophy_image', lambda: upload(size=(512, 600)), 'square'),
+    ('trophy_image', lambda: trophy_upload(size=256), 'at least 512'),
+    ('trophy_image', lambda: upload(size=(512, 512)), 'no transparency'),
+    ('social_image', lambda: upload(size=(800, 450)), 'at least 1200'),
+])
+def test_the_wrong_picture_is_refused_with_a_reason(media, field, file, words):
+    entry = make_entry(OPENING if field == 'social_image' else 1, images=False)
+    setattr(entry, field, file())
+    with pytest.raises(ValidationError) as refused:
+        entry.full_clean()
+    assert words in ' '.join(refused.value.message_dict[field])
+    assert _files(media) == []
+
+
+def test_clearing_a_picture_clears_its_small_copy_and_relocks_the_chapter(media):
+    entry = make_entry(1)
+    entry.trophy_image = ''
+    entry.save()
+    entry.refresh_from_db()
+    assert not entry.trophy_small and entry.missing() == ['trophy artwork']
+
+
+def test_saving_words_leaves_the_pictures_alone(media):
+    entry = make_entry(1)
+    before = (entry.environment_image.name, entry.trophy_small.name, len(_files(media)))
+    entry = AnniversaryEntry.objects.get(pk=entry.pk)
+    entry.heading = 'Changed'
+    entry.full_clean()
+    entry.save()
+    assert (entry.environment_image.name, entry.trophy_small.name, len(_files(media))) == before
+
+
+# ── The admin ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+def _admin_url(entry):
+    return reverse('admin:anniversary_anniversaryentry_change', args=[entry.pk])
+
+
+def _form_data(page):
+    """The change form as the browser would send it back."""
+    form = page.context['adminform'].form
+    data = {}
+    for bound in form:
+        value = bound.value()
+        if bound.name in ('environment_image', 'trophy_image', 'social_image'):
+            continue
+        if hasattr(bound.field.widget, 'widgets'):      # date and time are two inputs
+            for i, part in enumerate(bound.field.widget.decompress(value)):
+                data[f'{bound.html_name}_{i}'] = part or ''
+        elif value is True:
+            data[bound.html_name] = 'on'
+        elif value not in (None, False):
+            data[bound.html_name] = value
+    return data
+
+
+@pytest.mark.parametrize('day,utc_hour', [('2031-07-01', 14), ('2031-12-01', 15)])
+def test_the_admin_reads_and_writes_eastern_time(client, day, utc_hour):
+    """Summer and winter: 10:00 Eastern is a different UTC hour in each."""
+    _superuser(client)
+    entry = make_entry(1, images=False)
+    page = client.get(_admin_url(entry))
+    assert 'value="10:00:00"' in page.content.decode(), 'the release time is not shown in Eastern'
+    data = _form_data(page) | {'release_at_0': day, 'release_at_1': '10:00:00'}
+    assert client.post(_admin_url(entry), data).status_code == 302
+    entry.refresh_from_db()
+    assert entry.release_at.astimezone(dt.timezone.utc).isoformat() == f'{day}T{utc_hour}:00:00+00:00'
+
+
+def test_each_position_offers_only_its_own_fields(client):
+    _superuser(client)
+    add = client.get(reverse('admin:anniversary_anniversaryentry_add'))
+    assert set(add.context['adminform'].form.fields) == {'position'}
+    rows = make_campaign()
+
+    def fields(n):
+        return set(client.get(_admin_url(rows[n])).context['adminform'].form.fields)
+    assert {'is_active', 'invitation_title', 'social_image'} <= fields(OPENING) and 'trophy_name' not in fields(OPENING)
+    assert {'trophy_name', 'release_at'} <= fields(3) and 'is_active' not in fields(3)
+    assert 'trophy_name' in fields(PLATINUM) and not {'release_at', 'trophy_grade'} & fields(PLATINUM)
+    assert client.get(reverse('admin:anniversary_anniversaryentry_add')).status_code == 403, 'a tenth position'
+
+
+def test_an_unfinished_campaign_cannot_be_switched_on(client):
+    _superuser(client)
+    entry = make_entry(OPENING, images=False, is_active=False, body='')
+    page = client.get(_admin_url(entry))
+    refused = client.post(_admin_url(entry), _form_data(page) | {'is_active': 'on'})
+    assert refused.status_code == 200 and 'The opening is not finished' in refused.content.decode()
+    entry.refresh_from_db()
+    assert entry.is_active is False
+
+
+@pytest.mark.parametrize('url,ok', [
+    ('/badges/', True), ('https://example.com/talk', True), ('http://example.com', False), ('javascript:alert(1)', False),
+    ('//evil.example', False), ('/\\evil.example', False), ('badges', False),
+])
+def test_a_link_goes_to_this_site_or_to_https(url, ok):
+    entry = make_entry(1, images=False, link_url=url, link_label='Go')
+    if ok:
+        entry.full_clean()
+    else:
+        with pytest.raises(ValidationError) as refused:
+            entry.full_clean()
+        assert 'link_url' in refused.value.message_dict
+
+
+@pytest.mark.parametrize('fields,named', [
+    ({'link_url': '/badges/'}, 'link_label'), ({'link_label': 'Go'}, 'link_label'), ({'focal_x': 101}, 'focal_x'),
+])
+def test_half_written_or_impossible_values_are_refused(fields, named):
+    entry = make_entry(1, images=False, **fields)
+    with pytest.raises(ValidationError) as refused:
+        entry.full_clean()
+    assert named in refused.value.message_dict
+
+
+def test_a_homepage_card_needs_an_end():
+    entry = make_entry(OPENING, images=False, invitation_ends_at=None)
+    with pytest.raises(ValidationError):
+        entry.full_clean()
+
+
+def test_the_list_says_what_is_left_to_do(client):
+    _superuser(client)
+    make_entry(OPENING, images=False)
+    make_entry(1, images=False, body='')
+    make_entry(2, images=False, release_at=release(1))
+    html = client.get(reverse('admin:anniversary_anniversaryentry_changelist')).content.decode()
+    assert 'Ready. Campaign is on' in html and html.count('Campaign is') == 1
+    assert 'Trophy 1: needs text.' in html
+    assert 'Trophy 3: not created yet.' in html
+    assert 'Trophy 2 is set to release no later than Trophy 1.' in html
+
+
+def test_the_staging_screens_belong_to_the_site_owner(client):
+    make_campaign()
+    user = UserFactory()
+    user.role = 'admin'
+    user.save()
+    client.force_login(user)
+    response = client.get(reverse('admin:anniversary_anniversaryentry_changelist'))
+    assert response.status_code == 302
+
+
+def test_a_homepage_card_cannot_end_before_it_starts():
+    entry = make_entry(OPENING, images=False, invitation_ends_at=release(OPENING))
+    with pytest.raises(ValidationError) as refused:
+        entry.full_clean()
+    assert 'invitation_ends_at' in refused.value.message_dict
+
+
+def test_a_position_can_be_used_once():
+    make_entry(1, images=False)
+    with pytest.raises(IntegrityError), transaction.atomic():
+        AnniversaryEntry.objects.create(position=1)
+    with pytest.raises(IntegrityError), transaction.atomic():
+        AnniversaryEntry.objects.create(position=9)

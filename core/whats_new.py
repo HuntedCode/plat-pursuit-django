@@ -27,6 +27,36 @@ from datetime import date
 _UNSAFE_IN_PATH = re.compile(r'[\x00-\x20\x7f\\]')
 
 
+def safe_site_path(url: str) -> str:
+    """`url` if it is genuinely a path on this site, else '' (the template drops the link).
+
+    THE TEST THAT GUARDED THIS WAS BYPASSABLE, which is why the check now runs at render time as
+    well. It asserted `startswith('/')` and `not startswith('//')` -- and `/\\evil.com/login`
+    satisfies both. For a special scheme the WHATWG URL parser treats a backslash exactly as a
+    forward slash, so the browser resolves that href to `https://evil.com/login`, `link.href` reads
+    back as the external URL, and the modal's dismissing-link handler calls `location.assign` on it.
+    A green suite was asserting a guarantee it did not provide.
+
+    The rule is a SHAPE ALLOWLIST, not a list of known tricks. The first cut denied the specific
+    characters it could think of and was bypassed by one it could not: see the comment below.
+    """
+    if not url.startswith('/'):
+        return ''
+    # ANY C0 control, DEL, space or backslash, ANYWHERE -- an allowlist of shapes rather than a
+    # denylist of tricks, because the denylist was already wrong once. The WHATWG URL parser REMOVES
+    # every ASCII tab, LF and CR from its input before parsing anything, so `/<TAB>/evil.com` passed
+    # a second-character check literally and then resolved to `https://evil.com`. Django does not
+    # escape tab either, so it survived all the way into the href. Rejecting the whole class means
+    # the next variant of that trick is covered before somebody finds it.
+    if _UNSAFE_IN_PATH.search(url):
+        return ''
+    if url[1:2] == '/':
+        return ''
+    if url[1:].lower().startswith(('%2f', '%5c')):
+        return ''
+    return url
+
+
 @dataclass(frozen=True)
 class Entry:
     """One announcement.
@@ -52,34 +82,8 @@ class Entry:
 
     @property
     def safe_link_url(self) -> str:
-        """`link_url` if it is genuinely a path on this site, else '' (the template drops the link).
-
-        THE TEST THAT GUARDED THIS WAS BYPASSABLE, which is why the check now runs at render time as
-        well. It asserted `startswith('/')` and `not startswith('//')` -- and `/\\evil.com/login`
-        satisfies both. For a special scheme the WHATWG URL parser treats a backslash exactly as a
-        forward slash, so the browser resolves that href to `https://evil.com/login`, `link.href` reads
-        back as the external URL, and the modal's dismissing-link handler calls `location.assign` on it.
-        A green suite was asserting a guarantee it did not provide.
-
-        The rule is a SHAPE ALLOWLIST, not a list of known tricks. The first cut denied the specific
-        characters it could think of and was bypassed by one it could not: see the comment below.
-        """
-        url = self.link_url
-        if not url.startswith('/'):
-            return ''
-        # ANY C0 control, DEL, space or backslash, ANYWHERE -- an allowlist of shapes rather than a
-        # denylist of tricks, because the denylist was already wrong once. The WHATWG URL parser REMOVES
-        # every ASCII tab, LF and CR from its input before parsing anything, so `/<TAB>/evil.com` passed
-        # a second-character check literally and then resolved to `https://evil.com`. Django does not
-        # escape tab either, so it survived all the way into the href. Rejecting the whole class means
-        # the next variant of that trick is covered before somebody finds it.
-        if _UNSAFE_IN_PATH.search(url):
-            return ''
-        if url[1:2] == '/':
-            return ''
-        if url[1:].lower().startswith(('%2f', '%5c')):
-            return ''
-        return url
+        """What the templates render instead of `link_url`: see `safe_site_path`."""
+        return safe_site_path(self.link_url)
 
 
 #: NEWEST FIRST. See the module docstring before adding one.

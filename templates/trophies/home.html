@@ -89,6 +89,8 @@ makes them. The lobby computed this summary on every render and showed it nowher
 Career's banner, so the promise reads the same in both places.{% endcomment %}
 {% if glances.claimable.count %}<div class="home-reveal" style="--rev: 1">{% include 'partials/components/_claim_banner.html' with claimable=glances.claimable projection=claim_projection level=hero.pursuer_level href=claim_board_url %}</div>{% endif %}
 
+{% if anniversary_invitation %}{% include 'anniversary/_invitation.html' with invitation=anniversary_invitation %}{% endif %}
+
 {% comment %}The two moats. Not a navigator -- two destinations you cannot miss, each carrying a live
 tease of what is inside. Career's is the identity itself (name, Pursuer Level, rank title and the
 discipline ring), rendered from the SAME hero and the SAME precomputed ring arcs Career's own header

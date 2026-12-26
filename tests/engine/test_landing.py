@@ -5,11 +5,16 @@ What needs pinning: the data rule (cached reads and cron artifacts only -- the p
 in copy), the showcase card's fixture fallback, and the truth rule: none of the four retired
 surfaces the OLD landing marketed (Dashboard, Challenges, My Stats, Reviews) may come back.
 """
+from datetime import timedelta
+
 import pytest
 from django.core.cache import cache
 from django.test import override_settings
+from django.utils import timezone
 
+from anniversary.campaign import invitation
 from core.services import landing_service
+from tests.anniversary_campaign import make_campaign
 from tests.factories import ProfileFactory
 
 pytestmark = pytest.mark.django_db
@@ -95,7 +100,8 @@ def test_the_heartbeat_band_renders_the_cached_numbers(client, monkeypatch):
     assert '555' in body, 'the ratings figures never rendered'
 
 
-def test_the_landing_is_free_once_its_caches_are_warm(client, django_assert_num_queries):
+@pytest.mark.parametrize('campaign', [False, True])
+def test_the_landing_is_free_once_its_caches_are_warm(client, django_assert_num_queries, campaign):
     """THE data rule, as a number: with the badge showcase cached, the anon front door costs
     zero SQL. Any regression here is a provider sneaking onto the request path."""
     cache.set(landing_service.BADGE_SHOWCASE_CACHE_KEY, [], landing_service.BADGE_SHOWCASE_TTL)
@@ -103,11 +109,17 @@ def test_the_landing_is_free_once_its_caches_are_warm(client, django_assert_num_
     # (0 = "no live event", its own none-sentinel) so this pin measures only the landing.
     from art_reveal.services import _ACTIVE_CACHE_KEY
     cache.set(_ACTIVE_CACHE_KEY, 0, 60)
+    # So is the anniversary card, whose settings are cached for a minute whether or not there is one.
+    if campaign:
+        now = timezone.now()
+        make_campaign(release_at=now - timedelta(days=1), invitation_ends_at=now + timedelta(days=1))
+    invitation()
 
     with django_assert_num_queries(0):
         resp = _get(client)
 
     assert resp.status_code == 200
+    assert ('Placeholder invitation' in resp.content.decode()) is campaign
 
 
 def test_team_members_can_preview_the_landing_signed_in(client):

@@ -1,0 +1,16 @@
+{% comment %} Team only. What the preview is showing, and what is still unfinished. {% endcomment %}
+{% load tz %}
+{% with problems=campaign.problems %}
+<aside class="pp-notice mb-3" aria-label="Team preview">
+    <div>
+        <p class="font-bold">Team preview{% if campaign.now.year < 9999 %}, as of {{ campaign.now|timezone:"America/New_York"|date:"M j, Y, g:i A" }} Eastern{% else %}, with everything released{% endif %}</p>
+        <p class="text-sm">Only staff and moderators see this. Unfinished entries stay locked.{% if not campaign.opening.is_active %} The campaign is off, so visitors cannot open these pages.{% endif %}</p>
+        {% if problems %}
+        <details class="text-sm mt-1">
+            <summary class="cursor-pointer font-semibold">{{ problems|length }} thing{{ problems|length|pluralize }} to finish</summary>
+            <ul class="list-disc pl-5 mt-1">{% for problem in problems %}<li>{{ problem }}</li>{% endfor %}</ul>
+        </details>
+        {% endif %}
+    </div>
+</aside>
+{% endwith %}
