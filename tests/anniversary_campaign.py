@@ -1,7 +1,7 @@
 """A finished anniversary campaign made of obvious placeholders, for the anniversary tests.
 
 NOTHING HERE IS, OR MAY BECOME, REAL CAMPAIGN CONTENT. This repository is public and the campaign is a surprise: the
-words are filler, the art is flat colour, and the dates are in 2031.
+words are filler, the art is flat colour, and the dates are in 2032.
 
 Every entry's words carry its position ("Placeholder heading 3"), which is what lets the confidentiality tests search
 a page for anything belonging to a trophy that is still locked. The collection's title is public from the opening and
@@ -17,16 +17,17 @@ from PIL import Image, ImageDraw
 from anniversary.models import CHAPTERS, OPENING, PLATINUM, AnniversaryEntry
 
 EASTERN = ZoneInfo('America/New_York')
-GRADES = {1: 'bronze', 2: 'bronze', 3: 'silver', 4: 'bronze', 5: 'silver', 6: 'gold', 7: 'gold'}
+GRADES = {1: 'silver', 2: 'bronze', 3: 'gold', 4: 'bronze', 5: 'bronze', 6: 'silver', 7: 'bronze'}
 
 
 def release(position):
-    """When `position` goes public: the opening on 3 March 2031 at 10:00 Eastern, then one trophy a day."""
-    return dt.datetime(2031, 3, 3 + position, 10, tzinfo=EASTERN)
+    """When `position` goes public: the opening on 12 March 2032 at 14:00 Eastern, then one trophy a day."""
+    return dt.datetime(2032, 3, 12 + position, 14, tzinfo=EASTERN)
 
 
-INVITATION_ENDS = dt.datetime(2031, 3, 11, 0, 0, tzinfo=EASTERN)
-AFTER = dt.datetime(2031, 6, 1, tzinfo=EASTERN)
+HANDOVER = release(7) + dt.timedelta(days=1)      # the hub changes to the Trophy List, a full day after the finale
+INVITATION_ENDS = HANDOVER
+AFTER = dt.datetime(2032, 6, 1, tzinfo=EASTERN)
 SECOND = dt.timedelta(seconds=1)
 
 

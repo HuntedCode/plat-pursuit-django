@@ -10,11 +10,11 @@ One table (`AnniversaryEntry`, nine rows at most) holds the whole campaign, and 
 
 **The clock is the only scheduler.** A trophy is public when `release_at <= now`, worked out on each request. There is no job, no deploy and no cache to time. Moving a release time moves the release, in either direction.
 
-**A locked trophy is only a number and a date.** Templates receive `Slot(position, entry, at)`, with `entry` set to `None` until release, so a page cannot leak what it was never given. `at` is when it opens, or `None` once that moment has passed without it: visitors then read "Coming soon", never a missed date. The set's grade totals are public from the opening, as counts; which locked chapter has which grade is not. The `Campaign` object, which holds every row, reaches a template only in the preview. An early link redirects to the hub, with the same answer whether the trophy is early, unfinished or missing.
+**A locked trophy is only a number and a date.** Templates receive `Slot(position, entry, at)`, with `entry` set to `None` until release, so a page cannot leak what it was never given. `at` is when it opens, or `None` once that moment has passed without it: visitors then read "Coming soon", never a missed date. The set's grade totals are public from the opening, as counts; which locked chapter has which grade is not. They step aside while the last two are held back, so the page is the same whichever of the two is late. The `Campaign` object, which holds every row, reaches a template only in the preview. An early link redirects to the hub, with the same answer whether the trophy is early, unfinished or missing.
 
-**The Platinum has no release time.** It unlocks with the seventh trophy, once all seven are out. A database constraint refuses a time on it.
+**The last two trophies are one release.** The seventh trophy and the Platinum open together or not at all, so the set goes from six to eight and is never seen at seven. Both must be finished, and every earlier chapter must be finished and out. The Platinum has no release time of its own (a database constraint refuses one). The pair opens at the latest release time among the seven chapters, which is the seventh's unless an earlier one has been moved past it. The hub features the seventh chapter and its picture, with the Platinum beside it.
 
-**The hub changes over by itself.** It opens on the Journey until midnight Eastern after the final chapter's day, then on the Trophy List, provided all eight are out. A chapter that is running late keeps the Journey in front. Nothing is set or scheduled for this, and every chapter keeps its address.
+**The hub changes over by itself.** It opens on the Journey until one full day after the last two open, at the same time of day in US Eastern, then on the Trophy List, provided all eight are out. If the finale's time moves, this moves with it. Missing content keeps the Journey in front. Optional artwork (the cover, the link preview image) and the homepage card play no part. Nothing is set or scheduled for this, and every chapter keeps its address.
 
 **Unfinished content stays locked.** A row can be saved half written. It is not released until every required field is filled, even after its time passes, and one error an hour is logged while that is the case.
 
@@ -54,7 +54,7 @@ Django admin, **Anniversary entries** (superusers only). All times there are US 
 | **Create all nine entries** | Adds a blank row for each position that has none |
 | **Fill in release times** | Gives each chapter without a time one: the opening's time of day, one day apart. Refused while the campaign is on, because a time in the past would release a finished chapter at once |
 | **Proof sheet** | Every word, description, picture and time on one page |
-| **Preview at** | The hub at the second each release happens, and as an archive |
+| **Preview at** | The hub at the second each release happens, and at the second it becomes an archive. **Trophy 7** shows the last two together |
 
 Both buttons only fill gaps: neither changes a value already entered, and neither can switch the campaign on.
 
@@ -68,8 +68,8 @@ Both buttons only fill gaps: neither changes a value already entered, and neithe
 - **Text is plain.** A blank line starts a new paragraph. HTML shows as typed.
 - **Prompt and link are optional.** A link goes to a page on this site (`/badges/`) or an `https` address, and needs a label.
 - **Focal point** (opening only) chooses the part of the opening's picture that stands in for a missing cover: 0 is left or top, 100 is right or bottom.
-- **The homepage card** lives on the opening row and needs a title, a button label and an end time. It starts with the opening's release time.
-- **The list page reports** what is missing, and any release times that are out of order.
+- **The homepage card** lives on the opening row and needs a title, a button label and an end time. It starts with the opening's release time. To have it end as the hub changes to the Trophy List, set its end to one day after the last two open.
+- **The list page reports** what is missing, any release times that are out of order, a Platinum that is holding the seventh trophy back, and a homepage card that ends at a different moment from the change to the Trophy List.
 
 ### Preparing artwork
 
@@ -91,7 +91,7 @@ Uploads are limited to 25 MB. Each is re-encoded, which drops location, camera, 
 
 ### Previewing
 
-`?preview=anniversary` opens any of these pages, **for superusers only**, with everything released, whether or not the campaign is on. The site's other previews also open for staff and moderators; `previewing_campaign` keeps this one closed to them. Add `&at=YYYY-MM-DDTHH:MM` to stand at that Eastern time. Links inside keep the preview. `/?preview=anniversary` shows the homepage card. The opening must be finished before the chapters can be previewed; until then the preview lists what is left.
+`?preview=anniversary` opens any of these pages, **for superusers only**, with everything released, whether or not the campaign is on. The site's other previews also open for staff and moderators; `previewing_campaign` keeps this one closed to them. Add `&at=YYYY-MM-DDTHH:MM` to stand at that Eastern time. Links inside keep the preview. `/?preview=anniversary` shows the homepage card. The opening must be finished before the chapters can be previewed; until then the preview lists what is left. The same goes for the last two trophies: a preview shows what a visitor would get, so neither appears until both, and every chapter before them, are finished. Read their words on the proof sheet in the meantime.
 
 ### Turning it on, and off again
 
@@ -101,11 +101,11 @@ Uploads are limited to 25 MB. Each is re-encoded, which drops location, camera, 
 
 | To undo | Do this | Effect |
 |---------|---------|--------|
-| One chapter | Move its release time later | It locks again at once, and so does the Platinum |
+| One chapter | Move its release time later | It locks again at once, and so do the seventh trophy and the Platinum, until the new time |
 | The homepage card | Clear its title, or bring its end time forward | Gone at once; the hub stays |
 | The whole campaign | Untick **Campaign is on** | Every page is a 404 and the card goes; content is kept and can be switched back on |
 | The code | Revert the merge and deploy | The pages, card and admin go. **Leave the table**: nothing reads it, nothing refers to it, and the content survives for a second try |
-| The Trophy List alone | Revert to the version before it and leave migration `0002` in place. The older code reads and saves existing rows, but cannot create one, so make sure all nine exist first. It also keeps the Platinum locked until it has a heading, which it asks for, and its previews open for staff and moderators | The Journey carries on in its earlier layout |
+| The Trophy List alone | Revert to the version before it and leave migration `0002` in place. The older code reads and saves existing rows, but cannot create one, so make sure all nine exist first. It also keeps the Platinum locked until it has a heading, which it asks for, its previews open for staff and moderators, and it can open the seventh trophy without the Platinum | The Journey carries on in its earlier layout |
 | The table | Not part of a rollback. If it must go, revert the code first and drop the table in a later, separate change | Deletes the content. With the table gone while the code is live, the hub, the sitemap and the Django admin all fail |
 
 ## Integration Points
@@ -120,7 +120,8 @@ Uploads are limited to 25 MB. Each is re-encoded, which drops location, camera, 
 - **Replaced and cleared pictures stay in storage** under their old random names. If one must be gone, delete the file from the bucket.
 - **An early release cannot be fully undone.** Moving the time back locks the page, but not the copies in people's browsers, screenshots or link previews.
 - **The collection's title is public from the opening, whatever words it uses.** `test_a_title_that_repeats_a_locked_name_gives_away_nothing_else` holds the pages to that one exception.
-- **Finishing a chapter late? Move its release time too.** The time on the row is the date visitors see on the trophy, and on the Platinum. The admin list says so while a chapter is overdue.
+- **Finishing something late? Move the release time too**, on the chapter itself, or on Trophy 7 when it was the Platinum that was late. The time on the row is the date visitors see, and for the last two it also starts their full day in front. Left where it was, that day is cut short, and content finished more than a day late goes straight to the archive. The admin list says so while a chapter or the Platinum is overdue. If it then says a later chapter that is already out is set to release no later than this one, that is expected: leave the later one alone, or it would lock again. Then move the homepage card's end to match.
+- **One unfinished chapter holds back the last two.** Once their time passes, visitors read "Coming soon" on both until everything is finished.
 - **Nothing here may look earned.** Real trophy lists mark earned trophies with a green edge. These rows use the trophy's metal and say "Unlocked together".
 - **Change rows through the admin.** `QuerySet.update()` skips the signal that drops the cached card, which can then be up to 60 seconds behind.
 - **Cache only what survives JSON.** Production's cache turns a datetime into a string, and the test cache does not. The card's times are stored as ISO strings for that reason.

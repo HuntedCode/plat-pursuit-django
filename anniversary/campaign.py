@@ -8,10 +8,14 @@ A LOCKED TROPHY IS A NUMBER AND A DATE. `Slot.entry` is None until the trophy is
 name, an image or a description it was never handed. Keep it that way: a public template gets slots, never a `Campaign`,
 which holds every row. Only the preview bar is given one. The one other thing said about locked trophies is
 `grade_totals`, which counts the set without saying which is which.
+
+THE FINALE IS TWO TROPHIES AND ONE RELEASE. The final chapter and the Platinum open together or not at all, once both are
+finished and every earlier chapter is out: the set goes from six to eight, never to seven. `_finale_is_out` answers for
+both.
 """
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from django.core.cache import cache
@@ -22,7 +26,7 @@ from django.utils import dateformat, timezone
 
 from core.previews import previewing
 
-from .models import CHAPTERS, FINAL_CHAPTER, OPENING, PLATINUM, TROPHIES, AnniversaryEntry
+from .models import CHAPTERS, FINAL_CHAPTER, FINALE, OPENING, PLATINUM, TROPHIES, AnniversaryEntry
 
 logger = logging.getLogger(__name__)
 
@@ -100,18 +104,25 @@ class Campaign:
         entry = self.entries.get(position)
         if entry is None or not self.is_open:
             return None
-        if position == PLATINUM:
-            earned = not entry.missing() and all(self.released(n) for n in CHAPTERS)
-            return entry if earned else None
-        return entry if self._is_due(entry) else None
+        out = self._finale_is_out if position in FINALE else self._is_due(entry)
+        return entry if out else None
 
-    def _scheduled(self, position):
-        """When `position` is due. The Platinum is due with the last of the seven."""
-        if position == PLATINUM:
-            times = [self._scheduled(n) for n in CHAPTERS]
-            return max(times) if all(times) else None
+    @property
+    def _finale_is_out(self):
+        """Every chapter finished and due, and the Platinum finished. One answer for both halves of the finale."""
+        platinum = self.entries.get(PLATINUM)
+        return bool(platinum and not platinum.missing() and all(self._is_due(self.entries.get(n)) for n in CHAPTERS))
+
+    def _release_time(self, position):
         entry = self.entries.get(position)
         return entry.release_at if entry else None
+
+    def _scheduled(self, position):
+        """When `position` is due. The finale waits for every chapter, so it is due at the latest of their times."""
+        if position in FINALE:
+            times = [self._release_time(n) for n in CHAPTERS]
+            return max(times) if all(times) else None
+        return self._release_time(position)
 
     def _slot(self, position):
         """A locked trophy whose time has passed gives no date: visitors are told it is coming, not that it is late."""
@@ -129,16 +140,15 @@ class Campaign:
     @property
     def featured(self):
         """What the hub opens on: the newest chapter, or the opening before there is one. The Platinum arrives
-        alongside the seventh chapter and is introduced from there, so it is never the one featured."""
+        alongside the final chapter and is introduced from there, so it is never the one featured."""
         return next(filter(None, (self.released(n) for n in reversed(CHAPTERS))), self.opening)
 
     @property
     def _archive_starts(self):
-        """Midnight Eastern at the end of the final chapter's day, or None without a final release time."""
+        """The same time of day, Eastern, on the day after the finale is due, or None while it has no time. Moving the
+        finale moves this, so the final chapter keeps its full day in front."""
         finale = self._scheduled(FINAL_CHAPTER)
-        if finale is None:
-            return None
-        return datetime.combine(timezone.localtime(finale, EASTERN).date() + timedelta(days=1), time(), EASTERN)
+        return timezone.localtime(finale, EASTERN) + timedelta(days=1) if finale else None
 
     @property
     def is_archive(self):
@@ -149,9 +159,10 @@ class Campaign:
     @property
     def grade_totals(self):
         """[(grade, label, count)] over the whole set, locked trophies included, or [] while any grade is unwritten: a
-        total that is about to change is worse than none."""
+        total that is about to change is worse than none. Also [] whenever the finale is held back, whatever the reason:
+        totals that went missing only when the final chapter was the late one would say so."""
         grades = [self.entries[n].trophy_grade if n in self.entries else '' for n in CHAPTERS]
-        if not all(grades):
+        if not all(grades) or self._slot(PLATINUM).at is None:
             return []
         order = [('platinum', 'Platinum'), *reversed(AnniversaryEntry.Grade.choices)]
         counts = {'platinum': 1, **{grade: grades.count(grade) for grade in grades}}
@@ -164,16 +175,19 @@ class Campaign:
         return [(label, timezone.localtime(at, EASTERN).strftime('%Y-%m-%dT%H:%M:%S'))
                 for label, at in (*found, ('Archive', self._archive_starts)) if at]
 
+    def _is_overdue(self, position, now):
+        """Has the moment `position` was needed passed? The Platinum is needed when the finale is due, and a chapter
+        nobody gave a time by the final chapter's: from then on either is holding the finale back."""
+        due = self._scheduled(position) if position == PLATINUM else self._release_time(position)
+        due = due or self._release_time(FINAL_CHAPTER)
+        return bool(due and due <= now)
+
     def report_overdue(self):
         """Log a trophy whose moment has come but whose content is unfinished. Visitors just see it locked."""
         for n in TROPHIES:
             entry = self.entries.get(n)
-            if n == PLATINUM:
-                due = all(self.released(chapter) for chapter in CHAPTERS)
-            else:
-                due = entry and entry.release_at and entry.release_at <= self.now
             missing = entry.missing() if entry else ['everything']
-            if due and missing and cache.add(_OVERDUE_KEY.format(n), 1, _OVERDUE_TTL):
+            if missing and self._is_overdue(n, self.now) and cache.add(_OVERDUE_KEY.format(n), 1, _OVERDUE_TTL):
                 logger.error('Anniversary trophy %s is due but unfinished, so it is still locked. Missing: %s.',
                              n, ', '.join(missing))
 
@@ -186,13 +200,20 @@ class Campaign:
                 found.append(f'{label}: not created yet.')
             elif entry.missing():
                 found.append(f'{label}: needs {", ".join(entry.missing())}.')
-                if position != OPENING and entry.release_at and entry.release_at <= timezone.now():
+                if position == PLATINUM and self._is_overdue(position, timezone.now()):
+                    found[-1] += (f' It is holding Trophy {FINAL_CHAPTER} back: move that release time to the moment both are '
+                                  'ready, because the two open together and are featured for a day from then.')
+                elif position in CHAPTERS and entry.release_at and entry.release_at <= timezone.now():
                     found[-1] += (' Its time has passed: move the release time to the moment it is ready, because that is '
                                   'the date visitors will see on it.')
         timed = [e for n, e in sorted(self.entries.items()) if e.release_at]
         for earlier, later in zip(timed, timed[1:]):
             if later.release_at <= earlier.release_at:
                 found.append(f'{later} is set to release no later than {earlier}.')
+        ends = self.opening.invitation_ends_at if self.opening and self.opening.invitation_title else None
+        if ends and self._archive_starts and ends != self._archive_starts:
+            card, hub = (dateformat.format(timezone.localtime(at, EASTERN), 'M j, Y, g:i A') for at in (ends, self._archive_starts))
+            found.append(f'The homepage card ends {card}, but the hub is due to change to the Trophy List {hub}.')
         return found
 
 

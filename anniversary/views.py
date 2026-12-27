@@ -13,7 +13,7 @@ from core.error_views import not_found
 from .campaign import EASTERN, Campaign, previewing_campaign
 from .models import DEFAULT_INTRO, DEFAULT_TITLE, FINAL_CHAPTER, OPENING, PLATINUM, TROPHIES
 
-#: With `?preview=anniversary`, `&at=2030-01-05T10:00` stands at that Eastern time. Without it, the preview stands here.
+#: With `?preview=anniversary`, `&at=2032-03-15T14:00` stands at that Eastern time. Without it, the preview stands here.
 THE_END = dt.datetime(9999, 1, 1, tzinfo=dt.timezone.utc)
 
 JOURNEY = 'anniversary/_journey.html'

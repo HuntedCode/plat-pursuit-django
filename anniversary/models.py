@@ -4,8 +4,8 @@
            cover, the homepage invitation, the link-preview image). One row holds both because the campaign cannot be
            open without an opening.
     1-7    the editorial trophies, each with its chapter and its own release time.
-    8      the Platinum. NO release time, by constraint: it unlocks with the seventh trophy (`campaign.py`). It has no
-           chapter either: a closing message, shown with the seventh's picture.
+    8      the Platinum. NO release time, by constraint: it and the final chapter are one release (`campaign.py`). It has
+           no chapter either: a closing message, shown with the final chapter's picture.
 
 Content only. Nothing here records a visitor, an account or an award.
 
@@ -30,6 +30,7 @@ from . import images
 OPENING = 0
 FINAL_CHAPTER = 7
 PLATINUM = 8
+FINALE = (FINAL_CHAPTER, PLATINUM)      # released together or not at all
 CHAPTERS = range(1, FINAL_CHAPTER + 1)
 TROPHIES = range(1, PLATINUM + 1)
 POSITION_COUNT = PLATINUM + 1

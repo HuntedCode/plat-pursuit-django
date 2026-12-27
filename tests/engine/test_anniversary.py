@@ -18,8 +18,8 @@ from PIL import Image
 from anniversary.campaign import INVITATION_KEY, Campaign, invitation
 from anniversary.models import CHAPTERS, OPENING, PLATINUM, AnniversaryEntry
 from core.sitemaps import StaticViewSitemap
-from tests.anniversary_campaign import (AFTER, EASTERN, INVITATION_ENDS, SECOND, make_campaign, make_entry, release,
-                                        trophy_upload, upload)
+from tests.anniversary_campaign import (AFTER, EASTERN, HANDOVER, INVITATION_ENDS, SECOND, make_campaign, make_entry,
+                                        release, trophy_upload, upload)
 from tests.factories import ProfileFactory, UserFactory
 from tests.images import photo_with_gps
 
@@ -104,7 +104,7 @@ def test_a_due_but_unfinished_chapter_is_reported_once_not_once_per_visit(client
         'Anniversary trophy 2 is due but unfinished, so it is still locked. Missing: text.']
 
 
-def test_an_unfinished_platinum_is_reported_once_the_seven_are_out(client, caplog):
+def test_an_unfinished_platinum_is_reported_from_the_finales_second(client, caplog):
     rows = make_campaign()
     AnniversaryEntry.objects.filter(pk=rows[PLATINUM].pk).update(body='')
     with caplog.at_level(logging.ERROR, logger='anniversary'):
@@ -114,6 +114,19 @@ def test_an_unfinished_platinum_is_reported_once_the_seven_are_out(client, caplo
         with at(release(7)):
             client.get(HUB)
     assert 'Anniversary trophy 8 is due but unfinished' in caplog.text
+
+
+def test_a_chapter_without_a_time_is_reported_once_it_holds_the_finale_back(client, caplog):
+    """It has no moment of its own to miss, so nothing else would say why the last two never opened."""
+    rows = make_campaign()
+    AnniversaryEntry.objects.filter(pk=rows[4].pk).update(release_at=None)
+    with caplog.at_level(logging.ERROR, logger='anniversary'):
+        with at(release(7) - SECOND):
+            client.get(HUB)
+        assert 'Anniversary trophy' not in caplog.text
+        with at(release(7)):
+            client.get(HUB)
+    assert 'Anniversary trophy 4 is due but unfinished, so it is still locked. Missing: release time.' in caplog.text
 
 
 def test_a_preview_reports_nothing_overdue(client, caplog):
@@ -173,13 +186,53 @@ def test_the_platinum_arrives_with_the_seventh_and_not_a_second_before(client):
     assert 'Platinum unlocked' in hub.content.decode()
 
 
-@pytest.mark.parametrize('held_back', [1, 4, 6])
-def test_the_platinum_needs_all_seven_not_just_the_last(client, held_back):
+#: Everything that can hold the finale back: either half of it, or a chapter before it. (position, what is wrong)
+HOLD_UPS = [(7, {'body': ''}), (7, {'release_at': None}), (7, None), (PLATINUM, {'body': ''}), (PLATINUM, {'trophy_image': ''}),
+            (PLATINUM, None), (1, {'heading': ''}), (4, {'release_at': None}), (6, {'trophy_grade': ''}), (6, None)]
+
+
+def _hold_up(rows, position, wrong):
+    """Leave `position` unfinished, or without a row at all."""
+    if wrong is None:
+        rows[position].delete()
+    else:
+        AnniversaryEntry.objects.filter(pk=rows[position].pk).update(**wrong)
+
+
+@pytest.mark.parametrize('position,wrong', HOLD_UPS)
+def test_the_last_two_open_together_or_not_at_all(client, position, wrong):
+    """Six to eight. Never seven, in either view, at any address, however long the missing piece takes."""
     rows = make_campaign()
-    AnniversaryEntry.objects.filter(pk=rows[held_back].pk).update(heading='')
-    with at(AFTER):
-        assert client.get(chapter(7)).context['platinum'] is None
-        assert client.get(chapter(PLATINUM)).status_code == 302
+    _hold_up(rows, position, wrong)
+    out = 6 if position in (7, PLATINUM) else 5
+    newest = 5 if position == 6 else 6
+    for when in (release(7) - SECOND, release(7), release(7) + SECOND, HANDOVER, AFTER):
+        with at(when):
+            hub, listed = client.get(HUB), client.get(TROPHIES_URL)
+            for page in (hub, listed):
+                assert page.context['unlocked'] == out and page.context['entry'].position == newest, when
+            assert not _on_list(hub), 'an unfinished set is not an archive'
+            for n in (7, PLATINUM):
+                early = client.get(chapter(n))
+                assert (early.status_code, early['Location']) == (302, HUB), (n, when)
+                assert client.get(chapter(n), HTTP_HX_REQUEST='true')['HX-Redirect'] == HUB
+                assert client.get(TROPHIES_URL, {'chapter': n}).context['entry'].position == newest
+            if when >= release(7):
+                rows_said = _rows(listed)
+                assert rows_said[0].endswith('Coming soon') and rows_said[7] == 'Hidden trophy Chapter 7 Coming soon'
+
+
+@pytest.mark.parametrize('position', [4, 7, PLATINUM])
+def test_a_late_finish_opens_the_last_two_at_the_same_moment(client, position):
+    rows = make_campaign()
+    _hold_up(rows, position, {'body': ''})
+    with at(release(7) + dt.timedelta(hours=5)):
+        assert client.get(HUB).context['unlocked'] == (5 if position == 4 else 6)
+        AnniversaryEntry.objects.filter(pk=rows[position].pk).update(body='Written at last.')
+        hub = client.get(HUB)
+        assert hub.context['unlocked'] == 8 and hub.context['entry'].position == 7
+        assert hub.context['platinum'].position == PLATINUM and not _on_list(hub)
+        assert client.get(chapter(PLATINUM)).context['scene'].position == 7
 
 
 def test_the_platinum_cannot_be_given_a_release_time():
@@ -236,38 +289,78 @@ def test_an_address_that_never_existed_is_a_404(client, bad):
 
 # ── Which view the hub opens on ───────────────────────────────────────────────────────────────────────────────
 
-MIDNIGHT = dt.datetime(2031, 3, 11, tzinfo=EASTERN)      # the end of the final chapter's day
-
-
 def _on_list(response):
     return 'class="anv-rows"' in response.content.decode()
 
 
-def test_the_hub_hands_over_to_the_trophy_list_at_midnight_after_the_finale(client):
+def test_the_hub_hands_over_to_the_trophy_list_a_full_day_after_the_finale(client):
     make_campaign()
+    assert HANDOVER == dt.datetime(2032, 3, 20, 14, tzinfo=EASTERN)
+    midnight = dt.datetime(2032, 3, 20, tzinfo=EASTERN)
     for when, expected in ((release(OPENING), False), (release(6), False), (release(7), False),
-                           (MIDNIGHT - SECOND, False), (MIDNIGHT, True), (AFTER, True)):
+                           (midnight, False), (HANDOVER - SECOND, False), (HANDOVER, True), (HANDOVER + SECOND, True),
+                           (AFTER, True)):
         with at(when):
-            assert _on_list(client.get(HUB)) is expected, when
+            hub = client.get(HUB)
+            assert _on_list(hub) is expected, when
+            if when >= release(7):
+                assert hub.context['entry'].position == 7, 'the finale stays featured, and selected in the archive'
+
+
+def test_the_homepage_card_goes_as_the_hub_hands_over(client):
+    make_campaign()
+    for when, before in ((HANDOVER - SECOND, True), (HANDOVER, False), (HANDOVER + SECOND, False)):
+        with at(when):
+            assert ('Placeholder invitation' in client.get('/').content.decode()) is before, when
+            assert _on_list(client.get(HUB)) is not before, when
+
+
+def test_the_handover_keeps_its_time_of_day_across_a_clock_change():
+    """The clocks go forward on 14 March 2032: 2 PM to 2 PM, not 3."""
+    make_campaign()
+    AnniversaryEntry.objects.filter(position__in=CHAPTERS).update(release_at=dt.datetime(2032, 3, 13, 14, tzinfo=EASTERN))
+    handover = dt.datetime(2032, 3, 14, 18, tzinfo=dt.timezone.utc)
+    assert not Campaign.load(now=handover - SECOND).is_archive
+    assert Campaign.load(now=handover).is_archive
+
+
+def test_the_handover_waits_for_no_optional_artwork_or_card(client):
+    make_campaign(cover_image='', social_image='', invitation_title='', invitation_ends_at=None)
+    with at(HANDOVER - SECOND):
+        assert not _on_list(client.get(HUB))
+    with at(HANDOVER):
+        assert _on_list(client.get(HUB))
 
 
 def test_a_late_chapter_keeps_the_journey_in_front_until_the_set_is_complete(client):
     rows = make_campaign()
     AnniversaryEntry.objects.filter(pk=rows[5].pk).update(body='')
-    with at(MIDNIGHT):
+    with at(HANDOVER):
         hub = client.get(HUB)
-        assert not _on_list(hub) and hub.context['unlocked'] == 6
+        assert not _on_list(hub) and hub.context['unlocked'] == 5
         AnniversaryEntry.objects.filter(pk=rows[5].pk).update(body='Written at last.')
         assert _on_list(client.get(HUB))
 
 
-def test_the_handover_follows_the_finale_when_it_moves(client):
+@pytest.mark.parametrize('moved', [4, 7])
+def test_moving_a_late_time_gives_the_finale_its_full_day(client, moved):
+    """The final chapter's own time, or that of an earlier one the finale has to wait for: the last two open then, are
+    dated then, and are featured for a day from then."""
     rows = make_campaign()
-    AnniversaryEntry.objects.filter(pk=rows[7].pk).update(release_at=release(9))
-    with at(release(9)):
-        assert not _on_list(client.get(HUB))
-    with at(MIDNIGHT + dt.timedelta(days=2)):
-        assert _on_list(client.get(HUB))
+    late = release(7) + dt.timedelta(hours=29)      # past the handover that was planned
+    AnniversaryEntry.objects.filter(pk=rows[moved].pk).update(release_at=late)
+    with at(late - SECOND):
+        hub, listed = client.get(HUB), client.get(TROPHIES_URL)
+        assert hub.context['unlocked'] == (5 if moved == 4 else 6) and not _on_list(hub)
+        assert _rows(listed)[7] == 'Hidden trophy Chapter 7 Opens Mar 20, 7 PM ET'
+        assert _rows(listed)[0].endswith('Opens Mar 20, 7 PM ET')
+    for when, archived in ((late, False), (late + dt.timedelta(days=1) - SECOND, False), (late + dt.timedelta(days=1), True)):
+        with at(when):
+            hub = client.get(HUB)
+            assert hub.context['unlocked'] == 8 and _on_list(hub) is archived, when
+    with at(late):
+        listed = _rows(client.get(TROPHIES_URL))
+    assert listed[0].endswith('Mar 20, 2032') and listed[7].endswith('Mar 20, 2032')
 
 
 def test_the_archive_keeps_every_chapter_at_its_own_address(client):
@@ -306,20 +399,20 @@ def test_the_list_puts_the_platinum_first_and_says_when_each_one_opens(client):
     with at(release(2)):
         page = client.get(TROPHIES_URL)
     rows = _rows(page)
-    assert rows[0] == 'Hidden Platinum Platinum Unlocks once all seven are out Opens Mar 10, 10 AM ET'
-    assert rows[1] == 'Placeholder trophy 1 Bronze Placeholder description 1 Unlocked together Mar 4, 2031'
-    assert rows[3] == 'Hidden trophy Chapter 3 Opens Mar 6, 10 AM ET'
+    assert rows[0] == 'Hidden Platinum Platinum Unlocks with the seventh trophy Opens Mar 19, 2 PM ET'
+    assert rows[1] == 'Placeholder trophy 1 Silver Placeholder description 1 Unlocked together Mar 13, 2032'
+    assert rows[3] == 'Hidden trophy Chapter 3 Opens Mar 15, 2 PM ET'
     assert len(rows) == 8
     with at(AFTER):
         assert _rows(client.get(TROPHIES_URL))[0] == (
-            'Placeholder trophy 8 Platinum Placeholder description 8 Unlocked together Mar 10, 2031')
+            'Placeholder trophy 8 Platinum Placeholder description 8 Unlocked together Mar 19, 2032')
 
 
 def test_a_time_with_minutes_shows_them(client):
     rows = make_campaign()
     AnniversaryEntry.objects.filter(pk=rows[3].pk).update(release_at=release(3) + dt.timedelta(minutes=30))
     with at(release(2)):
-        assert 'Opens Mar 6, 10:30 AM ET' in _text(client.get(TROPHIES_URL))
+        assert 'Opens Mar 15, 2:30 PM ET' in _text(client.get(TROPHIES_URL))
 
 
 @pytest.mark.parametrize('trouble', ['unfinished', 'no time', 'no row'])
@@ -345,7 +438,7 @@ def test_the_percentage_is_the_real_one(client, n, percent):
 def test_the_grade_totals_count_the_whole_set_or_stay_away(client):
     rows = make_campaign()
     with at(release(OPENING)):
-        assert '1 Platinum 2 Gold 2 Silver 3 Bronze' in _text(client.get(TROPHIES_URL))
+        assert '1 Platinum 1 Gold 2 Silver 4 Bronze' in _text(client.get(TROPHIES_URL))
         AnniversaryEntry.objects.filter(pk=rows[6].pk).update(trophy_grade='')
         assert 'anv-grades' not in client.get(TROPHIES_URL).content.decode()
 
@@ -426,7 +519,7 @@ def test_previous_and_next_walk_the_open_chapters(client):
     with at(release(3)):
         assert _steps(client.get(OPENING_URL)) == 'Next &rarr; Placeholder heading 1'
         assert _steps(client.get(chapter(2))) == '&larr; Previous Placeholder heading 1 Next &rarr; Placeholder heading 3'
-        assert _steps(client.get(chapter(3))) == '&larr; Previous Placeholder heading 2 Next Opens Mar 7, 10 AM ET'
+        assert _steps(client.get(chapter(3))) == '&larr; Previous Placeholder heading 2 Next Opens Mar 16, 2 PM ET'
     with at(release(7)):
         assert _steps(client.get(chapter(7))) == '&larr; Previous Placeholder heading 6 Next &rarr; Placeholder trophy 8'
         assert _steps(client.get(chapter(8))) == '&larr; Previous Placeholder heading 7 The full set &rarr; Trophy List'
@@ -437,9 +530,9 @@ def test_previous_and_next_step_over_a_chapter_that_is_not_ready(client):
     AnniversaryEntry.objects.filter(pk=rows[2].pk).update(body='')
     with at(release(3)):
         assert _steps(client.get(chapter(1))) == '&larr; Previous Placeholder heading 0 Next &rarr; Placeholder heading 3'
-        assert _steps(client.get(chapter(3))).endswith('Next Opens Mar 7, 10 AM ET'), 'the late one hid the next one'
+        assert _steps(client.get(chapter(3))).endswith('Next Opens Mar 16, 2 PM ET'), 'the late one hid the next one'
     with at(release(7)):
-        assert _steps(client.get(chapter(7))).endswith('Next Coming soon')
+        assert _steps(client.get(chapter(6))).endswith('Next Coming soon'), 'the finale is waiting for the late one'
 
 
 def test_the_platinum_goes_by_its_own_name_with_the_seventh_picture(client):
@@ -483,6 +576,37 @@ def test_no_page_says_anything_about_a_locked_trophy(client, n, htmx):
 
 
 @pytest.mark.parametrize('htmx', [False, True])
+@pytest.mark.parametrize('position', [4, 7, PLATINUM])
+def test_a_finale_that_is_held_back_says_nothing_about_either_half(client, position, htmx):
+    """Its time has passed and one half may be finished. Nothing of either may show."""
+    rows = make_campaign()
+    _hold_up(rows, position, {'body': ''})
+    for when in (release(7), AFTER):
+        for response in _every_page(client, when, htmx):
+            said = response.content.decode() + json.dumps(dict(response.headers))
+            for locked in {position, 7, PLATINUM}:
+                for secret in _secrets(locked):
+                    assert secret not in said, f'{response.request["PATH_INFO"]} gave away {secret!r}'
+                assert f'{HUB}{locked}/' not in response.content.decode()
+        with at(when):
+            answers = {(r.status_code, r['Location'], r['Cache-Control'], r.content)
+                       for r in (client.get(chapter(n)) for n in (7, PLATINUM))}
+        assert len(answers) == 1
+
+
+def test_a_held_back_finale_looks_the_same_whichever_half_is_late(client):
+    """To the byte, in both views: the seventh unfinished, ungraded, untimed or missing, or the Platinum."""
+    hold_ups = [*(h for h in HOLD_UPS if h[0] in (7, PLATINUM)), (7, {'trophy_grade': ''}), (7, {'trophy_name': ''})]
+    seen = set()
+    for position, wrong in hold_ups:
+        AnniversaryEntry.objects.all().delete()
+        _hold_up(make_campaign(), position, wrong)
+        with at(release(7)):
+            seen.add(tuple(client.get(url, HTTP_HX_REQUEST='true').content for url in (HUB, chapter(6), TROPHIES_URL)))
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize('htmx', [False, True])
 @pytest.mark.parametrize('n', range(0, 7))
 def test_a_title_that_repeats_a_locked_name_gives_away_nothing_else(client, n, htmx):
     """The collection's title is public from the opening, whatever words it uses. If they are a locked trophy's, they may
@@ -502,7 +626,7 @@ def test_a_title_that_repeats_a_locked_name_gives_away_nothing_else(client, n, h
 
 @pytest.mark.parametrize('n', range(0, 7))
 def test_the_grade_of_a_locked_trophy_is_not_given_away(client, n):
-    """The set's totals are public and the Platinum's grade is no secret. Which locked chapter is the Gold one is."""
+    """The set's totals are public and the Platinum's grade is no secret. Which locked chapter has which is."""
     make_campaign()
     with at(release(n)):
         html = client.get(TROPHIES_URL).content.decode()
@@ -593,8 +717,8 @@ def test_the_rail_names_each_trophy_its_grade_and_its_state(client):
     with at(release(3)):
         html = ' '.join(re.sub(r'<[^>]+>', ' ', client.get(chapter(3)).content.decode()).split())
         raw = client.get(chapter(3)).content.decode()
-    assert 'Trophy 3 of 8, Silver: Placeholder trophy 3' in html
-    assert 'Trophy 4 of 8, locked: opens Mar 7 10 AM ET' in html
+    assert 'Trophy 3 of 8, Gold: Placeholder trophy 3' in html
+    assert 'Trophy 4 of 8, locked: opens Mar 16 2 PM ET' in html
     assert '3 of 8 unlocked together' in html
     assert raw.count('aria-current="step"') == 1
 
@@ -657,7 +781,7 @@ def test_the_preview_door_is_shut_to_everyone_but_a_superuser(client, who):
 def test_the_preview_never_moves_the_clock_for_a_visitor(client):
     make_campaign()
     with at(release(2)):
-        response = client.get(f'{chapter(6)}{PREVIEW}&at=2031-06-01T10:00')
+        response = client.get(f'{chapter(6)}{PREVIEW}&at=2032-06-01T10:00')
     assert response.status_code == 302
 
 
@@ -675,12 +799,31 @@ def test_a_superuser_sees_staged_content_before_it_is_on(client, url):
 def test_the_preview_can_stand_at_a_moment(client):
     make_campaign(is_active=False)
     _superuser(client)
-    page = client.get(f'{HUB}{PREVIEW}&at=2031-03-05T10:00')
+    page = client.get(f'{HUB}{PREVIEW}&at=2032-03-14T14:00')
     assert page.context['unlocked'] == 2
-    assert 'as of Mar 5, 2031, 10:00 AM Eastern' in page.content.decode()
-    assert client.get(f'{HUB}{PREVIEW}&at=2031-03-05T09:59').context['unlocked'] == 1
+    assert 'as of Mar 14, 2032, 2:00 PM Eastern' in page.content.decode()
+    assert client.get(f'{HUB}{PREVIEW}&at=2032-03-14T13:59').context['unlocked'] == 1
     assert client.get(f'{HUB}{PREVIEW}&at=nonsense').context['unlocked'] == 8
-    assert client.get(f'{HUB}{PREVIEW}&at=2031-02-31T10:00').context['unlocked'] == 8
+    assert client.get(f'{HUB}{PREVIEW}&at=2032-02-31T10:00').context['unlocked'] == 8
+
+
+@pytest.mark.parametrize('position', [7, PLATINUM])
+def test_a_preview_keeps_the_last_two_together_and_says_what_is_missing(client, position):
+    """It shows what a visitor would get, so an unfinished half holds the other back here too."""
+    rows = make_campaign(is_active=False)
+    _hold_up(rows, position, {'body': ''})
+    _superuser(client)
+    for moment in ('', '&at=2032-03-19T14:00', '&at=2032-03-20T14:00'):
+        page = client.get(HUB + PREVIEW + moment)
+        assert page.context['unlocked'] == 6 and not _on_list(page)
+        assert client.get(chapter(7) + PREVIEW + moment).status_code == 302
+    assert f'{rows[position]}: needs text.' in page.content.decode()
+    AnniversaryEntry.objects.filter(pk=rows[position].pk).update(body='Written.')
+    for moment, archived in (('&at=2032-03-19T13:59:59', False), ('&at=2032-03-19T14:00', False),
+                             ('&at=2032-03-20T13:59:59', False), ('&at=2032-03-20T14:00', True)):
+        page = client.get(HUB + PREVIEW + moment)
+        assert page.context['unlocked'] == (6 if '13:59' in moment and '-19T' in moment else 8), moment
+        assert _on_list(page) is archived, moment
 
 
 def test_a_preview_with_nothing_staged_lists_the_work(client):
@@ -919,14 +1062,14 @@ def _form_data(page):
     return data
 
 
-@pytest.mark.parametrize('day,utc_hour', [('2031-07-01', 14), ('2031-12-01', 15)])
+@pytest.mark.parametrize('day,utc_hour', [('2032-07-01', 18), ('2032-12-01', 19)])
 def test_the_admin_reads_and_writes_eastern_time(client, day, utc_hour):
-    """Summer and winter: 10:00 Eastern is a different UTC hour in each."""
+    """Summer and winter: 14:00 Eastern is a different UTC hour in each."""
     _superuser(client)
     entry = make_entry(1, images=False)
     page = client.get(_admin_url(entry))
-    assert 'value="10:00:00"' in page.content.decode(), 'the release time is not shown in Eastern'
-    data = _form_data(page) | {'release_at_0': day, 'release_at_1': '10:00:00'}
+    assert 'value="14:00:00"' in page.content.decode(), 'the release time is not shown in Eastern'
+    data = _form_data(page) | {'release_at_0': day, 'release_at_1': '14:00:00'}
     assert client.post(_admin_url(entry), data).status_code == 302
     entry.refresh_from_db()
     assert entry.release_at.astimezone(dt.timezone.utc).isoformat() == f'{day}T{utc_hour}:00:00+00:00'
@@ -1055,7 +1198,7 @@ def test_creating_every_entry_fills_the_gaps_and_touches_nothing_else(client):
 
 
 def test_filling_the_times_follows_the_opening_and_the_clock_on_the_wall(client):
-    """Clocks go forward on 9 March 2031, in the middle of this one."""
+    """Clocks go forward on 14 March 2032, in the middle of this one."""
     _superuser(client)
     make_entry(OPENING, images=False, is_active=False)
     kept = make_entry(3, images=False, release_at=AFTER)
@@ -1066,7 +1209,7 @@ def test_filling_the_times_follows_the_opening_and_the_clock_on_the_wall(client)
     for n in (1, 2, 4, 5, 6, 7):
         assert rows[n]['release_at'] == release(n), n
     assert rows[PLATINUM]['release_at'] is None and rows[OPENING]['is_active'] is False
-    assert 'Trophy 1 on March 4' in _said(response) and 'Trophy 3' not in _said(response).split('Times that')[0].split('Filled')[1]
+    assert 'Trophy 1 on March 13' in _said(response) and 'Trophy 3' not in _said(response).split('Times that')[0].split('Filled')[1]
     client.post(reverse(FILL))
     assert _contents() == rows, 'a second press changed something'
 
@@ -1093,7 +1236,7 @@ def test_the_proof_sheet_has_every_word_on_one_page(client):
             assert f'Placeholder {word} {n}' in said or (n, word) == (4, 'body')
     assert 'Still needs: text' in said and 'A placeholder question?' in said
     assert 'Platinum Pursuit Anniversary (standard wording)' in said and 'Placeholder invitation text.' in said
-    assert 'Tuesday, March 4, 2031, 10:00 AM' in said and '1 Platinum, 2 Gold, 2 Silver, 3 Bronze' in said
+    assert 'Saturday, March 13, 2032, 2:00 PM' in said and '1 Platinum, 1 Gold, 2 Silver, 4 Bronze' in said
     assert 'no-store' in page['Cache-Control']
 
 
@@ -1113,6 +1256,34 @@ def test_an_overdue_chapter_asks_for_its_date_to_be_moved(client):
     make_entry(2, images=False, body='')
     html = client.get(reverse(LIST)).content.decode()
     assert 'Trophy 1: needs text. Its time has passed' in html and 'Trophy 2: needs text.</li>' in html
+
+
+def test_an_overdue_platinum_says_it_is_holding_the_final_chapter_back(client):
+    _superuser(client)
+    make_entry(7, images=False, release_at=dt.datetime(2020, 1, 1, tzinfo=EASTERN))
+    row = make_entry(PLATINUM, images=False, body='')
+    said = 'Platinum: needs text. It is holding Trophy 7 back'
+    assert said in client.get(reverse(LIST)).content.decode()
+    AnniversaryEntry.objects.filter(position=7).update(release_at=release(7))
+    assert said not in client.get(reverse(LIST)).content.decode()
+    # Trophy 7's own time has passed, but an earlier chapter was moved later: that is the wait, not the Platinum.
+    AnniversaryEntry.objects.filter(position=7).update(release_at=dt.datetime(2020, 1, 1, tzinfo=EASTERN))
+    for n in range(1, 7):
+        make_entry(n, images=False)
+    assert said not in client.get(reverse(LIST)).content.decode()
+    assert 'Opens together with the Platinum.' in client.get(_admin_url(AnniversaryEntry.objects.get(position=7))).content.decode()
+    assert 'Opens together with Trophy 7' in client.get(_admin_url(row)).content.decode()
+
+
+def test_the_list_says_when_the_card_and_the_handover_part_ways(client):
+    _superuser(client)
+    rows = make_campaign(is_active=False)
+    assert 'The homepage card ends' not in client.get(reverse(LIST)).content.decode()
+    AnniversaryEntry.objects.filter(pk=rows[7].pk).update(release_at=release(7) + dt.timedelta(hours=2))
+    assert ('The homepage card ends Mar 20, 2032, 2:00 PM, but the hub is due to change to the Trophy List Mar 20, 2032, 4:00 PM.'
+            in client.get(reverse(LIST)).content.decode())
+    AnniversaryEntry.objects.filter(pk=rows[OPENING].pk).update(invitation_title='')
+    assert 'The homepage card ends' not in client.get(reverse(LIST)).content.decode()
 
 
 def test_the_list_offers_a_preview_of_every_moment(client):

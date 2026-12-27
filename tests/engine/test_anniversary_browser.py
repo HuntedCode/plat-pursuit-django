@@ -23,7 +23,7 @@ from django.test import Client
 from PIL import Image
 
 from anniversary.models import OPENING, AnniversaryEntry
-from tests.anniversary_campaign import AFTER, make_campaign, release
+from tests.anniversary_campaign import AFTER, HANDOVER, make_campaign, release
 from tests.factories import ProfileFactory
 
 pytest.importorskip('playwright.sync_api')
@@ -351,13 +351,33 @@ def test_the_archive_opens_on_the_list_and_leads_back_to_the_journey(site, campa
 
 
 def test_the_finale_arrives_on_a_page_left_open(site, campaign, open_page):
-    """Open since the ninth, pressed after the last release: both new trophies are there, together."""
+    """Open since the sixth trophy, pressed after the last release: both new trophies are there, together."""
     site.now = release(7) - dt.timedelta(seconds=1)
     page = open_page()
     assert _heading(page) == 'Placeholder heading 6' and page.locator('.anv-rail a').count() == 6
     site.now = release(7)
     _choose(page, 5)
     assert page.locator('.anv-rail a').count() == 8
+
+
+def test_a_finale_with_half_missing_stays_shut_on_a_page_left_open(site, campaign, open_page):
+    """Six, still six at the finale's time, then eight. And the hub changes view on the handover's second."""
+    with outside_the_loop():
+        AnniversaryEntry.objects.filter(position=8).update(body='')
+    site.now = release(7)
+    page = open_page()
+    assert _heading(page) == 'Placeholder heading 6' and page.locator('.anv-rail a').count() == 6
+    page.goto(f'{ORIGIN}{TROPHIES}?chapter=7')
+    assert page.locator('a.anv-row').count() == 6 and page.locator('div.anv-row').count() == 2
+    page.goto(ORIGIN + HUB)
+    with outside_the_loop():
+        AnniversaryEntry.objects.filter(position=8).update(body='Written at last.')
+    _choose(page, 5)
+    assert page.locator('.anv-rail a').count() == 8
+    for now, rows in ((HANDOVER - dt.timedelta(seconds=1), 0), (HANDOVER, 8)):
+        site.now = now
+        page.goto(ORIGIN + HUB)
+        assert page.locator('.anv-row').count() == rows
 
 
 def test_a_modified_press_is_left_to_the_browser(site, campaign, open_page):

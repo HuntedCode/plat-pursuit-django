@@ -18,7 +18,8 @@ from django.utils.html import format_html
 from django.views.decorators.http import require_POST
 
 from .campaign import EASTERN, PREVIEW, Campaign
-from .models import CHAPTERS, DEFAULT_INTRO, DEFAULT_TITLE, OPENING, PLATINUM, POSITION_COUNT, AnniversaryEntry
+from .models import (CHAPTERS, DEFAULT_INTRO, DEFAULT_TITLE, FINAL_CHAPTER, OPENING, PLATINUM, POSITION_COUNT,
+                     AnniversaryEntry)
 
 CLOSING_FIELDS = ('body', 'prompt', 'link_url', 'link_label')
 CHAPTER_FIELDS = ('heading', *CLOSING_FIELDS)
@@ -60,13 +61,16 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
         if obj.position == PLATINUM:
             return [
                 (None, {'fields': ['position', 'readiness'],
-                        'description': 'Unlocks with the seventh trophy, once all seven are out. No release time.'}),
+                        'description': f'Opens together with Trophy {FINAL_CHAPTER}, so it has no release time. Neither opens until both are '
+                                       'finished and every earlier trophy is out.'}),
                 ('Trophy', {'fields': [f for f in TROPHY_FIELDS if f != 'trophy_grade']}),
                 ('Closing message', {'fields': CLOSING_FIELDS,
                                      'description': 'Shown with the seventh chapter\'s picture, under the trophy\'s name.'}),
             ]
+        together = 'Opens together with the Platinum. Neither opens until both are finished and every earlier trophy is out.'
         return [
-            (None, {'fields': ['position', 'readiness', 'release_at']}),
+            (None, {'fields': ['position', 'readiness', 'release_at'],
+                    'description': together if obj.position == FINAL_CHAPTER else ''}),
             ('Trophy', {'fields': TROPHY_FIELDS}),
             chapter,
             ('Picture', {'fields': SCENE_FIELDS, 'description': 'Shown whole, edges included.'}),
