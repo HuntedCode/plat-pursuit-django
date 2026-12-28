@@ -5,6 +5,7 @@ import logging
 import re
 import time
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -18,7 +19,7 @@ from PIL import Image
 from anniversary.campaign import INVITATION_KEY, Campaign, invitation
 from anniversary.models import CHAPTERS, OPENING, PLATINUM, AnniversaryEntry
 from core.sitemaps import StaticViewSitemap
-from tests.anniversary_campaign import (AFTER, EASTERN, HANDOVER, INVITATION_ENDS, SECOND, make_campaign, make_entry,
+from tests.anniversary_campaign import (AFTER, EASTERN, GRADES, HANDOVER, INVITATION_ENDS, SECOND, detailed_trophy_upload, make_campaign, make_entry,
                                         release, trophy_upload, upload)
 from tests.factories import ProfileFactory, UserFactory
 from tests.images import photo_with_gps
@@ -360,7 +361,7 @@ def test_moving_a_late_time_gives_the_finale_its_full_day(client, moved):
             assert hub.context['unlocked'] == 8 and _on_list(hub) is archived, when
     with at(late):
         listed = _rows(client.get(TROPHIES_URL))
-    assert listed[0].endswith('Mar 20, 2032') and listed[7].endswith('Mar 20, 2032')
+    assert 'Unlocked together Mar 20, 2032' in listed[0] and 'Unlocked together Mar 20, 2032' in listed[7]
 
 
 def test_the_archive_keeps_every_chapter_at_its_own_address(client):
@@ -400,12 +401,12 @@ def test_the_list_puts_the_platinum_first_and_says_when_each_one_opens(client):
         page = client.get(TROPHIES_URL)
     rows = _rows(page)
     assert rows[0] == 'Hidden Platinum Platinum Unlocks with the seventh trophy Opens Mar 19, 2 PM ET'
-    assert rows[1] == 'Placeholder trophy 1 Silver Placeholder description 1 Unlocked together Mar 13, 2032'
+    assert rows[1] == 'Placeholder trophy 1 Silver Placeholder description 1 Unlocked together Mar 13, 2032 &rarr;'
     assert rows[3] == 'Hidden trophy Chapter 3 Opens Mar 15, 2 PM ET'
     assert len(rows) == 8
     with at(AFTER):
         assert _rows(client.get(TROPHIES_URL))[0] == (
-            'Placeholder trophy 8 Platinum Placeholder description 8 Unlocked together Mar 19, 2032')
+            'Placeholder trophy 8 Platinum Placeholder description 8 Unlocked together Mar 19, 2032 &rarr;')
 
 
 def test_a_time_with_minutes_shows_them(client):
@@ -533,6 +534,37 @@ def test_previous_and_next_step_over_a_chapter_that_is_not_ready(client):
         assert _steps(client.get(chapter(3))).endswith('Next Opens Mar 16, 2 PM ET'), 'the late one hid the next one'
     with at(release(7)):
         assert _steps(client.get(chapter(6))).endswith('Next Coming soon'), 'the finale is waiting for the late one'
+
+
+@pytest.mark.parametrize('n', [0, 3])
+def test_the_opening_is_picture_then_welcome_then_trophies(client, n):
+    """In that order in the page itself, so a phone, a screen reader and a desktop all get the same one. A returning
+    visitor has a way past the welcome before it, and a way to the whole list after it."""
+    make_campaign()
+    with at(release(n)):
+        html = client.get(OPENING_URL).content.decode()
+        chapter_page = client.get(chapter(3)).content.decode() if n else ''
+    marks = ['href="#anniversary-timeline"', 'class="anv-scene"', 'Placeholder body 0.', 'id="anniversary-timeline"',
+             f'href="{TROPHIES_URL}?chapter=0" hx-get="{TROPHIES_URL}?chapter=0">All trophies', 'class="anv-rail"', 'class="anv-steps"']
+    places = [html.index(mark) for mark in marks]
+    assert places == sorted(places), dict(zip(marks, places))
+    assert html.count('Placeholder body 0.') == html.count('id="anniversary-timeline"') == 1
+    if n:
+        assert '#anniversary-timeline' not in chapter_page and 'anv-welcome' not in chapter_page
+        assert chapter_page.index('class="anv-rail"') < chapter_page.index('Placeholder body 3.')
+
+
+def test_every_open_trophy_says_its_grade_in_words(client):
+    """In the timeline, beside its chapter and in the list. The cup's colour is never the only sign of it."""
+    make_campaign()
+    with at(release(7)):
+        journey, listed = client.get(chapter(3)), _rows(client.get(TROPHIES_URL))
+    tiles = [' '.join(re.sub(r'<[^>]+>', ' ', tile).split())
+             for tile in re.findall(r'class="anv-tile"[^>]*>(.*?)</a>', journey.content.decode(), re.S)]
+    labels = [GRADES[n].capitalize() for n in CHAPTERS] + ['Platinum']
+    assert tiles == [f'Trophy {n} of 8: Placeholder trophy {n} {label}' for n, label in enumerate(labels, 1)]
+    assert all(f'Placeholder trophy {n} {label} ' in row for (n, label), row in zip(enumerate(labels, 1), listed[1:] + listed[:1]))
+    assert 'Gold trophy Placeholder trophy 3 Placeholder description 3' in _text(journey)
 
 
 def test_the_platinum_goes_by_its_own_name_with_the_seventh_picture(client):
@@ -717,7 +749,7 @@ def test_the_rail_names_each_trophy_its_grade_and_its_state(client):
     with at(release(3)):
         html = ' '.join(re.sub(r'<[^>]+>', ' ', client.get(chapter(3)).content.decode()).split())
         raw = client.get(chapter(3)).content.decode()
-    assert 'Trophy 3 of 8, Gold: Placeholder trophy 3' in html
+    assert 'Trophy 3 of 8: Placeholder trophy 3 Gold' in html
     assert 'Trophy 4 of 8, locked: opens Mar 16 2 PM ET' in html
     assert '3 of 8 unlocked together' in html
     assert raw.count('aria-current="step"') == 1
@@ -737,11 +769,11 @@ def test_editorial_text_is_shown_as_typed_never_as_markup(client):
 def test_a_prompt_and_its_link_appear_only_when_written(client):
     rows = make_campaign()
     with at(release(1)):
-        assert 'anv-words__next' not in client.get(chapter(1)).content.decode()
+        assert 'anv-prompt' not in client.get(chapter(1)).content.decode()
         AnniversaryEntry.objects.filter(pk=rows[1].pk).update(
             prompt='What was yours?', link_url='/badges/', link_label='See the badges')
         html = client.get(chapter(1)).content.decode()
-    assert 'What was yours?' in html and '<a class="pp-cta" href="/badges/">See the badges</a>' in html
+    assert 'What was yours?' in html and 'href="/badges/">See the badges</a>' in html
 
 
 def test_the_hub_reads_the_table_once(client, django_assert_num_queries):
@@ -954,11 +986,27 @@ def test_only_renamed_reencoded_copies_ever_reach_storage(media):
     assert Image.open(entry.trophy_small.path).convert('RGBA').getpixel((0, 0))[3] == 0, 'transparency was lost'
 
 
-def test_encoding_a_detailed_trophy_is_nowhere_near_the_request_timeout():
+def test_a_trophy_may_be_a_full_picture(media):
+    """An object on transparency (above) or a scene that fills its square: both are taken as they are, corners included."""
+    entry = make_entry(1, images=False, environment_image='', trophy_image='')
+    entry.trophy_image = detailed_trophy_upload()
+    entry.full_clean()
+    entry.save()
+    for field, size, budget in (('trophy_image', 512, 50_000), ('trophy_small', 192, 15_000)):
+        path = Path(getattr(entry, field).path)
+        copy = Image.open(path)
+        assert copy.size == (size, size) and re.fullmatch(r'[0-9a-f]{32}\.webp', path.name)
+        assert copy.mode == 'RGB', 'a full picture was given a transparency layer it does not need'
+        assert path.stat().st_size <= budget, 'a painted square no longer fits its budget'
+
+
+@pytest.mark.parametrize('transparent', [True, False])
+def test_encoding_a_detailed_trophy_is_nowhere_near_the_request_timeout(transparent):
     """At WebP's highest effort this picture took over six seconds an attempt, and there are up to four attempts."""
     from anniversary import images
     noise = Image.effect_noise((128, 128), 90).resize((1024, 1024)).convert('RGBA')
-    noise.putalpha(Image.radial_gradient('L').resize((1024, 1024)))
+    if transparent:
+        noise.putalpha(Image.radial_gradient('L').resize((1024, 1024)))
     out = BytesIO()
     noise.save(out, format='PNG')
     started = time.process_time()      # not the wall clock: CI shares its cores
@@ -994,7 +1042,7 @@ def test_metadata_does_not_survive_the_upload(media):
     entry.social_image = photo_with_gps(size=(1600, 900))
     entry.full_clean()
     entry.save()
-    assert entry.social_image.name.endswith('.jpg')
+    assert entry.social_image.name.endswith('.jpg') and Image.open(entry.social_image.path).size == (1200, 675)
     for path in _files(media):
         img = Image.open(path)
         assert not dict(img.getexif()) and not {'exif', 'xmp', 'icc_profile', 'comment'} & set(img.info), path.name
@@ -1006,7 +1054,6 @@ def test_metadata_does_not_survive_the_upload(media):
     ('environment_image', lambda: upload(name='x.png', fmt='TIFF'), 'Accepted'),
     ('trophy_image', lambda: upload(size=(512, 600)), 'square'),
     ('trophy_image', lambda: trophy_upload(size=256), 'at least 512'),
-    ('trophy_image', lambda: upload(size=(512, 512)), 'no transparency'),
     ('social_image', lambda: upload(size=(800, 450)), 'at least 1200'),
     ('cover_image', lambda: upload(size=(1600, 900)), '3:4'),
     ('cover_image', lambda: upload(size=(600, 800)), 'at least 900'),

@@ -1,6 +1,6 @@
 # Anniversary Hub
 
-A small commemorative site-within-the-site at `/anniversary/2027/`: an opening, seven chapters that unlock one at a time, and a Platinum that completes the set. It has two views of the same content: the **Journey** (one chapter's picture, the timeline, its words) and the **Trophy List** (the whole set, drawn like one of the site's trophy lists). The trophies belong to the community, not to accounts: nothing here is earned, tracked, awarded or stored per member. After the campaign the pages stay up as an archive.
+A small commemorative site-within-the-site at `/anniversary/2027/`: an opening, seven chapters that unlock one at a time, and a Platinum that completes the set. It has two views of the same content: the **Journey** (one chapter's picture, the timeline, its words, on one continuous surface) and the **Trophy List** (the whole set, drawn like one of the site's trophy lists). The trophies belong to the community, not to accounts: nothing here is earned, tracked, awarded or stored per member. After the campaign the pages stay up as an archive.
 
 > **This repository is public and the campaign is a surprise until each release.** Never commit campaign text, artwork, file names, dates or screenshots, here or in a commit message, a test, a fixture or a pull request. Tests use the placeholders in `tests/anniversary_campaign.py`.
 
@@ -76,17 +76,19 @@ Both buttons only fill gaps: neither changes a value already entered, and neithe
 | Artwork | Supply | Delivered |
 |---------|--------|-----------|
 | Chapter picture | 16:9, 1920 x 1080 or larger (1600 px wide is the least accepted), sRGB, JPEG, PNG or WebP | WebP, 1600 and 800 px |
-| Trophy | Square, 1024 px, transparent background, sRGB, PNG or WebP | WebP, 512 and 192 px |
+| Trophy | Square, 1024 px (512 is the least accepted), sRGB, JPEG, PNG or WebP. Either a full picture that fills the square, or an object on a transparent background | WebP, 512 and 192 px |
 | Cover (optional) | 3:4 portrait, 1200 x 1600 (900 px wide is the least accepted), sRGB, showing nothing from any chapter | WebP, 600 and 300 px |
-| Social preview | 16:9, 1200 px wide or more, showing nothing from any chapter | JPEG, 1200 px |
+| Social preview | 16:9, 1200 px wide or more (1600 x 900 is fine), showing nothing from any chapter | JPEG, 1200 x 675 |
 
 Uploads are limited to 25 MB. Each is re-encoded, which drops location, camera, author and editing data, and is stored under a random name. The original file and its name are never stored.
 
 - **Convert to sRGB first.** The colour profile is dropped with the other metadata, so a file in another colour space will shift.
 - **Remove metadata and use a neutral file name anyway.** The upload still crosses the network and sits on the machine it came from.
-- **Chapter pictures are shown whole.** Nothing is cropped, so the edges and corners will be seen. A small enlarge mark sits in the bottom right corner.
+- **Chapter pictures are shown whole.** Nothing is cropped, so the edges will be seen; only the very tips of the corners are rounded. A small enlarge mark sits in the bottom right corner. Enlarged, the picture opens whole, and **Zoom in** goes past its stored 1600 px on a large screen, where it softens slightly.
 - **Trophy names are shown whole.** Avoid a single word longer than nine letters: on the narrowest phones it breaks in two.
-- **Trophy artwork is read at 42 px** on the timeline and at 176 px beside its chapter. It has to work at both.
+- **Trophy artwork is read small.** 56 px in the list and on the timeline (72 px there on a desktop), 88 to 96 px beside its chapter, and up to 144 px for the Platinum. One clear subject reads better than a scene.
+- **The site rounds trophy corners and adds the grade.** Every trophy sits in a softly rounded square, so supply square corners, keep the subject off them, and leave out frames, cups and grade colours. A transparent object stands on a plain dark square.
+- **The opening's text is the welcome.** It follows the picture directly, before the trophies, and its first paragraph is set a little larger. Keep it short: on a phone the trophies start below it. **Skip to the trophies** in the heading is there for returning visitors.
 - **Keep words out of pictures.** Screen readers and small phones cannot use them. A cover is about 104 px wide on a phone.
 
 ### Previewing
@@ -105,7 +107,8 @@ Uploads are limited to 25 MB. Each is re-encoded, which drops location, camera, 
 | The homepage card | Clear its title, or bring its end time forward | Gone at once; the hub stays |
 | The whole campaign | Untick **Campaign is on** | Every page is a 404 and the card goes; content is kept and can be switched back on |
 | The code | Revert the merge and deploy | The pages, card and admin go. **Leave the table**: nothing reads it, nothing refers to it, and the content survives for a second try |
-| The Trophy List alone | Revert to the version before it and leave migration `0002` in place. The older code reads and saves existing rows, but cannot create one, so make sure all nine exist first. It also keeps the Platinum locked until it has a heading, which it asks for, its previews open for staff and moderators, and it can open the seventh trophy without the Platinum | The Journey carries on in its earlier layout |
+| The latest look alone | Revert it and leave migration `0003` in place: it only records help text and changes no table | The earlier look returns. Pictures already saved still show, but the older code refuses to accept a new full-picture trophy |
+| The Trophy List alone | Revert to the version before it and leave migration `0002` (and `0003`) in place. The older code reads and saves existing rows, but cannot create one, so make sure all nine exist first. It also keeps the Platinum locked until it has a heading, which it asks for, its previews open for staff and moderators, and it can open the seventh trophy without the Platinum | The Journey carries on in its earlier layout |
 | The table | Not part of a rollback. If it must go, revert the code first and drop the table in a later, separate change | Deletes the content. With the table gone while the code is live, the hub, the sitemap and the Django admin all fail |
 
 ## Integration Points
@@ -116,13 +119,14 @@ Uploads are limited to 25 MB. Each is re-encoded, which drops location, camera, 
 
 ## Gotchas and Pitfalls
 
+- **Grade, selection and focus each have one look.** Grade is a small cup and the word in the trophy's metal, selected is a cyan ring or bar, keyboard focus is a white outline. Do not lend one's colour to another: the selected trophy often has focus as well, and both must show.
 - **Saved pictures are reachable by address.** Media is served to anyone who has the exact URL. The name is 32 random characters and no public page prints it before release, so it cannot be guessed, but do not paste a preview image's address anywhere.
 - **Replaced and cleared pictures stay in storage** under their old random names. If one must be gone, delete the file from the bucket.
 - **An early release cannot be fully undone.** Moving the time back locks the page, but not the copies in people's browsers, screenshots or link previews.
 - **The collection's title is public from the opening, whatever words it uses.** `test_a_title_that_repeats_a_locked_name_gives_away_nothing_else` holds the pages to that one exception.
 - **Finishing something late? Move the release time too**, on the chapter itself, or on Trophy 7 when it was the Platinum that was late. The time on the row is the date visitors see, and for the last two it also starts their full day in front. Left where it was, that day is cut short, and content finished more than a day late goes straight to the archive. The admin list says so while a chapter or the Platinum is overdue. If it then says a later chapter that is already out is set to release no later than this one, that is expected: leave the later one alone, or it would lock again. Then move the homepage card's end to match.
 - **One unfinished chapter holds back the last two.** Once their time passes, visitors read "Coming soon" on both until everything is finished.
-- **Nothing here may look earned.** Real trophy lists mark earned trophies with a green edge. These rows use the trophy's metal and say "Unlocked together".
+- **Nothing here may look earned.** Real trophy lists mark earned trophies with a green edge. These rows have no edge, keep the trophy's metal to its small cup and grade, and say "Unlocked together".
 - **Change rows through the admin.** `QuerySet.update()` skips the signal that drops the cached card, which can then be up to 60 seconds behind.
 - **Cache only what survives JSON.** Production's cache turns a datetime into a string, and the test cache does not. The card's times are stored as ISO strings for that reason.
 - **Never freeze time around Playwright.** freezegun stops the clock its event loop runs on, and it can leave REST framework's rate limiter holding a fake clock for later tests. These tests patch `timezone.now` instead.

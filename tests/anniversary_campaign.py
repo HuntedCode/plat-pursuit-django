@@ -46,6 +46,20 @@ def trophy_upload(size=512, colour=(200, 160, 60, 255), name='secret-trophy-titl
     return SimpleUploadedFile(name, out.getvalue())
 
 
+def detailed_trophy_upload(size=1024):
+    """A full picture: soft light, texture and hard edges from corner to corner, with no transparency at all."""
+    light = Image.merge('RGB', [Image.radial_gradient('L').rotate(turn).resize((size, size)) for turn in (0, 90, 180)])
+    grain = Image.effect_noise((size // 8, size // 8), 40).resize((size, size)).convert('RGB')
+    img = Image.blend(light, grain, 0.25)
+    draw = ImageDraw.Draw(img)
+    for n in range(24):
+        left = n * size // 24
+        draw.polygon([(left, size), (left + size // 40, size - size // (3 + n % 5)), (left + size // 20, size)], fill=(20 + n * 6, 60, 90))
+    out = BytesIO()
+    img.save(out, format='PNG')
+    return SimpleUploadedFile('secret-full-picture.png', out.getvalue())
+
+
 def make_entry(position, images=True, **overrides):
     """One finished entry. `images=False` names files that do not exist, which is plenty for a test that only reads
     markup and saves encoding eighteen pictures."""

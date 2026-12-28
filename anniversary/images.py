@@ -86,14 +86,12 @@ def environment_sizes(upload):
 
 
 def trophy_sizes(upload):
-    """(large, small) WebP bytes of a square trophy, transparency kept."""
+    """(large, small) WebP bytes of a square trophy: a full picture, or an object with its transparency kept."""
     img = _open(upload)
     if img.width != img.height:
         raise ValidationError(f'That image is {img.width} x {img.height}. Trophy artwork needs to be square.')
     if img.width < TROPHY_WIDTHS[0]:
         raise ValidationError(f'That image is {img.width} px wide. It needs at least {TROPHY_WIDTHS[0]} px.')
-    if img.getchannel('A').getextrema()[0] == 255:
-        raise ValidationError('That image has no transparency. Export the trophy as a PNG on a transparent background.')
     return tuple(_encode(img, width) for width in TROPHY_WIDTHS)
 
 

@@ -1,9 +1,11 @@
 {% comment %} The Journey: one chapter's picture, whole and as large as the screen allows, then the timeline, then its words.
-{% endcomment %}
-<section class="anv-journey card bg-base-200/90 border-2 border-base-300 shadow-lg shadow-neutral mb-3" data-grade="{{ entry.grade }}">
+The opening is the other way round: its welcome comes straight after the picture, and a link in the heading takes a
+returning visitor past it. All of it is one surface; only the Platinum's closing message is set apart. {% endcomment %}
+<section class="anv-surface" data-grade="{{ entry.grade }}">
     <header class="anv-mast">
+        {% if is_opening %}<a class="anv-link anv-mast__jump" href="#anniversary-timeline">Skip to the trophies&nbsp;<span aria-hidden="true">&darr;</span></a>{% endif %}
         <div class="anv-mast__words">
-            <p class="anv-kicker">{{ collection }}<span aria-hidden="true"> / </span><span class="anv-kicker__at">{% if is_opening %}Introduction{% elif entry.grade == 'platinum' %}Platinum{% else %}Chapter {{ entry.position }}{% endif %}</span></p>
+            <p class="anv-kicker">{{ collection }}<span aria-hidden="true"> / </span>{% if is_opening %}Introduction{% elif entry.grade == 'platinum' %}Platinum{% else %}Chapter {{ entry.position }}{% endif %}</p>
             <h1 class="anv-title" tabindex="-1" data-anniversary-heading>{{ entry.title }}</h1>
         </div>
         {% include 'anniversary/_switch.html' %}
@@ -18,27 +20,34 @@
         </a>
     </div>
 
-    <nav class="anv-timeline" aria-label="Anniversary trophies">
-        <div class="anv-timeline__head">
+    {% if is_opening %}<div class="anv-welcome anv-body">{{ entry.body|linebreaks }}</div>{% endif %}
+
+    <nav class="anv-timeline" id="anniversary-timeline" tabindex="-1" aria-label="Anniversary trophies">
+        <div class="anv-head">
+            {% if is_opening %}
+            <a class="anv-link" href="{{ trophies_url }}" hx-get="{{ trophies_url }}">All trophies&nbsp;<span aria-hidden="true">&rarr;</span></a>
+            {% else %}
             {% with address=opening.get_absolute_url|add:suffix %}
-            <a class="anv-link" href="{{ address }}" hx-get="{{ address }}"{% if is_opening %} aria-current="true" hx-push-url="false"{% endif %}><span class="max-md:sr-only">Introduction:&nbsp;</span>{{ opening.heading }}</a>
+            <a class="anv-link" href="{{ address }}" hx-get="{{ address }}"><span class="max-md:sr-only">Introduction:&nbsp;</span>{{ opening.heading }}</a>
             {% endwith %}
-            <p>{{ unlocked }} of {{ total }} unlocked together</p>
+            {% endif %}
+            <p><b>{{ unlocked }} of {{ total }}</b> unlocked together</p>
         </div>
         <ol class="anv-rail" role="list">
             {% for slot in slots %}
-            <li{% if slot.entry %} class="is-open"{% endif %}>
+            <li>
                 {% if slot.entry %}
                 {% with address=slot.entry.get_absolute_url|add:suffix %}
                 <a href="{{ address }}" hx-get="{{ address }}" class="anv-tile" data-grade="{{ slot.entry.grade }}"{% if slot.entry == entry %} aria-current="step" hx-push-url="false"{% endif %}>
-                    <span class="anv-tile__node"><img src="{{ slot.entry.trophy_small.url }}" alt="" width="192" height="192"></span>
-                    <span class="sr-only">Trophy {{ slot.position }} of {{ total }}, {{ slot.entry.grade_label }}: </span>
+                    <span class="anv-art"><img src="{{ slot.entry.trophy_small.url }}" alt="" width="192" height="192"></span>
+                    <span class="sr-only">Trophy {{ slot.position }} of {{ total }}: </span>
                     <span class="anv-tile__name">{{ slot.entry.trophy_name }}</span>
+                    {% include 'anniversary/_grade.html' with label=slot.entry.grade_label %}
                 </a>
                 {% endwith %}
                 {% else %}
                 <div class="anv-tile anv-tile--locked">
-                    <span class="anv-tile__node">{% include 'anniversary/_lock.html' %}</span>
+                    <span class="anv-art anv-art--locked">{% include 'anniversary/_lock.html' %}</span>
                     <span class="sr-only">Trophy {{ slot.position }} of {{ total }}, locked: </span>
                     <span class="anv-tile__name">{% if slot.position == total %}<b>Platinum</b> {% endif %}{% if slot.at %}<span class="sr-only">opens </span><span class="anv-tile__line">{{ slot.day }}</span> <span class="anv-tile__line">{{ slot.time }}</span>{% else %}Coming soon{% endif %}</span>
                 </div>
@@ -47,36 +56,33 @@
             {% endfor %}
         </ol>
     </nav>
-</section>
 
-<article class="anv-story card bg-base-200/90 border-2 border-base-300 shadow-lg shadow-neutral mb-3{% if is_opening %} anv-story--opening{% endif %}" data-grade="{{ entry.grade }}">
-    {% if not is_opening %}
-    <div class="anv-award">
-        <img class="anv-award__art" src="{{ entry.trophy_small.url }}" srcset="{{ entry.trophy_small.url }} 192w, {{ entry.trophy_image.url }} 512w" sizes="(min-width: 1024px) 176px, 88px" alt="{{ entry.trophy_alt }}" width="512" height="512">
-        <div class="min-w-0">
-            <p class="anv-grade">{{ entry.grade_label }} trophy</p>
-            <h2 class="anv-award__name">{{ entry.trophy_name }}</h2>
-            <p class="anv-award__desc">{{ entry.trophy_description }}</p>
-            <p class="anv-award__when">Unlocked together <span>{{ slot.date }}</span></p>
+    <article class="anv-story{% if entry.grade == 'platinum' %} anv-story--finale{% endif %}">
+        {% if not is_opening %}
+        <div class="anv-award">
+            <span class="anv-art"><img src="{{ entry.trophy_small.url }}" srcset="{{ entry.trophy_small.url }} 192w, {{ entry.trophy_image.url }} 512w" sizes="{% if entry.grade == 'platinum' %}144px{% else %}96px{% endif %}" alt="{{ entry.trophy_alt }}" width="512" height="512"></span>
+            <div class="min-w-0">
+                {% with label=entry.grade_label|add:" trophy" %}{% include 'anniversary/_grade.html' %}{% endwith %}
+                <h2 class="anv-award__name">{{ entry.trophy_name }}</h2>
+                <p class="anv-award__desc">{{ entry.trophy_description }}</p>
+                <p class="anv-award__when">Unlocked together <span>{{ slot.date }}</span></p>
+            </div>
         </div>
-    </div>
-    {% endif %}
-
-    <div class="anv-words">
-        <div class="anv-words__body">{{ entry.body|linebreaks }}</div>
+        <div class="anv-body">{{ entry.body|linebreaks }}</div>
+        {% endif %}
 
         {% if entry.prompt or entry.link_url %}
-        <div class="anv-words__next">
+        <div class="anv-prompt">
             {% if entry.prompt %}<p>{{ entry.prompt }}</p>{% endif %}
-            {% if entry.link_url %}<a class="pp-cta" href="{{ entry.link_url }}">{{ entry.link_label }}</a>{% endif %}
+            {% if entry.link_url %}<a class="pp-cta min-h-11" href="{{ entry.link_url }}">{{ entry.link_label }}</a>{% endif %}
         </div>
         {% endif %}
 
         {% if platinum %}
         {% with address=platinum.get_absolute_url|add:suffix %}
         <a class="anv-plat" data-grade="platinum" href="{{ address }}" hx-get="{{ address }}">
-            <img src="{{ platinum.trophy_small.url }}" alt="" width="192" height="192">
-            <span class="min-w-0"><span class="anv-grade">Platinum unlocked together</span><span class="anv-award__name">{{ platinum.trophy_name }}</span></span>
+            <span class="anv-art"><img src="{{ platinum.trophy_small.url }}" alt="" width="192" height="192"></span>
+            <span class="min-w-0">{% include 'anniversary/_grade.html' with label='Platinum unlocked together' %}<span class="anv-award__name">{{ platinum.trophy_name }}</span></span>
             <span class="anv-plat__go" aria-hidden="true">&rarr;</span>
         </a>
         {% endwith %}
@@ -98,5 +104,5 @@
             <a class="anv-step anv-step--next" href="{{ trophies_url }}" hx-get="{{ trophies_url }}"><small>The full set &rarr;</small><span>Trophy List</span></a>
             {% endif %}
         </nav>
-    </div>
-</article>
+    </article>
+</section>

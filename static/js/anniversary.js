@@ -8,9 +8,9 @@
  *   presses for itself on any link that is not boosted, so they are kept from it.
  * - If a selection fails (the campaign was switched off, the network dropped), follow the link as an ordinary
  *   navigation, so the reader gets a real page rather than a button that does nothing.
- * - The picture opens over the page instead of leaving it. Nothing is fetched until it is pressed, and then only if the
- *   screen can use a larger copy than the page did.
- * - A picture that will not load steps aside for the backdrop drawn behind it, leaving its description in its place.
+ * - The picture opens over the page instead of leaving it, whole, with a button to zoom. Nothing is fetched until it is
+ *   pressed, and then only if the screen can use a larger copy than the one it already has.
+ * - A picture that will not load leaves its description in its place.
  */
 (function () {
     'use strict';
@@ -56,35 +56,64 @@
         dialog.className = 'anv-light';
         dialog.setAttribute('aria-label', 'Artwork');
 
-        const close = document.createElement('button');
-        close.type = 'button';
-        close.className = 'anv-light__close';
-        close.textContent = 'Close';
+        const bar = document.createElement('div');
+        bar.className = 'anv-light__bar';
+        const [zoom, close] = ['Zoom in', 'Close'].map((words) => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = words;
+            return button;
+        });
+        bar.append(zoom, close);
 
         const view = document.createElement('div');
         view.className = 'anv-light__view';
-        view.tabIndex = 0;      // it scrolls on a phone, so the keyboard must be able to reach it
+        view.tabIndex = 0;      // it scrolls when zoomed, so the keyboard must be able to reach it
         view.setAttribute('role', 'group');
         view.setAttribute('aria-label', 'Enlarged picture');
         const copy = new Image(picture.width, picture.height);
         copy.alt = picture.alt;
-        // On an upright phone it fills the height, so it is drawn far wider than the screen.
-        copy.sizes = `${Math.ceil(Math.max(window.innerWidth, window.innerHeight))}px`;
+        copy.sizes = `${window.innerWidth}px`;
         copy.srcset = picture.srcset;
         copy.src = picture.src;
-        copy.addEventListener('error', () => dialog.close());
+        copy.addEventListener('error', () => {
+            if (!copy.srcset) { dialog.close(); return; }
+            copy.removeAttribute('srcset');      // the larger copy would not come, so keep the one the page has
+            copy.src = picture.currentSrc;
+        });
         view.append(copy);
 
-        dialog.append(close, view);
+        const hint = document.createElement('p');
+        hint.className = 'anv-light__hint';
+        hint.setAttribute('role', 'status');
+
+        // `across` and `down` are the point of the picture to keep in the middle, as fractions of it.
+        const setZoom = (on, across = 0.5, down = 0.5) => {
+            dialog.classList.toggle('is-zoomed', on);
+            zoom.textContent = on ? 'Whole picture' : 'Zoom in';
+            hint.textContent = on ? 'Swipe, scroll or use the arrow keys to look around.' : '';
+            if (!on) { return; }
+            copy.sizes = `${Math.ceil(copy.getBoundingClientRect().width)}px`;
+            view.scrollLeft = across * view.scrollWidth - view.clientWidth / 2;
+            view.scrollTop = down * view.scrollHeight - view.clientHeight / 2;
+            view.focus({ preventScroll: true });      // so the arrow keys work at once
+        };
+        const isZoomed = () => dialog.classList.contains('is-zoomed');
+
+        dialog.append(bar, view, hint);
+        zoom.addEventListener('click', () => setZoom(!isZoomed()));
         close.addEventListener('click', () => dialog.close());
-        view.addEventListener('click', () => dialog.close());      // anywhere: the picture leaves little room beside it
+        view.addEventListener('click', (event) => {      // the picture zooms where it is pressed; beside it closes
+            if (event.target !== copy) { dialog.close(); return; }
+            const box = copy.getBoundingClientRect();
+            setZoom(!isZoomed(), (event.clientX - box.left) / box.width, (event.clientY - box.top) / box.height);
+        });
         dialog.addEventListener('close', () => {      // Escape lands here too
             dialog.remove();
             link.focus({ preventScroll: true });
         });
         document.body.append(dialog);
         dialog.showModal();
-        view.scrollLeft = (view.scrollWidth - view.clientWidth) / 2;
     };
 
     document.addEventListener('click', (event) => {

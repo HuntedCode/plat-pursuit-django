@@ -88,7 +88,8 @@ class AnniversaryEntry(models.Model):
         max_length=200, blank=True, help_text='One line, the way a trophy describes itself.')
     trophy_image = models.ImageField(
         'trophy artwork', upload_to=_media_path, blank=True,
-        help_text='Square PNG on a transparent background, 1024 x 1024. Stored as 512 and 192 px copies.')
+        help_text='Square, sRGB, 1024 x 1024 and at least 512. A full picture, or an object on a transparent background. '
+                  'Shown with softly rounded corners. Stored as 512 and 192 px copies.')
     trophy_small = models.ImageField(upload_to=_media_path, blank=True, editable=False)
     trophy_alt = models.CharField(
         'trophy image description', max_length=200, blank=True,

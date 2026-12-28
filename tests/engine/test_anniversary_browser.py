@@ -45,7 +45,7 @@ pytestmark = [pytest.mark.django_db, pytest.mark.skipif(_SKIP_REASON is not None
 ORIGIN = 'http://testserver'
 HUB = '/anniversary/2027/'
 TROPHIES = f'{HUB}trophies/'
-WIDTHS = [320, 375, 768, 1280, 1440]
+WIDTHS = [320, 375, 700, 768, 1280, 1440]
 #: 19 to 23 characters, about as long as a trophy name gets.
 LONG_NAMES = {1: 'Placehold Name Alpha', 2: 'Another Sample of Nine', 3: 'Words Kept Whole Always', 4: 'Every Sample Stands',
               5: 'Together With Samples', 6: 'Second to Last Sample', 7: 'Before the Last One', 8: 'The Whole Set at Last'}
@@ -158,6 +158,7 @@ def _long_names():
     with outside_the_loop():
         for n, name in LONG_NAMES.items():
             AnniversaryEntry.objects.filter(position=n).update(trophy_name=name)
+        AnniversaryEntry.objects.filter(position__in=(0, 2)).update(prompt='A placeholder question?', link_url='/badges/', link_label='See the badges')
 
 
 def _settled(page):
@@ -207,7 +208,7 @@ def test_the_whole_story_can_be_read_without_javascript(site, campaign, open_pag
     assert _heading(page) == 'Placeholder heading 7'
     page.locator('.anv-rail a').nth(1).click()
     assert page.url == f'{ORIGIN}{HUB}2/' and _heading(page) == 'Placeholder heading 2'
-    page.locator('.anv-timeline__head a').click()
+    page.locator('.anv-head a').click()
     assert page.url == f'{ORIGIN}{HUB}opening/' and _heading(page) == 'Placeholder heading 0'
     page.locator('.anv-rail a').nth(6).click()
     page.locator('.anv-plat').click()
@@ -228,7 +229,7 @@ def test_the_keyboard_reaches_every_open_trophy_and_lands_on_the_chapter(site, c
     page.locator('.anv-rail a').first.focus()
     names = []
     for _ in range(3):
-        names.append(page.evaluate('document.activeElement.innerText.trim().split("\\n").pop()'))
+        names.append(page.evaluate('document.activeElement.querySelector(".anv-tile__name").innerText'))
         assert page.evaluate("getComputedStyle(document.activeElement).outlineStyle") == 'solid', 'no visible focus'
         page.keyboard.press('Tab')
     assert names == [f'Placeholder trophy {n}' for n in (1, 2, 3)]
@@ -251,6 +252,8 @@ def test_reduced_motion_removes_the_transition(site, campaign, open_page):
     names = "['.anv-scene img', '.anv-story'].map(s => getComputedStyle(document.querySelector(s)).animationName)"
     assert still.evaluate(names) == ['none', 'none']
     assert moving.evaluate(names) == ['anvScene', 'anvWords']
+    scrolling = 'getComputedStyle(document.documentElement).scrollBehavior'
+    assert (still.evaluate(scrolling), moving.evaluate(scrolling)) == ('auto', 'smooth')
 
 
 def test_only_what_is_on_the_page_is_downloaded(site, campaign, open_page):
@@ -402,52 +405,110 @@ def test_pressing_what_is_already_selected_adds_no_history(site, campaign, open_
 
 # ── The enlarged picture ──────────────────────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize('leave', ['Escape', 'button', 'press'])
+def _enlarge(page):
+    page.locator('[data-anniversary-enlarge]').click()
+    page.wait_for_function("document.querySelector('.anv-light img')?.naturalWidth > 0")
+    return page.locator('dialog.anv-light')
+
+
+def _view(page):
+    """[left, top, how far it can go across, and down]"""
+    return page.evaluate("""() => { const v = document.querySelector('.anv-light__view');
+        return [v.scrollLeft, v.scrollTop, v.scrollWidth - v.clientWidth, v.scrollHeight - v.clientHeight]; }""")
+
+
+@pytest.mark.parametrize('leave', ['Escape', 'button', 'beside it'])
 def test_the_picture_enlarges_over_the_page_and_gives_focus_back(site, campaign, open_page, leave):
-    page = open_page(HUB + '2/', width=1440, height=900)
+    height = 630 if leave == 'beside it' else 900      # at 900 the picture runs from side to side, with nothing beside it
+    page = open_page(HUB + '2/', width=1440, height=height)
     page.wait_for_load_state('networkidle')
-    site.asked.clear()
     visible = page.evaluate('document.body.getBoundingClientRect().right')      # short of the space kept for a scrollbar
     page.locator('[data-anniversary-enlarge]').focus()
     page.keyboard.press('Enter')
     light = page.locator('dialog.anv-light')
     light.locator('img').wait_for()
     assert page.url == f'{ORIGIN}{HUB}2/'
-    assert page.evaluate("document.activeElement.textContent") == 'Close'
+    assert page.evaluate("document.activeElement.textContent") == 'Zoom in'
     picture, screen = light.locator('img').bounding_box(), light.bounding_box()
-    assert (screen['width'], screen['height']) == pytest.approx((visible, 900), abs=1)
-    assert picture['x'] >= 0 and picture['x'] + picture['width'] <= visible, 'an edge of the picture is out of sight'
-    assert picture['width'] / picture['height'] == pytest.approx(16 / 9, rel=0.01)
+    assert (screen['width'], screen['height']) == pytest.approx((visible, height), abs=1)
     assert picture['width'] > page.locator('.anv-scene img').bounding_box()['width'], 'not an enlargement'
     assert light.locator('img').get_attribute('alt') == 'Placeholder scene 2'
     if leave == 'button':
         light.get_by_role('button', name='Close').click()
-    elif leave == 'press':
-        page.mouse.click(720, 450)
+    elif leave == 'beside it':
+        page.mouse.click(40, 300)
     else:
         page.keyboard.press('Escape')
     page.wait_for_function("!document.querySelector('dialog.anv-light')")
     assert page.evaluate("document.activeElement.matches('[data-anniversary-enlarge]')"), 'focus was lost'
 
 
-@pytest.mark.parametrize('width,height', [(1280, 630), (812, 375)])
-def test_the_enlarged_picture_keeps_its_shape_on_a_short_screen(site, campaign, open_page, width, height):
+@pytest.mark.parametrize('width,height', [(320, 640), (375, 812), (812, 375), (768, 1024), (1280, 630), (1440, 900)])
+def test_it_opens_whole_and_zooms_on_request(site, campaign, open_page, width, height):
     page = open_page(HUB + '2/', width=width, height=height)
-    page.locator('[data-anniversary-enlarge]').click()
-    page.wait_for_function("document.querySelector('.anv-light img').naturalWidth > 0")
-    box = page.locator('.anv-light img').bounding_box()
-    assert box['width'] / box['height'] == pytest.approx(16 / 9, rel=0.01) and box['y'] + box['height'] <= height
+    light = _enlarge(page)
+    whole = light.locator('img').bounding_box()
+    assert whole['width'] / whole['height'] == pytest.approx(16 / 9, rel=0.01)
+    assert whole['x'] >= 0 and whole['x'] + whole['width'] <= width and whole['y'] + whole['height'] <= height
+    assert max(_view(page)[2:]) <= 1, 'part of the picture is out of sight'
+    light.get_by_role('button', name='Zoom in').click()
+    zoomed = light.locator('img').bounding_box()
+    assert zoomed['width'] >= whole['width'] * 1.45 and zoomed['width'] / zoomed['height'] == pytest.approx(16 / 9, rel=0.01)
+    left, top, across, down = _view(page)
+    assert across > 0 and (left, top) == pytest.approx((across / 2, down / 2), abs=2), 'it does not open on the middle'
+    assert min(b.bounding_box()['height'] for b in light.get_by_role('button').all()) >= 44
+    light.get_by_role('button', name='Whole picture').click()
+    assert light.locator('img').bounding_box() == pytest.approx(whole, abs=1)
+    assert page.errors == []
 
 
-def test_an_upright_phone_gets_a_taller_picture_to_pan(site, campaign, open_page):
+def test_turning_the_phone_fits_the_picture_again(site, campaign, open_page):
     page = open_page(HUB + '2/', width=375, height=812)
-    small = page.locator('.anv-scene img').bounding_box()
-    page.locator('[data-anniversary-enlarge]').click()
-    page.wait_for_function("document.querySelector('.anv-light img').getBoundingClientRect().height > 100")
-    large = page.locator('.anv-light img').bounding_box()
-    assert large['height'] > small['height'] * 2.5
-    view = page.evaluate("(() => { const v = document.querySelector('.anv-light__view'); return [v.scrollLeft, v.scrollWidth, v.clientWidth]; })()")
-    assert view[1] > view[2] and view[0] == pytest.approx((view[1] - view[2]) / 2, abs=2), 'it does not open on the middle'
+    light = _enlarge(page)
+    page.set_viewport_size({'width': 812, 'height': 375})
+    turned = light.locator('img').bounding_box()
+    page.set_viewport_size({'width': 375, 'height': 812})
+    assert turned['width'] > 460 and light.locator('img').bounding_box()['width'] <= 375
+
+
+def test_the_keyboard_can_zoom_and_look_around(site, campaign, open_page):
+    page = open_page(HUB + '2/', width=1280, height=630)
+    page.locator('[data-anniversary-enlarge]').focus()
+    page.keyboard.press('Enter')
+    page.wait_for_function("document.querySelector('.anv-light img')?.naturalWidth > 0")
+    page.keyboard.press('Enter')
+    left, top, *_ = _view(page)
+    assert 'arrow keys' in page.locator('.anv-light [role=status]').inner_text()
+    for key in ('ArrowRight', 'ArrowDown'):
+        page.keyboard.press(key)
+    page.wait_for_function(f"(() => {{ const v = document.querySelector('.anv-light__view'); return v.scrollLeft > {left} && v.scrollTop > {top}; }})()")
+    page.keyboard.press('Shift+Tab')
+    page.keyboard.press('Shift+Tab')
+    assert page.evaluate("document.activeElement.textContent") == 'Whole picture'
+    page.keyboard.press('Enter')
+    assert max(_view(page)[2:]) <= 1
+
+
+def test_pressing_the_picture_zooms_where_it_was_pressed(site, campaign, open_page):
+    page = open_page(HUB + '2/', width=1280, height=630)
+    box = _enlarge(page).locator('img').bounding_box()
+    page.mouse.click(box['x'] + box['width'] * 0.9, box['y'] + box['height'] * 0.9)
+    left, top, across, down = _view(page)
+    assert left > across * 0.7 and top > down * 0.7
+    page.mouse.click(640, 300)
+    assert max(_view(page)[2:]) <= 1
+
+
+def test_a_phone_fetches_the_larger_picture_only_to_zoom_and_can_do_without_it(site, campaign, open_page):
+    large, small = campaign[2].environment_image.url, campaign[2].environment_small.url
+    page = open_page(HUB + '2/', width=375, height=812)
+    page.wait_for_load_state('networkidle')
+    light = _enlarge(page)
+    assert small in site.images() and large not in site.images()
+    site.broken = {large}
+    light.get_by_role('button', name='Zoom in').click()
+    page.wait_for_function("(() => { const i = document.querySelector('.anv-light img'); return i && !i.srcset && i.complete && i.naturalWidth > 0; })()")
+    assert large in site.images() and light.locator('img').bounding_box()['width'] >= 1200
 
 
 # ── Layout ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -475,7 +536,7 @@ MEASURE = """() => {
              right: Math.max(...[...stage.querySelectorAll('*')].map(e => e.getBoundingClientRect().right)) }; }"""
 
 
-@pytest.mark.parametrize('path', [HUB + '2/', HUB + '8/', TROPHIES])
+@pytest.mark.parametrize('path', [HUB + 'opening/', HUB + '2/', HUB + '7/', HUB + '8/', TROPHIES])
 @pytest.mark.parametrize('width', WIDTHS)
 def test_everything_fits_and_every_name_is_whole(site, campaign, open_page, width, path):
     _long_names()
@@ -517,6 +578,75 @@ def test_the_timeline_has_its_shape(site, campaign, open_page, width):
     assert (len(set(tops)), tops.count(tops[0])) == ((2, 4) if width < 768 else (1, 8))
 
 
+@pytest.mark.parametrize('width,size', [(320, 56), (375, 56), (768, 56), (1280, 72)])
+def test_trophy_art_is_a_rounded_square_of_the_right_size(site, campaign, open_page, width, size):
+    """Whatever was uploaded: a full picture is clipped to the corner, and an object stands on the same square."""
+    with outside_the_loop():
+        Image.new('RGB', (192, 192), (90, 120, 60)).save(campaign[1].trophy_small.path)
+        Image.new('RGBA', (192, 192), (200, 160, 60, 90)).save(campaign[2].trophy_small.path)
+        paths = [campaign[n].trophy_small.path for n in (1, 2)]
+        assert [Image.open(p).mode for p in paths] == ['RGB', 'RGBA']
+    site.now = release(3)
+    page = open_page(HUB + '2/', width=width)
+    found = page.evaluate("""() => [...document.querySelectorAll('.anv-tile .anv-art')].map(e => { const s = getComputedStyle(e), b = e.getBoundingClientRect(),
+        i = e.querySelector('img')?.getBoundingClientRect(); return [b.width, b.height, parseFloat(s.borderTopLeftRadius), s.overflow, i ? i.width : null]; })""")
+    assert len(found) == 8
+    for w, h, radius, overflow, image in found:
+        assert (w, h) == (size, size) and 4 <= radius <= 9 and overflow == 'hidden' and image in (size, None)
+
+
+@pytest.mark.parametrize('width', [320, 1280])
+def test_grade_selection_and_focus_do_not_look_alike(site, campaign, open_page, width):
+    page = open_page(HUB + '3/', width=width)
+    page.locator('.anv-rail a').nth(1).focus()
+    page.keyboard.press('Tab')      # by keyboard, onto the selected one: it must show both at once
+    _settled(page)
+    look = page.evaluate("""() => { const a = document.activeElement, s = e => getComputedStyle(e);
+        return { on: a.getAttribute('aria-current'), focus: [s(a).outlineStyle, s(a).outlineColor], ring: [s(a.querySelector('.anv-art')).outlineStyle, s(a.querySelector('.anv-art')).outlineColor],
+                 grade: s(a.querySelector('.anv-grade')).color, rule: s(a.querySelector('.anv-tile__name')).textDecorationLine,
+                 other: s(document.querySelector('.anv-tile:not([aria-current]) .anv-art')).outlineColor }; }""")
+    assert look['on'] == 'step' and look['focus'] == ['solid', 'rgb(255, 255, 255)'] and look['ring'][0] == 'solid'
+    assert len({look['focus'][1], look['ring'][1], look['grade'], look['other']}) == 4, look
+    assert look['rule'] == 'underline', 'selection rests on colour alone'
+    gaps = page.evaluate("""() => [...document.querySelectorAll('a.anv-tile')].map(a => a.querySelector('.anv-grade').getBoundingClientRect().top
+        - a.querySelector('.anv-tile__name').getBoundingClientRect().bottom)""")
+    assert min(gaps) >= 6, 'a name runs into its grade'
+
+
+@pytest.mark.parametrize('width,height', [(320, 640), (1280, 630)])
+def test_the_welcome_follows_the_picture_and_can_be_skipped(site, campaign, open_page, width, height):
+    site.now = release(2)
+    page = open_page(HUB + 'opening/', width=width, height=height)
+    _settled(page)
+    scene, welcome, rail = (page.locator(s).bounding_box() for s in ('.anv-scene', '.anv-welcome', '.anv-timeline'))
+    assert scene['y'] + scene['height'] <= welcome['y'] and welcome['y'] + welcome['height'] <= rail['y']
+    assert scene['y'] + scene['height'] <= height, 'the way past the welcome pushed the picture off the first screen'
+    page.get_by_role('link', name='Skip to the trophies').click()
+    page.wait_for_function("(() => { const y = document.querySelector('.anv-timeline').getBoundingClientRect().top; return y >= 58 && y < 110; })()")
+    page.keyboard.press('Tab')
+    assert page.evaluate("document.activeElement.innerText.startsWith('All trophies')"), 'the skip did not take the keyboard with it'
+
+
+def test_a_selected_row_keeps_its_bar_under_focus(site, campaign, open_page):
+    page = open_page(f'{TROPHIES}?chapter=3')
+    page.locator('.anv-row').nth(2).focus()
+    page.keyboard.press('Tab')
+    offset, shadow = page.evaluate("(() => { const s = getComputedStyle(document.activeElement); return [parseFloat(s.outlineOffset), s.boxShadow]; })()")
+    assert page.evaluate("document.activeElement.matches('.anv-row[aria-current]')")
+    assert offset >= 0 and 'inset' in shadow and '3px 0px 0px 0px' in shadow, 'the focus outline covers the selected bar'
+
+
+@pytest.mark.parametrize('path', [HUB + 'opening/', HUB + '2/', TROPHIES])
+def test_a_view_is_one_surface(site, campaign, open_page, path):
+    """Not a stack of cards: one background from its heading to its last line."""
+    page = open_page(path)
+    assert page.evaluate("[...document.querySelector('#anniversary-stage').children].map(e => e.className)") == ['anv-surface']
+    boxed = page.evaluate("""() => [...document.querySelectorAll('.anv-surface > *, .anv-story > .anv-body, .anv-award, .anv-rows > li, .anv-row:not([aria-current])')]
+        .filter(e => { const s = getComputedStyle(e); return s.backgroundColor !== 'rgba(0, 0, 0, 0)' || s.backgroundImage !== 'none' || s.boxShadow !== 'none' || s.borderLeftWidth !== '0px'; })
+        .map(e => e.className)""")
+    assert boxed == []
+
+
 @pytest.mark.parametrize('width,height', [(320, 640), (375, 812), (812, 375), (768, 1024), (1280, 630), (1440, 900), (1920, 1080)])
 def test_the_picture_is_whole_and_fits_the_screen(site, campaign, open_page, width, height):
     """Its own shape at every size, and nothing in front of it but the one small mark."""
@@ -527,10 +657,20 @@ def test_the_picture_is_whole_and_fits_the_screen(site, campaign, open_page, wid
     assert image == pytest.approx(frame, abs=1)
     if height >= 600:
         assert image['y'] + image['height'] <= height, 'the bottom of the picture is off the first screen'
-    if width in (320, 375, 768):
-        assert image['width'] >= width - 60, 'narrower than it needs to be'
+    if width in (320, 375, 768):      # 768 also gives up the page's own margins and the surface's
+        assert image['width'] >= width - (60 if width < 768 else 90), 'narrower than it needs to be'
     if width == 1280:
         assert image['height'] >= 440, 'a short laptop shrank the picture to a stamp'
+
+
+@pytest.mark.parametrize('width,height', [(320, 640), (375, 812), (1280, 630), (1440, 900)])
+def test_a_long_heading_does_not_push_the_picture_off_the_first_screen(site, campaign, open_page, width, height):
+    with outside_the_loop():
+        AnniversaryEntry.objects.filter(position=2).update(heading='A Longer Placeholder Heading Written For Chapter Two')
+    page = open_page(HUB + '2/', width=width, height=height)
+    _settled(page)
+    image = page.locator('.anv-scene img').bounding_box()
+    assert image['y'] + image['height'] <= height and (width < 1280 or image['height'] >= 440)
 
 
 @pytest.mark.parametrize('width,chosen', [(1440, 'environment_image'), (375, 'environment_small')])
