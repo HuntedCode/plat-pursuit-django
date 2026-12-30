@@ -106,7 +106,7 @@ The home shells deliberately reuse existing pieces instead of building parallel 
 
 ## The anniversary card
 
-While a campaign is running, `anniversary_invitation` puts one card on all four states: below the hero on the landing, below the claim prompt on the synced Home. It never raises and is `None` outside its window. `/?preview=anniversary` shows it to superusers. See [anniversary.md](anniversary.md).
+While a campaign is running, `anniversary_invitation` puts one card on all four states: below the hero on the landing, below the claim prompt on the synced Home. It never raises and is `None` outside its window. It costs every homepage one small query, on purpose: a cached card can come back after it was taken down. `/?preview=anniversary` shows it to superusers. Every team preview of the homepage (`?preview=` anything) is sent `private, no-store`. See [anniversary.md](anniversary.md).
 
 ## Related Docs
 

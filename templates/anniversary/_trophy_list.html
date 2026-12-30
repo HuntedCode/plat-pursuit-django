@@ -21,7 +21,8 @@ no game behind it and nobody earned anything, so it says "unlocked together" and
         <p class="anv-progress__line"><span><b>{{ unlocked }} of {{ total }}</b> unlocked together</span><span class="pp-tally">{{ progress|floatformat }}%</span></p>
         <div aria-hidden="true">{% include 'components/horizon.html' with progress=progress height='8px' %}</div>
         {% if grade_totals %}
-        <ul class="anv-grades" role="list" aria-label="Trophies in the set">
+        <p class="anv-progress__set" id="anniversary-set">The full set</p>
+        <ul class="anv-grades" role="list" aria-labelledby="anniversary-set">
             {% for grade, label, count in grade_totals %}
             <li data-grade="{{ grade }}">{% include 'partials/icons/trophy_cup.html' with color='var(--anv-c)' size='anv-grade__cup' %}<span><b class="pp-tally">{{ count }}</b> {{ label }}</span></li>
             {% endfor %}
@@ -60,16 +61,11 @@ no game behind it and nobody earned anything, so it says "unlocked together" and
                 </a>
                 {% endwith %}
                 {% else %}
-                <div class="anv-row anv-row--locked"{% if slot.position == total %} data-grade="platinum"{% endif %}>
+                <div class="anv-row anv-row--locked" data-grade="{{ slot.grade }}">
                     <span class="anv-art anv-art--locked">{% include 'anniversary/_lock.html' %}</span>
                     <span class="anv-row__words">
-                        {% if slot.position == total %}
-                        <span class="anv-row__top"><span class="anv-row__name">Hidden Platinum</span> {% include 'anniversary/_grade.html' with label='Platinum' %}</span>
-                        <span class="anv-row__desc">Unlocks with the seventh trophy</span>
-                        {% else %}
-                        <span class="anv-row__top"><span class="anv-row__name">Hidden trophy</span></span>
-                        <span class="anv-row__desc">Chapter {{ slot.position }}</span>
-                        {% endif %}
+                        <span class="anv-row__top"><span class="anv-row__name">{% if slot.position == total %}Hidden Platinum{% else %}Hidden trophy{% endif %}</span>{% if slot.grade %} {% include 'anniversary/_grade.html' with label=slot.grade_label %}{% endif %}</span>
+                        <span class="anv-row__desc">{% if slot.position == total %}Unlocks with the seventh trophy{% else %}Chapter {{ slot.position }}{% endif %}</span>
                     </span>
                     <span class="anv-row__when">{% if slot.at %}Opens <span>{{ slot.day }}, {{ slot.time }}</span>{% else %}Coming soon{% endif %}</span>
                 </div>

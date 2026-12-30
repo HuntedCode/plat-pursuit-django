@@ -18,7 +18,7 @@
 {% endblock %}
 
 {% block content %}
-<p>All times are US Eastern. {% if campaign.grade_totals %}The set: {% for grade, label, count in campaign.grade_totals %}{{ count }} {{ label }}{% if not forloop.last %}, {% endif %}{% endfor %}.{% else %}Grade totals stay off the Trophy List until every chapter has a grade and a release time.{% endif %}</p>
+<p>All times are US Eastern. {% if campaign.grade_totals %}The set: {% for grade, label, count in campaign.grade_totals %}{{ count }} {{ label }}{% if not forloop.last %}, {% endif %}{% endfor %}.{% else %}Every grade is public from the opening. The campaign cannot be switched on until all seven chapters have one, and Trophy 7 is Gold.{% endif %}</p>
 {% for entry in entries %}
 <section class="proof">
     <h2><a href="{% url 'admin:anniversary_anniversaryentry_change' entry.pk %}">{{ entry }}</a></h2>

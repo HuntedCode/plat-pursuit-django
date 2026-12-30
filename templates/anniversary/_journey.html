@@ -46,10 +46,11 @@ returning visitor past it. All of it is one surface; only the Platinum's closing
                 </a>
                 {% endwith %}
                 {% else %}
-                <div class="anv-tile anv-tile--locked">
+                <div class="anv-tile anv-tile--locked" data-grade="{{ slot.grade }}">
                     <span class="anv-art anv-art--locked">{% include 'anniversary/_lock.html' %}</span>
                     <span class="sr-only">Trophy {{ slot.position }} of {{ total }}, locked: </span>
-                    <span class="anv-tile__name">{% if slot.position == total %}<b>Platinum</b> {% endif %}{% if slot.at %}<span class="sr-only">opens </span><span class="anv-tile__line">{{ slot.day }}</span> <span class="anv-tile__line">{{ slot.time }}</span>{% else %}Coming soon{% endif %}</span>
+                    <span class="anv-tile__name">{% if slot.at %}<span class="sr-only">opens </span><span class="anv-tile__line">{{ slot.day }}</span> <span class="anv-tile__line">{{ slot.time }}</span>{% else %}Coming soon{% endif %}</span>
+                    {% if slot.grade %}{% include 'anniversary/_grade.html' with label=slot.grade_label %}{% endif %}
                 </div>
                 {% endif %}
             </li>

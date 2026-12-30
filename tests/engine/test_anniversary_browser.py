@@ -23,7 +23,7 @@ from django.test import Client
 from PIL import Image
 
 from anniversary.models import OPENING, AnniversaryEntry
-from tests.anniversary_campaign import AFTER, HANDOVER, make_campaign, release
+from tests.anniversary_campaign import AFTER, GRADES, HANDOVER, change, make_campaign, release
 from tests.factories import ProfileFactory
 
 pytest.importorskip('playwright.sync_api')
@@ -87,6 +87,8 @@ class Site:
         headers = {k: v for k, v in request.headers.items() if k.startswith('hx-')}
         with outside_the_loop():
             response = self.client.get(request.url.removeprefix(ORIGIN), headers=headers)
+        if response.status_code == 302:      # Playwright does not bring the second half of a redirect back here
+            return route.fulfill(content_type='text/html', body=f'<script>location.replace("{response["Location"]}")</script>')
         kept = {k: v for k, v in response.headers.items() if k.lower() != 'content-security-policy'}
         return route.fulfill(status=response.status_code, headers=kept, body=response.content)
 
@@ -366,7 +368,7 @@ def test_the_finale_arrives_on_a_page_left_open(site, campaign, open_page):
 def test_a_finale_with_half_missing_stays_shut_on_a_page_left_open(site, campaign, open_page):
     """Six, still six at the finale's time, then eight. And the hub changes view on the handover's second."""
     with outside_the_loop():
-        AnniversaryEntry.objects.filter(position=8).update(body='')
+        change(8, body='')
     site.now = release(7)
     page = open_page()
     assert _heading(page) == 'Placeholder heading 6' and page.locator('.anv-rail a').count() == 6
@@ -374,7 +376,7 @@ def test_a_finale_with_half_missing_stays_shut_on_a_page_left_open(site, campaig
     assert page.locator('a.anv-row').count() == 6 and page.locator('div.anv-row').count() == 2
     page.goto(ORIGIN + HUB)
     with outside_the_loop():
-        AnniversaryEntry.objects.filter(position=8).update(body='Written at last.')
+        change(8, body='Written at last.')
     _choose(page, 5)
     assert page.locator('.anv-rail a').count() == 8
     for now, rows in ((HANDOVER - dt.timedelta(seconds=1), 0), (HANDOVER, 8)):
@@ -551,14 +553,73 @@ def test_everything_fits_and_every_name_is_whole(site, campaign, open_page, widt
 
 
 @pytest.mark.parametrize('path', [HUB, TROPHIES])
-@pytest.mark.parametrize('width', [320, 1280])
+@pytest.mark.parametrize('width', WIDTHS)
 def test_a_locked_page_fits_too(site, campaign, open_page, width, path):
+    """Its grades included: on one line, inside their own tile or row, and clear of the words around them."""
     site.now = release(0)
     page = open_page(path, width=width)
     _settled(page)
     found = page.evaluate(MEASURE)
     assert found['page'] <= width and found['right'] <= width and found['type'] >= 12 and found['target'] >= 44, found
-    assert found['cut'] == []
+    assert found['cut'] == [] and found['broken'] == []
+    grades = page.evaluate("""() => [...document.querySelectorAll('.anv-tile--locked, .anv-row--locked')].map(slot => {
+        const g = slot.querySelector('.anv-grade'), b = g.getBoundingClientRect(), s = slot.getBoundingClientRect();
+        const others = [...slot.querySelectorAll('.anv-art, .anv-tile__name, .anv-row__name, .anv-row__desc, .anv-row__when')].map(e => e.getBoundingClientRect());
+        return { said: g.innerText.trim(), colour: getComputedStyle(g).color, line: b.height, inside: b.left >= s.left - 0.5 && b.right <= s.right + 0.5 && b.bottom <= s.bottom + 0.5,
+                 clear: others.every(o => b.right <= o.left || b.left >= o.right || b.bottom <= o.top + 0.5 || b.top >= o.bottom - 0.5) }; })""")
+    said = [g['said'] for g in grades]
+    order = [GRADES[n].capitalize() for n in range(1, 8)]
+    assert said == ([*order, 'Platinum'] if path == HUB else ['Platinum', *order])
+    assert all(g['inside'] and g['clear'] and g['line'] < 24 for g in grades), grades
+    assert len({g['colour'] for g in grades}) == 4, 'a grade is not in its own metal'
+
+
+@pytest.mark.parametrize('width', [375, 1280])
+@pytest.mark.parametrize('path', [HUB, TROPHIES])
+def test_a_locked_trophy_is_read_out_and_never_a_stop(site, campaign, open_page, width, path):
+    """Its number or chapter, that it is locked, when it opens and its grade are there to read. The keyboard passes it by."""
+    site.now = release(2)
+    page = open_page(path, width=width)
+    tree = page.locator('.anv-rail' if path == HUB else '.anv-rows').aria_snapshot()
+    said = ' '.join(tree.split())
+    assert ('Trophy 4 of 8, locked: opens Mar 16 2 PM ET Bronze' if path == HUB else 'Hidden trophy Bronze Chapter 4 Opens Mar 16, 2 PM ET') in said, tree
+    assert page.locator('#anniversary-stage :is(.anv-tile--locked, .anv-row--locked) :is(a, button, [tabindex])').count() == 0
+    page.locator('.anv-rail a, a.anv-row').last.focus()
+    page.keyboard.press('Tab')
+    assert page.evaluate("!document.activeElement.closest('.anv-tile--locked, .anv-row--locked')")
+
+
+@pytest.mark.parametrize('n', [4, 7, 8])
+@pytest.mark.parametrize('width', [375, 1280])
+def test_a_direct_link_to_a_locked_trophy_lands_on_the_hub(site, campaign, open_page, width, n):
+    site.now = release(3)
+    page = open_page(f'{HUB}{n}/', width=width)
+    page.wait_for_url(ORIGIN + HUB)
+    assert _heading(page) == 'Placeholder heading 3'
+
+
+def test_a_page_left_open_through_a_withdrawal_and_the_archive(site, campaign, open_page):
+    """The finale is put off while somebody is reading it: the next press finds six. It returns, has a full day from
+    then, and the hub changes over on that day's last second."""
+    page = open_page()
+    assert page.locator('.anv-rail a').count() == 8
+    site.now = release(7) + dt.timedelta(hours=20)
+    with outside_the_loop():
+        change(7, body='')
+    _choose(page, 5)
+    assert page.locator('.anv-rail a').count() == 6 and page.locator('.anv-tile--locked .anv-grade').count() == 2
+    back = site.now = release(7) + dt.timedelta(hours=23)
+    with outside_the_loop():
+        change(7, body='Back.')
+    _choose(page, 6)
+    _choose(page, 7)
+    assert page.locator('.anv-rail a').count() == 8
+    for now, rows in ((HANDOVER, 0), (back + dt.timedelta(hours=24, seconds=-1), 0), (back + dt.timedelta(hours=24), 8)):
+        site.now = now
+        page.goto(ORIGIN + HUB)
+        assert page.locator('.anv-row').count() == rows, now
+    _switch_to(page, 'Journey')
+    assert _heading(page) == 'Placeholder heading 7'
 
 
 def test_a_word_with_no_end_never_pushes_the_page_wide(site, campaign, open_page):

@@ -40,6 +40,12 @@ def is_team(user) -> bool:
     return is_mod_or_admin(user)
 
 
+def previewing_anything(request) -> bool:
+    """Whether this request came through any of the doors, whichever page it is on. Such a page may show what no visitor
+    can see, so no cache may keep it."""
+    return bool(request.GET.get('preview')) and is_team(request.user)
+
+
 def previewing(request, slug) -> bool:
     """Whether this request is a team preview of `slug`."""
     if request is None or getattr(request, 'GET', None) is None:

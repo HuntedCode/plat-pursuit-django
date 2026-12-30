@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw
 from anniversary.models import CHAPTERS, OPENING, PLATINUM, AnniversaryEntry
 
 EASTERN = ZoneInfo('America/New_York')
-GRADES = {1: 'silver', 2: 'bronze', 3: 'gold', 4: 'bronze', 5: 'bronze', 6: 'silver', 7: 'bronze'}
+GRADES = {1: 'silver', 2: 'bronze', 3: 'gold', 4: 'bronze', 5: 'bronze', 6: 'silver', 7: 'gold'}      # only the last is a rule
 
 
 def release(position):
@@ -101,4 +101,15 @@ def make_entry(position, images=True, **overrides):
 
 def make_campaign(images=False, **opening):
     """All nine entries, keyed by position."""
-    return {n: make_entry(n, images=images, **(opening if n == OPENING else {})) for n, _ in AnniversaryEntry.POSITIONS}
+    rows = {n: make_entry(n, images=images, **(opening if n == OPENING else {})) for n, _ in AnniversaryEntry.POSITIONS}
+    rows[OPENING].save()      # `images=False` names its files behind the model's back, so this is the first save of a whole set
+    return rows
+
+
+def change(position, **fields):
+    """Save one entry the way the admin does: a fresh copy, through `save()`."""
+    entry = AnniversaryEntry.objects.get(position=position)
+    for name, value in fields.items():
+        setattr(entry, name, value)
+    entry.save()
+    return entry

@@ -1,42 +1,43 @@
 """What is public right now. Every surface asks this module: `Campaign` for the pages, `invitation` for the homepage
-card, which keeps a cached copy of the opening's half of the rule.
+card, which needs the opening's row alone.
+
+NOTHING HERE IS CACHED. Every answer is read from the table, so taking something down is over when the save is.
 
 THE CLOCK IS THE ONLY SCHEDULER. Release is `release_at <= now`, worked out on the request that asks. There is no
 job to run, no deploy to time, and nothing to undo: moving a release time moves the release, in either direction.
 
-A LOCKED TROPHY IS A NUMBER AND A DATE. `Slot.entry` is None until the trophy is public, so a template cannot leak a
-name, an image or a description it was never handed. Keep it that way: a public template gets slots, never a `Campaign`,
-which holds every row. Only the preview bar is given one. The one other thing said about locked trophies is
-`grade_totals`, which counts the set without saying which is which.
+A LOCKED TROPHY IS A NUMBER, A GRADE AND A DATE. `Slot.entry` is None until the trophy is public, so a template cannot
+leak a name, an image or a description it was never handed. Keep it that way: a public template gets slots, never a
+`Campaign`, which holds every row. Only the preview bar is given one.
 
 THE FINALE IS TWO TROPHIES AND ONE RELEASE. The final chapter and the Platinum open together or not at all, once both are
 finished and every earlier chapter is out: the set goes from six to eight, never to seven. `_finale_is_out` answers for
 both.
+
+THE FINALE'S DAY RUNS FROM WHEN IT REALLY OPENS, which is its scheduled time only if everything was ready by then. No
+visit can be relied on to notice, so each save works the moment out ahead (`settled_finale`) and keeps it on the opening's
+row. Finished early, that is the schedule, and nothing needs to happen at the time.
 """
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from django.core.cache import cache
-from django.db import transaction
-from django.db.models.signals import post_delete, post_save
+from django.core.exceptions import ValidationError
+from django.db.models.signals import post_delete, post_save, pre_delete
 from django.dispatch import receiver
+from django.forms.utils import from_current_timezone
 from django.utils import dateformat, timezone
 
 from core.previews import previewing
 
-from .models import CHAPTERS, FINAL_CHAPTER, FINALE, OPENING, PLATINUM, TROPHIES, AnniversaryEntry
+from .models import CHAPTERS, FINAL_CHAPTER, FINALE, OPENING, PLATINUM, TROPHIES, AnniversaryEntry, hold_campaign
 
 logger = logging.getLogger(__name__)
 
 #: The campaign's timezone. Stored times are UTC; the admin reads and writes them in this one.
 EASTERN = ZoneInfo('America/New_York')
-
-#: The homepage card's cached settings (`invitation`). Saving any entry drops it.
-INVITATION_KEY = 'anniversary:invitation'
-INVITATION_TTL = 60
-_NO_INVITATION = {}
 
 #: `?preview=anniversary`, on the anniversary pages and the homepage. See `previewing_campaign`.
 PREVIEW = 'anniversary'
@@ -46,15 +47,35 @@ _OVERDUE_KEY = 'anniversary:overdue:{}'
 _OVERDUE_TTL = 3600
 
 
+def eastern(naive):
+    """`naive` as an Eastern time, or None when the clocks changing makes it happen twice or not at all."""
+    with timezone.override(EASTERN):
+        try:
+            return from_current_timezone(naive)
+        except ValidationError:
+            return None
+
+
+def handover(finale):
+    """When the hub changes to the Trophy List, given when the last two opened: the same time of day, Eastern, a day
+    later. In UTC, because two times that share a timezone are compared by the clock on the wall."""
+    return (timezone.localtime(finale, EASTERN) + timedelta(days=1)).astimezone(UTC)
+
+
 @dataclass(frozen=True)
 class Slot:
     """One of the eight trophy positions, as a template may see it."""
     position: int
     entry: AnniversaryEntry | None     # None: locked
     at: datetime | None                # when it opens or opened. None: locked with no date to give ("Coming soon")
+    grade: str                         # public from the opening. '': its row holds none
 
     def _eastern(self, form):
         return dateformat.format(timezone.localtime(self.at, EASTERN), form)
+
+    @property
+    def grade_label(self):
+        return self.grade.capitalize()
 
     @property
     def day(self):
@@ -120,14 +141,46 @@ class Campaign:
     def _scheduled(self, position):
         """When `position` is due. The finale waits for every chapter, so it is due at the latest of their times."""
         if position in FINALE:
-            times = [self._release_time(n) for n in CHAPTERS]
+            times = [self._release_time(n) for n in (OPENING, *CHAPTERS)]
             return max(times) if all(times) else None
         return self._release_time(position)
 
+    @property
+    def _is_finished(self):
+        """All nine entries, whether or not their time has come."""
+        return all(n in self.entries and not self.entries[n].missing() for n in (OPENING, *TROPHIES))
+
+    @property
+    def _finale_opens(self):
+        """When the last two really open or opened. The schedule stands in while the site has not kept a time: before
+        the campaign is on, or while something is unfinished."""
+        return (self.opening and self.opening.finale_opens_at) or self._scheduled(PLATINUM)
+
+    def settled_finale(self):
+        """What `finale_opens_at` should be, given these rows and the time now. Called on every save, and only there.
+
+        | The last two are                 | It becomes                                                             |
+        |----------------------------------|------------------------------------------------------------------------|
+        | past their day in front          | what it was, whatever happens later: the day has been had               |
+        | held back by anything unfinished | None, so a return gets a fresh day                                      |
+        | open                             | what it was: an unrelated edit moves nothing                            |
+        | ready                            | their scheduled time, or now if that has passed                         |
+        """
+        kept, due = self.opening.finale_opens_at, self._scheduled(PLATINUM)
+        if kept and self.now >= handover(kept):
+            return kept
+        if not self.opening.is_active or not self._is_finished:
+            return None
+        if kept and kept <= self.now and due <= self.now:
+            return kept
+        return max(due, self.now)
+
     def _slot(self, position):
         """A locked trophy whose time has passed gives no date: visitors are told it is coming, not that it is late."""
-        entry, at = self.released(position), self._scheduled(position)
-        return Slot(position, entry, at if entry or (at and at > self.now) else None)
+        entry, row = self.released(position), self.entries.get(position)
+        at = self._finale_opens if entry and position in FINALE else self._scheduled(position)
+        grade = 'platinum' if position == PLATINUM else row.grade if row else ''
+        return Slot(position, entry, at if entry or (at and at > self.now) else None, grade)
 
     @property
     def slots(self):
@@ -145,10 +198,8 @@ class Campaign:
 
     @property
     def _archive_starts(self):
-        """The same time of day, Eastern, on the day after the finale is due, or None while it has no time. Moving the
-        finale moves this, so the final chapter keeps its full day in front."""
-        finale = self._scheduled(FINAL_CHAPTER)
-        return timezone.localtime(finale, EASTERN) + timedelta(days=1) if finale else None
+        """A full day after the finale really opens, or None while it has no time."""
+        return handover(self._finale_opens) if self._finale_opens else None
 
     @property
     def is_archive(self):
@@ -158,11 +209,10 @@ class Campaign:
 
     @property
     def grade_totals(self):
-        """[(grade, label, count)] over the whole set, locked trophies included, or [] while any grade is unwritten: a
-        total that is about to change is worse than none. Also [] whenever the finale is held back, whatever the reason:
-        totals that went missing only when the final chapter was the late one would say so."""
-        grades = [self.entries[n].trophy_grade if n in self.entries else '' for n in CHAPTERS]
-        if not all(grades) or self._slot(PLATINUM).at is None:
+        """[(grade, label, count)] over the whole set, locked trophies included, or [] while any grade is missing: a
+        total that leaves one out is worse than none."""
+        grades = [self.entries[n].grade if n in self.entries else '' for n in CHAPTERS]
+        if not all(grades):
             return []
         order = [('platinum', 'Platinum'), *reversed(AnniversaryEntry.Grade.choices)]
         counts = {'platinum': 1, **{grade: grades.count(grade) for grade in grades}}
@@ -170,10 +220,13 @@ class Campaign:
 
     @property
     def moments(self):
-        """The times worth previewing, as (label, the `&at=` for it)."""
-        found = [('Opening' if n == OPENING else f'Trophy {n}', self._scheduled(n)) for n in (OPENING, *CHAPTERS)]
-        return [(label, timezone.localtime(at, EASTERN).strftime('%Y-%m-%dT%H:%M:%S'))
-                for label, at in (*found, ('Archive', self._archive_starts)) if at]
+        """The times worth previewing, as (label, the `&at=` for it). With its offset, or the hour that happens twice
+        when the clocks go back would open on the wrong one."""
+        found = [('Opening' if n == OPENING else f'Trophy {n}', self._scheduled(n)) for n in (OPENING, *CHAPTERS[:-1])]
+        if finale := self._finale_opens:
+            opens = max(finale, self._scheduled(PLATINUM) or finale)      # later, if they were put off after their day
+            found += [(f'Trophy {FINAL_CHAPTER}', opens), ('Archive', max(opens, self._archive_starts))]
+        return [(label, timezone.localtime(at, EASTERN).isoformat()) for label, at in found if at]
 
     def _is_overdue(self, position, now):
         """Has the moment `position` was needed passed? The Platinum is needed when the finale is due, and a chapter
@@ -194,27 +247,57 @@ class Campaign:
     def problems(self):
         """What stands between this content and a clean run, as sentences for the admin and the preview bar."""
         found = []
+        now, kept, due = timezone.now(), self.opening and self.opening.finale_opens_at, self._scheduled(PLATINUM)
+        had_day = bool(kept and handover(kept) <= now)
+        opening = 'open together' if had_day else 'open together, and get their full day in front,'
         for position, label in AnniversaryEntry.POSITIONS:
             entry = self.entries.get(position)
             if entry is None:
                 found.append(f'{label}: not created yet.')
             elif entry.missing():
                 found.append(f'{label}: needs {", ".join(entry.missing())}.')
-                if position == PLATINUM and self._is_overdue(position, timezone.now()):
-                    found[-1] += (f' It is holding Trophy {FINAL_CHAPTER} back: move that release time to the moment both are '
-                                  'ready, because the two open together and are featured for a day from then.')
-                elif position in CHAPTERS and entry.release_at and entry.release_at <= timezone.now():
+                if position == PLATINUM and self._is_overdue(position, now):
+                    found[-1] += f' It is holding Trophy {FINAL_CHAPTER} back: the two {opening} as soon as it is finished.'
+                elif position == FINAL_CHAPTER and entry.release_at and entry.release_at <= now:
+                    found[-1] += f' Its time has passed: it and the Platinum {opening} as soon as everything is finished.'
+                elif position in CHAPTERS and entry.release_at and entry.release_at <= now:
                     found[-1] += (' Its time has passed: move the release time to the moment it is ready, because that is '
                                   'the date visitors will see on it.')
         timed = [e for n, e in sorted(self.entries.items()) if e.release_at]
         for earlier, later in zip(timed, timed[1:]):
             if later.release_at <= earlier.release_at:
                 found.append(f'{later} is set to release no later than {earlier}.')
-        ends = self.opening.invitation_ends_at if self.opening and self.opening.invitation_title else None
-        if ends and self._archive_starts and ends != self._archive_starts:
-            card, hub = (dateformat.format(timezone.localtime(at, EASTERN), 'M j, Y, g:i A') for at in (ends, self._archive_starts))
-            found.append(f'The homepage card ends {card}, but the hub is due to change to the Trophy List {hub}.')
+        stop = self.opening.invitation_ends_at if self.opening and self.opening.invitation_title else None
+        if stop and self._finale_opens and stop <= self._finale_opens:
+            card, finale = (dateformat.format(timezone.localtime(at, EASTERN), 'M j, Y, g:i A') for at in (stop, self._finale_opens))
+            found.append(f'The homepage card ends {card}, before the last two open on {finale}. End it later to keep it up '
+                         'until the hub changes to the Trophy List.')
+        if had_day and (not self._is_finished or due > now):
+            found.append('The last two have already had their day in front, so when they open again the hub goes straight to '
+                         'the Trophy List, with no homepage card. If that was a rehearsal, delete the opening and enter it again.')
         return found
+
+
+@receiver(pre_delete, sender=AnniversaryEntry)
+def _take_turns(**kwargs):
+    """Before anything is deleted, what `save()` does before anything is written."""
+    hold_campaign()
+
+
+@receiver([post_save, post_delete], sender=AnniversaryEntry)
+def _settle_finale(instance, raw=False, **kwargs):
+    """In the same transaction as the change, so no visitor sees one without the other. Not while `loaddata` puts a backup
+    back (`raw`): the time comes with it, and a set that is half loaded would look unfinished."""
+    if raw:
+        return
+    campaign = Campaign.load()
+    if not campaign.opening:
+        return
+    at = campaign.settled_finale()
+    if at != campaign.opening.finale_opens_at:
+        AnniversaryEntry.objects.filter(position=OPENING).update(finale_opens_at=at)
+    if instance.position == OPENING:
+        instance.finale_opens_at = at
 
 
 def previewing_campaign(request):
@@ -223,53 +306,38 @@ def previewing_campaign(request):
     return previewing(request, PREVIEW) and request.user.is_superuser
 
 
-def _invitation_settings():
-    """The homepage card's words and window, or {} when there is no card to show. One small query.
+def _card(opening):
+    return {'title': opening.invitation_title, 'text': opening.invitation_text, 'label': opening.invitation_label}
 
-    Times are ISO strings because the production cache stores JSON: a datetime goes in and a string comes out.
-    """
-    opening = AnniversaryEntry.objects.filter(position=OPENING, is_active=True).first()
-    if not opening or opening.missing() or not opening.invitation_title or not opening.invitation_ends_at:
-        return _NO_INVITATION
-    return {
-        'title': opening.invitation_title,
-        'text': opening.invitation_text,
-        'label': opening.invitation_label,
-        'starts': opening.release_at.isoformat(),
-        'ends': opening.invitation_ends_at.isoformat(),
-    }
+
+def _card_ends(opening):
+    """With the hub's change to the Trophy List once the last two have opened, or at the end somebody typed if that comes
+    before they do. An end that has passed stays passed: a finale that opens later does not bring the card back."""
+    finale, stop = opening.finale_opens_at, opening.invitation_ends_at
+    return handover(finale) if finale and finale < stop else stop
+
+
+def _opening_if_on():
+    return AnniversaryEntry.objects.filter(position=OPENING, is_active=True).first()
 
 
 def invitation():
     """The homepage card to show now, or None. NEVER raises: a broken campaign must not take the homepage with it.
 
-    The settings are cached and the window is checked on every call, so the card goes at its exact end time rather
-    than whenever a cache happens to expire.
+    ONE SMALL QUERY ON EVERY HOMEPAGE, on purpose. A cached copy can be put back by a request that read the row before a
+    withdrawal and finished after it, or left behind by a save that could not reach the cache.
     """
     try:
-        settings = cache.get(INVITATION_KEY)
-        if settings is None:
-            settings = _invitation_settings()
-            cache.set(INVITATION_KEY, settings, INVITATION_TTL)
-        if settings and (datetime.fromisoformat(settings['starts']) <= timezone.now()
-                         < datetime.fromisoformat(settings['ends'])):
-            return settings
+        opening = _opening_if_on()
+        if (opening and not opening.missing() and opening.invitation_title and opening.invitation_ends_at
+                and opening.release_at <= timezone.now() < _card_ends(opening)):
+            return _card(opening)
     except Exception:
         logger.exception('The anniversary invitation could not be worked out; the homepage is shown without it.')
     return None
 
 
-@receiver([post_save, post_delete], sender=AnniversaryEntry)
-def _drop_cached_invitation(**kwargs):
-    """On commit, or a visitor could refill the cache from the old row in between. `robust`: the save has already
-    happened, so a cache that is down must not turn it into an error page. The card then ages out by itself."""
-    transaction.on_commit(lambda: cache.delete(INVITATION_KEY), robust=True)
-
-
 def preview_invitation():
     """The card as staged, whatever the switch and the clock say. For the homepage preview."""
     opening = AnniversaryEntry.objects.filter(position=OPENING).first()
-    if not opening or not opening.invitation_title:
-        return None
-    return {'title': opening.invitation_title, 'text': opening.invitation_text, 'label': opening.invitation_label,
-            'preview': True}
+    return {**_card(opening), 'preview': True} if opening and opening.invitation_title else None

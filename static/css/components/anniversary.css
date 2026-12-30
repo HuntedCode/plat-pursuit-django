@@ -108,7 +108,6 @@ a.anv-tile:hover .anv-art { outline-color: color-mix(in oklab, var(--pp-text) 45
 .anv-tile[aria-current] .anv-art, a.anv-tile[aria-current]:hover .anv-art { outline-color: var(--pp-primary); }
 .anv-tile[aria-current] .anv-tile__name { font-weight: 700; text-decoration: underline 2px var(--pp-primary); text-underline-offset: 4px; }
 .anv-tile--locked .anv-tile__name { font-weight: 500; color: var(--pp-text-mute); }
-.anv-tile--locked b { display: block; color: var(--pp-text-dim); }
 
 /* ---- The words: one column, the award above them. ---- */
 .anv-story { max-width: 66ch; margin: 26px auto 0; }
@@ -197,7 +196,9 @@ html:has(.anv-light[open]) { overflow: hidden; }
 
 .anv-progress__line { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 8px; font-size: 14px; color: var(--pp-text-dim); }
 .anv-progress__line .pp-tally { font-weight: 700; color: var(--pp-text); }
-.anv-grades { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 12px 0 0; padding: 0; list-style: none; font-size: 14px; color: var(--pp-text-dim); }
+/* What the set is made of, named so it is not read as what is open so far. */
+.anv-progress__set { margin-top: 14px; font-size: 13px; font-weight: 600; color: var(--pp-text-mute); }
+.anv-grades { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 5px 0 0; padding: 0; list-style: none; font-size: 14px; color: var(--pp-text-dim); }
 .anv-grades li { display: inline-flex; align-items: center; gap: 6px; }
 .anv-grades .anv-grade__cup { width: 16px; height: 16px; }
 

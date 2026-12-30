@@ -4,13 +4,14 @@ import time
 from django.conf import settings
 from django.contrib.staticfiles.finders import find
 from django.http import HttpResponse
+from django.utils.cache import patch_cache_control
 from django.views.generic import TemplateView, View
 
 from trophies.mixins import StaffRequiredMixin
 from trophies.util_modules.cache import redis_client
 from anniversary.campaign import invitation, preview_invitation, previewing_campaign
 from core import whats_new
-from core.previews import previewing
+from core.previews import previewing, previewing_anything
 from core.services import home_service
 from trophies.services.career_service import claim_board_url
 from core.services.site_heartbeat import get_cached_heartbeat
@@ -177,6 +178,12 @@ class HomeView(TemplateView):
     reload on quick refreshes.
     """
     # template_name is set per-state in get_template_names below.
+
+    def dispatch(self, request, *args, **kwargs):
+        response = super().dispatch(request, *args, **kwargs)
+        if previewing_anything(request):
+            patch_cache_control(response, private=True, no_store=True)
+        return response
 
     def get_template_names(self):
         state = self._resolve_state()

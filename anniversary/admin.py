@@ -4,8 +4,13 @@ in the wrong zone is a trophy released five hours early.
 THE TWO SHORTCUTS ON THE LIST (create every entry, fill in the release times) ONLY EVER FILL GAPS. Neither changes a value
 somebody has typed, and neither can put anything in front of a visitor: new entries are blank and the campaign's switch
 is off, and times are refused while it is on, because a time in the past would release a finished chapter there and then.
+
+EVERY PRESS IS CHECKED AND CARRIED OUT WITH THE CAMPAIGN HELD (`_held`), so what was found when checking (that every grade
+is there, that the campaign is off) is still true when the row is written or deleted. A second press waits its turn, for
+as long as the first takes to store a picture.
 """
 import datetime as dt
+from contextlib import contextmanager
 
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
@@ -13,13 +18,13 @@ from django.db import transaction
 from django.http import HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
-from django.utils import timezone
+from django.utils import dateformat, timezone
 from django.utils.html import format_html
 from django.views.decorators.http import require_POST
 
-from .campaign import EASTERN, PREVIEW, Campaign
+from .campaign import EASTERN, PREVIEW, Campaign, eastern
 from .models import (CHAPTERS, DEFAULT_INTRO, DEFAULT_TITLE, FINAL_CHAPTER, OPENING, PLATINUM, POSITION_COUNT,
-                     AnniversaryEntry)
+                     AnniversaryEntry, hold_campaign)
 
 CLOSING_FIELDS = ('body', 'prompt', 'link_url', 'link_label')
 CHAPTER_FIELDS = ('heading', *CLOSING_FIELDS)
@@ -37,7 +42,7 @@ def _picture(image, width):
 class AnniversaryEntryAdmin(admin.ModelAdmin):
     list_display = ['label', 'title', 'release_at', 'status']
     list_display_links = ['label']
-    readonly_fields = ['readiness', 'environment_preview', 'trophy_preview', 'cover_preview']
+    readonly_fields = ['readiness', 'finale_opens_at', 'environment_preview', 'trophy_preview', 'cover_preview']
     change_list_template = 'admin/anniversary/anniversaryentry/change_list.html'
 
     # ── Which fields a position has ──
@@ -48,7 +53,7 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
         chapter = ('Chapter', {'fields': CHAPTER_FIELDS})
         if obj.position == OPENING:
             return [
-                ('Campaign', {'fields': ['position', 'readiness', 'is_active', 'release_at', 'social_image']}),
+                ('Campaign', {'fields': ['position', 'readiness', 'is_active', 'release_at', 'finale_opens_at', 'social_image']}),
                 ('Trophy List', {'fields': ['collection_title', 'collection_intro', 'cover_image', 'cover_preview', 'cover_alt'],
                                  'description': 'All optional, and all public from the opening.'}),
                 chapter,
@@ -67,7 +72,8 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
                 ('Closing message', {'fields': CLOSING_FIELDS,
                                      'description': 'Shown with the seventh chapter\'s picture, under the trophy\'s name.'}),
             ]
-        together = 'Opens together with the Platinum. Neither opens until both are finished and every earlier trophy is out.'
+        together = ('Opens together with the Platinum. Neither opens until both are finished and every earlier trophy is out. '
+                    'Its grade is Gold.')
         return [
             (None, {'fields': ['position', 'readiness', 'release_at'],
                     'description': together if obj.position == FINAL_CHAPTER else ''}),
@@ -81,6 +87,12 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
 
     def has_add_permission(self, request):
         return super().has_add_permission(request) and AnniversaryEntry.objects.count() < POSITION_COUNT
+
+    def has_delete_permission(self, request, obj=None):
+        """Not a trophy while the campaign is on: its grade is public. To take one down, move its release time later."""
+        if obj and obj.position != OPENING and AnniversaryEntry.objects.filter(position=OPENING, is_active=True).exists():
+            return False
+        return super().has_delete_permission(request, obj)
 
     # ── The list's shortcuts ──
 
@@ -120,18 +132,27 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
 
     def _fill_times(self, request):
         # Locked, so nobody can switch the campaign on between the check below and the last time written.
-        opening = AnniversaryEntry.objects.select_for_update().filter(position=OPENING).first()
+        opening = hold_campaign()
         if opening is None or opening.release_at is None:
             return self._back(request, messages.ERROR, 'Give the opening its release time first. Nothing was changed.')
         if opening.is_active:
             return self._back(request, messages.ERROR,
                               'The campaign is on, and a time in the past would release a chapter at once. Set the time on '
                               'the chapter itself, or switch the campaign off first. Nothing was changed.')
-        starts = timezone.localtime(opening.release_at, EASTERN)
-        filled = []
+        starts = timezone.localtime(opening.release_at, EASTERN).replace(tzinfo=None, fold=0)
+        # The clock on the wall, not 24 hours later: a clock change must not move a release. All of them are worked out
+        # before any is written, so a time that cannot be used leaves no half-filled schedule behind.
+        times = []
         for entry in AnniversaryEntry.objects.filter(position__in=CHAPTERS, release_at=None):
-            # The clock on the wall, not 24 hours later: a clock change must not move a release.
-            at = dt.datetime.combine(starts.date() + dt.timedelta(days=entry.position), starts.time(), EASTERN)
+            wall = starts + dt.timedelta(days=entry.position)
+            if (at := eastern(wall)) is None:
+                return self._back(request, messages.ERROR,
+                                  f'{entry} would open at {dateformat.format(wall, "g:i A, F j, Y")}. The clocks change then, so that '
+                                  'time happens twice or not at all. Nothing was changed. Move the opening to another time of '
+                                  f'day, or give {entry} its time by hand.')
+            times.append((entry, at))
+        filled = []
+        for entry, at in times:
             # Still empty at the moment of writing, or a time typed in another tab would be lost.
             if AnniversaryEntry.objects.filter(pk=entry.pk, release_at=None).update(release_at=at, updated_at=timezone.now()):
                 filled.append(f'{entry} on {at:%B} {at.day}')
@@ -155,7 +176,12 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
     # ── Eastern time, and the readiness report ──
 
     def changeform_view(self, request, *args, **kwargs):
-        return self._in_eastern(super().changeform_view, request, *args, **kwargs)
+        with self._held(request):
+            return self._in_eastern(super().changeform_view, request, *args, **kwargs)
+
+    def delete_view(self, request, *args, **kwargs):
+        with self._held(request):
+            return super().delete_view(request, *args, **kwargs)
 
     def changelist_view(self, request, extra_context=None):
         campaign = Campaign.load(preview=True)
@@ -163,7 +189,16 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
             for problem in campaign.problems():
                 messages.warning(request, problem)
         extra_context = {**(extra_context or {}), 'campaign': campaign}
-        return self._in_eastern(super().changelist_view, request, extra_context)
+        with self._held(request):      # it is also where a selection is deleted
+            return self._in_eastern(super().changelist_view, request, extra_context)
+
+    @staticmethod
+    @contextmanager
+    def _held(request):
+        with transaction.atomic():
+            if request.method == 'POST':
+                hold_campaign()
+            yield
 
     @staticmethod
     def _in_eastern(view, *args, **kwargs):

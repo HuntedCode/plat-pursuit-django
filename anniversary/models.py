@@ -1,8 +1,8 @@
 """The anniversary campaign's content: one table, one row per position.
 
     0      the opening: the introduction, plus the campaign's own settings (the switch, the collection's title and
-           cover, the homepage invitation, the link-preview image). One row holds both because the campaign cannot be
-           open without an opening.
+           cover, the homepage invitation, the link-preview image) and one time the site keeps for itself,
+           `finale_opens_at`. One row holds them all because the campaign cannot be open without an opening.
     1-7    the editorial trophies, each with its chapter and its own release time.
     8      the Platinum. NO release time, by constraint: it and the final chapter are one release (`campaign.py`). It has
            no chapter either: a closing message, shown with the final chapter's picture.
@@ -11,15 +11,19 @@ Content only. Nothing here records a visitor, an account or an award.
 
 ROWS MAY BE SAVED UNFINISHED, because content is staged a piece at a time. `missing()` names what a row still
 lacks, and an unfinished row is never released, whatever its release time says. What `clean()`
-refuses is a contradiction: switching on without a finished opening, half a link, half a homepage card, a card that
-ends before it starts, a cover nobody has described, a Platinum with a release time, or a picture of the wrong shape.
+refuses is a contradiction: switching on without a finished opening or all seven grades, a grade the position cannot
+have, half a link, half a homepage card, a card that ends before it starts, a cover nobody has described, a Platinum with
+a release time, or a picture of the wrong shape.
+
+WRITES TAKE TURNS. Every save and delete first locks the opening's row (`hold_campaign`), because each may move
+`finale_opens_at`, which depends on all nine. `QuerySet.update()` skips that: change rows through `save()`.
 """
 from uuid import uuid4
 
 from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
 from django.core.validators import MaxValueValidator, URLValidator
-from django.db import models
+from django.db import models, transaction
 from django.db.models import Q
 from django.urls import reverse
 
@@ -38,6 +42,9 @@ POSITION_COUNT = PLATINUM + 1
 #: What the Trophy List is called until the opening gives it a title and an introduction of its own.
 DEFAULT_TITLE = 'Platinum Pursuit Anniversary'
 DEFAULT_INTRO = 'Eight community trophies. When one unlocks, it unlocks for everyone.'
+
+#: The one grade that is fixed: the final chapter's trophy is the set's last before the Platinum.
+FINAL_GRADE = 'gold'
 
 #: Each upload field, and what it becomes: (render function, the fields its sizes are written to).
 _UPLOADS = {
@@ -63,6 +70,12 @@ def validate_destination(value):
             raise ValidationError('That is not a path on this site.')
         return
     URLValidator(schemes=['https'], message='Use a path on this site (/badges/) or a full https:// address.')(value)
+
+
+def hold_campaign():
+    """The opening's row, locked until this transaction ends, so nothing else can change the campaign meanwhile. None
+    when there is no opening, and then there is nothing to protect: the campaign is off."""
+    return AnniversaryEntry.objects.select_for_update().filter(position=OPENING).first()
 
 
 class AnniversaryEntry(models.Model):
@@ -144,7 +157,12 @@ class AnniversaryEntry(models.Model):
         'invitation button', max_length=40, blank=True, help_text='The words on the button.')
     invitation_ends_at = models.DateTimeField(
         'invitation ends', null=True, blank=True,
-        help_text='US Eastern time. The homepage card shows from the opening until this moment.')
+        help_text='US Eastern time. The latest the homepage card can stay up if the last two trophies have not opened. '
+                  'Once they open before it, the card goes when the hub changes to the Trophy List instead. '
+                  'To remove the card at any time, clear its title.')
+    finale_opens_at = models.DateTimeField(
+        'last two open', null=True, blank=True, editable=False,
+        help_text='Kept by the site: when the last two trophies open, or opened. Their full day in front runs from here.')
     social_image = models.ImageField(
         'link preview image', upload_to=_media_path, blank=True,
         help_text='16:9, at least 1200 px wide. Used for every anniversary link, so keep it free of spoilers.')
@@ -171,7 +189,11 @@ class AnniversaryEntry(models.Model):
 
     @property
     def grade(self):
-        return 'platinum' if self.position == PLATINUM else self.trophy_grade
+        """The grade to show, or '' when the row does not hold one it could have. Never a guess."""
+        if self.position == PLATINUM:
+            return 'platinum'
+        allowed = [FINAL_GRADE] if self.position == FINAL_CHAPTER else self.Grade.values
+        return self.trophy_grade if self.trophy_grade in allowed else ''
 
     @property
     def grade_label(self):
@@ -195,7 +217,7 @@ class AnniversaryEntry(models.Model):
             needs |= {'trophy_name': 'trophy name', 'trophy_description': 'trophy description',
                       'trophy_image': 'trophy artwork'}
         if self.position in CHAPTERS:
-            needs['trophy_grade'] = 'trophy grade'
+            needs['grade'] = 'Gold trophy grade' if self.position == FINAL_CHAPTER else 'trophy grade'
         if self.environment_image:
             needs['environment_alt'] = 'environment image description'
         if self.trophy_image:
@@ -210,14 +232,29 @@ class AnniversaryEntry(models.Model):
             errors['release_at'] = 'The Platinum unlocks with the seventh trophy, so it has no release time.'
         if bool(self.link_url) != bool(self.link_label):
             errors['link_label'] = 'A link needs both an address and a label.'
+        if self.position in CHAPTERS and not self.grade:
+            # What is refused is making it worse. One already lost or wrong keeps the trophy locked (`missing`), and must
+            # not also stand in the way of postponing it.
+            saved = type(self).objects.filter(pk=self.pk).first()
+            if self.trophy_grade and not (saved and saved.trophy_grade == self.trophy_grade):
+                errors['trophy_grade'] = (f'Trophy {FINAL_CHAPTER} is the Gold one.' if self.position == FINAL_CHAPTER
+                                          else 'Choose Bronze, Silver or Gold.')
+            elif saved and saved.grade and type(self).objects.filter(position=OPENING, is_active=True).exists():
+                errors['trophy_grade'] = 'The campaign is on, and every grade is public from the opening. Choose one.'
         if self.position == OPENING:
             if self.is_active and self.missing():
                 errors['is_active'] = f'The opening is not finished. Still needed: {", ".join(self.missing())}.'
+            elif self.is_active and not type(self).objects.filter(pk=self.pk, is_active=True).exists():
+                # Only when switching on: a grade lost later must not stand in the way of taking something down.
+                graded = {e.position for e in type(self).objects.filter(position__in=CHAPTERS) if e.grade}
+                if ungraded := [str(n) for n in CHAPTERS if n not in graded]:
+                    errors['is_active'] = ('Every grade is public from the opening. Still needed: a grade for Trophy '
+                                           f'{", ".join(ungraded)} (Trophy {FINAL_CHAPTER} is Gold).')
             if self.invitation_title and not (self.invitation_label and self.invitation_ends_at):
                 errors['invitation_title'] = 'A homepage card needs a button label and an end time.'
             if self.cover_image and not self.cover_alt:
                 errors['cover_alt'] = 'Describe the cover, for people who cannot see it.'
-            if self.release_at and self.invitation_ends_at and self.invitation_ends_at <= self.release_at:
+            if self.invitation_title and self.release_at and self.invitation_ends_at and self.invitation_ends_at <= self.release_at:
                 errors['invitation_ends_at'] = 'The homepage card would end before the opening releases, so never show.'
         self._rendered = {}
         for field in self._new_uploads():
@@ -249,4 +286,8 @@ class AnniversaryEntry(models.Model):
             if not getattr(self, field):
                 for target in targets:
                     setattr(self, target, '')
-        super().save(*args, **kwargs)
+        with transaction.atomic():
+            held = hold_campaign()
+            if self.position == OPENING:      # this copy may have been read before another save moved it
+                self.finale_opens_at = held.finale_opens_at if held else None
+            super().save(*args, **kwargs)      # campaign.py works out the finale's time from the result, in here

@@ -10,7 +10,7 @@ from django_htmx.http import HttpResponseClientRedirect
 
 from core.error_views import not_found
 
-from .campaign import EASTERN, Campaign, previewing_campaign
+from .campaign import Campaign, eastern, previewing_campaign
 from .models import DEFAULT_INTRO, DEFAULT_TITLE, FINAL_CHAPTER, OPENING, PLATINUM, TROPHIES
 
 #: With `?preview=anniversary`, `&at=2032-03-15T14:00` stands at that Eastern time. Without it, the preview stands here.
@@ -80,9 +80,9 @@ class AnniversaryView(TemplateView):
             at = parse_datetime(self.request.GET.get('at', ''))
         except ValueError:      # well formed but impossible, like the 31st of February
             at = None
-        if at is None:
-            return THE_END
-        return at if at.tzinfo else at.replace(tzinfo=EASTERN)
+        if at and not at.tzinfo:
+            at = eastern(at)      # None for a time the clocks skip or repeat. The links offered carry their offset
+        return at or THE_END
 
     def _query(self, **extra):
         """A querystring that keeps a preview a preview as you click around it. '' for a visitor with nothing to add."""
