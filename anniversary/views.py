@@ -11,7 +11,7 @@ from django_htmx.http import HttpResponseClientRedirect
 from core.error_views import not_found
 
 from .campaign import Campaign, eastern, previewing_campaign
-from .models import DEFAULT_INTRO, DEFAULT_TITLE, FINAL_CHAPTER, OPENING, PLATINUM, TROPHIES
+from .models import CHAPTERS, DEFAULT_INTRO, DEFAULT_TITLE, FINAL_CHAPTER, OPENING, PLATINUM, TROPHIES
 
 #: With `?preview=anniversary`, `&at=2032-03-15T14:00` stands at that Eastern time. Without it, the preview stands here.
 THE_END = dt.datetime(9999, 1, 1, tzinfo=dt.timezone.utc)
@@ -109,6 +109,7 @@ class AnniversaryView(TemplateView):
             # At the end of what is out: the next to open, or a late one when nothing left has a date.
             upcoming=None if following else min(dated, key=lambda slot: slot.at, default=locked[0] if locked else None),
             platinum=campaign.released(PLATINUM) if entry.position == FINAL_CHAPTER else None,
+            two_places=entry.position in CHAPTERS,      # for the timeline: under the words on a phone, over them elsewhere
             seo_title=entry.title,
             seo_description=entry.trophy_description or campaign.opening.heading,
         )

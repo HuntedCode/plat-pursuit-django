@@ -1,6 +1,7 @@
-{% comment %} The Journey: one chapter's picture, whole and as large as the screen allows, then the timeline, then its words.
-The opening is the other way round: its welcome comes straight after the picture, and a link in the heading takes a
-returning visitor past it. All of it is one surface; only the Platinum's closing message is set apart. {% endcomment %}
+{% comment %} The Journey: one chapter's picture, whole and as large as the screen allows, then the timeline, then its words. On a
+phone a chapter's trophy and words come before the timeline, which sits with Previous and Next. The opening's welcome comes
+straight after the picture everywhere, and a link in the heading takes a returning visitor past it. All of it is one
+surface; only the Platinum's closing message is set apart. {% endcomment %}
 <section class="anv-surface" data-grade="{{ entry.grade }}">
     <header class="anv-mast">
         {% if is_opening %}<a class="anv-link anv-mast__jump" href="#anniversary-timeline">Skip to the trophies&nbsp;<span aria-hidden="true">&darr;</span></a>{% endif %}
@@ -22,41 +23,7 @@ returning visitor past it. All of it is one surface; only the Platinum's closing
 
     {% if is_opening %}<div class="anv-welcome anv-body">{{ entry.body|linebreaks }}</div>{% endif %}
 
-    <nav class="anv-timeline" id="anniversary-timeline" tabindex="-1" aria-label="Anniversary trophies">
-        <div class="anv-head">
-            {% if is_opening %}
-            <a class="anv-link" href="{{ trophies_url }}" hx-get="{{ trophies_url }}">All trophies&nbsp;<span aria-hidden="true">&rarr;</span></a>
-            {% else %}
-            {% with address=opening.get_absolute_url|add:suffix %}
-            <a class="anv-link" href="{{ address }}" hx-get="{{ address }}"><span class="max-md:sr-only">Introduction:&nbsp;</span>{{ opening.heading }}</a>
-            {% endwith %}
-            {% endif %}
-            <p><b>{{ unlocked }} of {{ total }}</b> unlocked together</p>
-        </div>
-        <ol class="anv-rail" role="list">
-            {% for slot in slots %}
-            <li>
-                {% if slot.entry %}
-                {% with address=slot.entry.get_absolute_url|add:suffix %}
-                <a href="{{ address }}" hx-get="{{ address }}" class="anv-tile" data-grade="{{ slot.entry.grade }}"{% if slot.entry == entry %} aria-current="step" hx-push-url="false"{% endif %}>
-                    <span class="anv-art"><img src="{{ slot.entry.trophy_small.url }}" alt="" width="192" height="192"></span>
-                    <span class="sr-only">Trophy {{ slot.position }} of {{ total }}: </span>
-                    <span class="anv-tile__name">{{ slot.entry.trophy_name }}</span>
-                    {% include 'anniversary/_grade.html' with label=slot.entry.grade_label %}
-                </a>
-                {% endwith %}
-                {% else %}
-                <div class="anv-tile anv-tile--locked" data-grade="{{ slot.grade }}">
-                    <span class="anv-art anv-art--locked">{% include 'anniversary/_lock.html' %}</span>
-                    <span class="sr-only">Trophy {{ slot.position }} of {{ total }}, locked: </span>
-                    <span class="anv-tile__name">{% if slot.at %}<span class="sr-only">opens </span><span class="anv-tile__line">{{ slot.day }}</span> <span class="anv-tile__line">{{ slot.time }}</span>{% else %}Coming soon{% endif %}</span>
-                    {% if slot.grade %}{% include 'anniversary/_grade.html' with label=slot.grade_label %}{% endif %}
-                </div>
-                {% endif %}
-            </li>
-            {% endfor %}
-        </ol>
-    </nav>
+    {% if two_places %}{% include 'anniversary/_timeline.html' with place='max-md:hidden' %}{% else %}{% include 'anniversary/_timeline.html' %}{% endif %}
 
     <article class="anv-story{% if entry.grade == 'platinum' %} anv-story--finale{% endif %}">
         {% if not is_opening %}
@@ -88,6 +55,8 @@ returning visitor past it. All of it is one surface; only the Platinum's closing
         </a>
         {% endwith %}
         {% endif %}
+
+        {% if two_places %}{% include 'anniversary/_timeline.html' with place='md:hidden' %}{% endif %}
 
         <nav class="anv-steps" aria-label="Previous and next">
             {% if previous %}

@@ -24,10 +24,12 @@ One table (`AnniversaryEntry`, nine rows at most) holds the whole campaign, and 
 |--------------|-----------------------|
 | Everything is ready early | Starts at the scheduled time |
 | Content, an earlier chapter or the switch is late | Starts when the last missing piece is saved |
-| A release time is moved | Moves with it |
+| A release time is moved, to a later moment that has passed included | Moves with it |
 | A visit, a preview or an unrelated edit | Changes nothing |
 | The last two are withdrawn during their day | Starts afresh when they return |
 | They are withdrawn after their day | Is not repeated: the hub goes back to the Trophy List as soon as all eight are out |
+
+**A kept time is checked before it is used** (`Campaign.kept_finale`). Rows can change without it: in a campaign from before the column, or while older code runs after a rollback. If the rows could not have led to the time on the row, their schedule stands in, on the pages at once and on the row at the next save. So an unrelated save never starts the day again, and a day that was cut short is not counted as one that was had.
 
 **Unfinished content stays locked.** A row can be saved half written. It is not released until every required field is filled, even after its time passes, and one error an hour is logged while that is the case.
 
@@ -56,11 +58,15 @@ One table (`AnniversaryEntry`, nine rows at most) holds the whole campaign, and 
 | `/anniversary/2027/trophies/` | The Trophy List. `?chapter=3` (0 is the opening) keeps that chapter selected; one that is locked or not real is ignored without comment |
 | Anything else below it, or any of these while the campaign is off | 404 |
 
+On a phone (under 768 px) the first seven chapters read picture, trophy, words, Platinum invitation, timeline, Previous and Next. Wider, the timeline is straight under the picture. The page holds one timeline for each and shows only one, so the keyboard and a screen reader meet things in the order they are seen. The opening and the Platinum have one timeline, in one place, on every screen.
+
 Every selection is an ordinary link. htmx upgrades it to swap `#anniversary-stage` and push the address; without JavaScript the same link loads the page. The picture is a link too: a script opens it over the page, and without one it opens the image itself.
 
 ### Entering content
 
-Django admin, **Anniversary entries** (superusers only). All times there are US Eastern.
+Django admin, **Anniversary entries** (superusers only). All times there are US Eastern, and are kept to the minute: seconds are dropped, because no page shows them.
+
+**An older page cannot undo a newer save.** If an entry was saved after you opened it, in another tab or by somebody else, saving or deleting from the older page is refused and nothing is written. What you typed stays on the screen: copy it, open the entry again and carry on. Saving one entry does not affect pages open on the others. Entries are deleted one at a time, from their own page.
 
 | On the list page | Does |
 |------------------|------|
@@ -107,7 +113,7 @@ Uploads are limited to 25 MB. Each is re-encoded, which drops location, camera, 
 
 ### Previewing
 
-`?preview=anniversary` opens any of these pages, **for superusers only**, with everything released, whether or not the campaign is on. The site's other previews also open for staff and moderators; `previewing_campaign` keeps this one closed to them. Add `&at=YYYY-MM-DDTHH:MM` to stand at that Eastern time (a time the clocks skip or repeat is ignored; the links on the list page carry their offset, so they always work). Links inside keep the preview. `/?preview=anniversary` shows the homepage card. The opening must be finished before the chapters can be previewed; until then the preview lists what is left. The same goes for the last two trophies: a preview shows what a visitor would get, so neither appears until both, and every chapter before them, are finished. Read their words on the proof sheet in the meantime.
+`?preview=anniversary` opens any of these pages, **for superusers only**, with everything released, whether or not the campaign is on. The site's other previews also open for staff and moderators; `previewing_campaign` keeps this one closed to them. Add `&at=YYYY-MM-DDTHH:MM` to stand at that Eastern time, with today's content: a finale that opened late stays locked until the moment it really opened (a time the clocks skip or repeat is ignored; the links on the list page carry their offset, so they always work). Links inside keep the preview. `/?preview=anniversary` shows the homepage card. The opening must be finished before the chapters can be previewed; until then the preview lists what is left. The same goes for the last two trophies: a preview shows what a visitor would get, so neither appears until both, and every chapter before them, are finished. Read their words on the proof sheet in the meantime.
 
 ### Turning it on, and off again
 
@@ -120,11 +126,30 @@ Uploads are limited to 25 MB. Each is re-encoded, which drops location, camera, 
 | One chapter | Move its release time later | It locks again at once, and so do the seventh trophy and the Platinum, until the new time |
 | The homepage card | Clear its title | Gone from every homepage opened after the save; the hub stays |
 | The whole campaign | Untick **Campaign is on** | Every page is a 404 and the card goes; content is kept and can be switched back on |
-| The December 30 corrections alone | Revert them and leave migration `0004` in place: one empty column and some help text. The older code reads, saves and creates rows with it there | The earlier behaviour returns, including a homepage card that can outlive its withdrawal by a minute. If the corrections are put back later, save the opening once, so the finale's time is worked out again |
+| The December 30 corrections alone | Revert them and leave migrations `0004` and `0005` in place: one column, its time, and some help text. The older code reads, saves and creates rows with them there. Do not reverse `0004`: that deletes the time the last two opened | The earlier behaviour returns, including a homepage card that can outlive its withdrawal by a minute. See **Putting the corrections back** |
 | The code | Revert the merge and deploy | The pages, card and admin go. **Leave the table**: nothing reads it, nothing refers to it, and the content survives for a second try |
-| The latest look alone | Revert it and leave migrations `0003` and `0004` in place: help text and one empty column | The earlier look returns. Pictures already saved still show, but the older code refuses to accept a new full-picture trophy |
-| The Trophy List alone | Revert to the version before it and leave migrations `0002` to `0004` in place. The older code reads and saves existing rows, but cannot create one, so make sure all nine exist first. It also keeps the Platinum locked until it has a heading, which it asks for, its previews open for staff and moderators, and it can open the seventh trophy without the Platinum | The Journey carries on in its earlier layout |
+| The latest look alone | Revert it and leave migrations `0003` to `0005` in place: help text and one column | The earlier look returns. Pictures already saved still show, but the older code refuses to accept a new full-picture trophy |
+| The Trophy List alone | Revert to the version before it and leave migrations `0002` to `0005` in place. The older code reads and saves existing rows, but cannot create one, so make sure all nine exist first. It also keeps the Platinum locked until it has a heading, which it asks for, its previews open for staff and moderators, and it can open the seventh trophy without the Platinum | The Journey carries on in its earlier layout |
 | The table | Not part of a rollback. If it must go, revert the code first and drop the table in a later, separate change | Deletes the content. With the table gone while the code is live, the hub, the sitemap and the Django admin all fail |
+
+### Putting the corrections back
+
+1. Deploy them. The hub is right at once: it goes by the time on the opening's row if the rows still fit it, and by their schedule if not.
+2. Open any entry and press **Save**, changing nothing. That puts the row's own time right, which the homepage card goes by. It does not start the finale's day.
+3. Check **Last two open** on the opening's page.
+
+| While the older code ran | After step 2 |
+|--------------------------|--------------|
+| Nothing that matters changed, even in the middle of the finale's day | The day carries on from when it began |
+| A release time was put off | The finale's day runs from the new time |
+| The last two were taken down during their day, and are still down | They get a fresh day when they return |
+| They were taken down after their day | It is not repeated |
+| They were finished late, taken down and put back, or brought forward to a time that has passed | The older code left no record of the moment. The schedule stands in, or the time already kept |
+| The entry that holds them back, or was put off, was saved again more than a day after they were first due | That later save hides what happened. The day counts as had |
+
+If the day is wrong after that and is not over yet, switch the campaign off and on again: it starts afresh. If it counts as had, only a new opening row gives it back, as after a rehearsal.
+
+Migration `0005` does the same for a campaign that was already finished and switched on before it had the column: its schedule becomes the time kept.
 
 ## Integration Points
 
@@ -144,7 +169,8 @@ Uploads are limited to 25 MB. Each is re-encoded, which drops location, camera, 
 - **While the campaign is on, a trophy cannot be deleted**, because its grade is public. To take one down, move its release time later.
 - **One unfinished chapter holds back the last two.** Once their time passes, visitors read "Coming soon" on both until everything is finished.
 - **Nothing here may look earned.** Real trophy lists mark earned trophies with a green edge. These rows have no edge, keep the trophy's metal to its small cup and grade, and say "Unlocked together".
-- **Change rows through the admin, or `save()`.** `QuerySet.update()` and `bulk_create()` skip the lock and leave `finale_opens_at` as it was.
+- **Change rows through the admin, or `save()`.** `QuerySet.update()` and `bulk_create()` skip the lock and leave `finale_opens_at` as it was until the next save. A script that calls `save()` on a copy it read earlier writes every field of that copy: the refusal of older pages is the admin's.
+- **A page has two timelines on the first seven chapters.** Anything that counts or finds tiles must look at the visible one.
 - **Do not cache the homepage card.** A request that read the row before a withdrawal and finished after it would put the card back, and a save that cannot reach the cache would leave it there. One small query on each homepage is the price (so if the database is unreachable the homepage waits for it to fail before showing without the card), and `tests/engine/test_landing.py` allows for exactly that one.
 - **Never freeze time around Playwright.** freezegun stops the clock its event loop runs on, and it can leave REST framework's rate limiter holding a fake clock for later tests. These tests patch `timezone.now` instead.
 - **The pages are `private, no-store`.** An edge or browser copy would outlive a release. Do not add a cache rule for them.

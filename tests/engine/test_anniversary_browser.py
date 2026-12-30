@@ -14,6 +14,7 @@ import asyncio
 import datetime as dt
 import mimetypes
 from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -147,7 +148,7 @@ def _heading(page):
 
 
 def _choose(page, n):
-    page.locator('.anv-rail > li').nth(n - 1).locator('a').click()
+    page.locator('.anv-rail:visible > li').nth(n - 1).locator('a').click()
     page.wait_for_function(f"document.querySelector('[data-anniversary-heading]')?.innerText === 'Placeholder heading {n}'")
 
 
@@ -177,8 +178,8 @@ def test_a_selection_swaps_the_display_without_reloading_the_page(site, campaign
     assert page.url == f'{ORIGIN}{HUB}2/'
     assert page.title() == 'Placeholder heading 2 - Platinum Pursuit'
     assert page.locator('#anniversary-stage').count() == 1
-    assert page.locator('.anv-tile[aria-current]').count() == 1
-    assert 'Placeholder trophy 2' in page.locator('.anv-tile[aria-current]').inner_text()
+    assert page.locator('.anv-tile[aria-current]:visible').count() == 1
+    assert 'Placeholder trophy 2' in page.locator('.anv-tile[aria-current]:visible').inner_text()
     assert page.locator('.anv-scene img').get_attribute('alt') == 'Placeholder scene 2'
     assert page.errors == []
 
@@ -186,7 +187,7 @@ def test_a_selection_swaps_the_display_without_reloading_the_page(site, campaign
 def test_the_last_of_two_quick_selections_wins(site, campaign, open_page):
     """The first answer used to replace the stage the second was aimed at: address on 3, display stuck on 2."""
     page = open_page(HUB + '1/')
-    page.evaluate("""() => { const links = [...document.querySelectorAll('.anv-rail a')]; links[1].click(); links[2].click(); }""")
+    page.evaluate("""() => { const links = [...document.querySelectorAll('.anv-rail a')].filter(a => a.offsetParent); links[1].click(); links[2].click(); }""")
     page.wait_for_url(f'{ORIGIN}{HUB}3/')
     page.wait_for_function("document.querySelector('[data-anniversary-heading]').innerText === 'Placeholder heading 3'")
     page.wait_for_timeout(300)
@@ -208,11 +209,11 @@ def test_back_and_forward_walk_the_selections(site, campaign, open_page):
 def test_the_whole_story_can_be_read_without_javascript(site, campaign, open_page):
     page = open_page(java_script_enabled=False)
     assert _heading(page) == 'Placeholder heading 7'
-    page.locator('.anv-rail a').nth(1).click()
+    page.locator('.anv-rail:visible a').nth(1).click()
     assert page.url == f'{ORIGIN}{HUB}2/' and _heading(page) == 'Placeholder heading 2'
-    page.locator('.anv-head a').click()
+    page.locator('.anv-head:visible a').click()
     assert page.url == f'{ORIGIN}{HUB}opening/' and _heading(page) == 'Placeholder heading 0'
-    page.locator('.anv-rail a').nth(6).click()
+    page.locator('.anv-rail:visible a').nth(6).click()
     page.locator('.anv-plat').click()
     assert page.url == f'{ORIGIN}{HUB}8/' and _heading(page) == 'Placeholder trophy 8'
     page.locator('.anv-switch').get_by_role('link', name='Trophy List').click()
@@ -228,7 +229,7 @@ def test_the_whole_story_can_be_read_without_javascript(site, campaign, open_pag
 def test_the_keyboard_reaches_every_open_trophy_and_lands_on_the_chapter(site, campaign, open_page):
     site.now = release(3)
     page = open_page(HUB + 'opening/')
-    page.locator('.anv-rail a').first.focus()
+    page.locator('.anv-rail:visible a').first.focus()
     names = []
     for _ in range(3):
         names.append(page.evaluate('document.activeElement.querySelector(".anv-tile__name").innerText'))
@@ -236,7 +237,7 @@ def test_the_keyboard_reaches_every_open_trophy_and_lands_on_the_chapter(site, c
         page.keyboard.press('Tab')
     assert names == [f'Placeholder trophy {n}' for n in (1, 2, 3)]
     assert page.evaluate("!document.activeElement.closest('.anv-rail')"), 'a locked trophy took focus'
-    page.locator('.anv-rail a').nth(1).focus()
+    page.locator('.anv-rail:visible a').nth(1).focus()
     page.keyboard.press('Enter')
     page.wait_for_function("document.activeElement.matches('[data-anniversary-heading]')")
     assert page.evaluate('document.activeElement.innerText') == 'Placeholder heading 2'
@@ -281,7 +282,7 @@ def test_a_link_held_open_past_a_withdrawal_ends_somewhere_real(site, campaign, 
     page = open_page(HUB + '3/')
     with outside_the_loop():
         AnniversaryEntry.objects.filter(position=OPENING).update(is_active=False)
-    page.locator('.anv-rail a').nth(n - 1).click()
+    page.locator('.anv-rail:visible a').nth(n - 1).click()
     page.wait_for_url(f'{ORIGIN}{HUB}{n}/')
     page.wait_for_function("!document.querySelector('#anniversary-stage')")
 
@@ -359,10 +360,10 @@ def test_the_finale_arrives_on_a_page_left_open(site, campaign, open_page):
     """Open since the sixth trophy, pressed after the last release: both new trophies are there, together."""
     site.now = release(7) - dt.timedelta(seconds=1)
     page = open_page()
-    assert _heading(page) == 'Placeholder heading 6' and page.locator('.anv-rail a').count() == 6
+    assert _heading(page) == 'Placeholder heading 6' and page.locator('.anv-rail:visible a').count() == 6
     site.now = release(7)
     _choose(page, 5)
-    assert page.locator('.anv-rail a').count() == 8
+    assert page.locator('.anv-rail:visible a').count() == 8
 
 
 def test_a_finale_with_half_missing_stays_shut_on_a_page_left_open(site, campaign, open_page):
@@ -371,14 +372,14 @@ def test_a_finale_with_half_missing_stays_shut_on_a_page_left_open(site, campaig
         change(8, body='')
     site.now = release(7)
     page = open_page()
-    assert _heading(page) == 'Placeholder heading 6' and page.locator('.anv-rail a').count() == 6
+    assert _heading(page) == 'Placeholder heading 6' and page.locator('.anv-rail:visible a').count() == 6
     page.goto(f'{ORIGIN}{TROPHIES}?chapter=7')
     assert page.locator('a.anv-row').count() == 6 and page.locator('div.anv-row').count() == 2
     page.goto(ORIGIN + HUB)
     with outside_the_loop():
         change(8, body='Written at last.')
     _choose(page, 5)
-    assert page.locator('.anv-rail a').count() == 8
+    assert page.locator('.anv-rail:visible a').count() == 8
     for now, rows in ((HANDOVER - dt.timedelta(seconds=1), 0), (HANDOVER, 8)):
         site.now = now
         page.goto(ORIGIN + HUB)
@@ -398,7 +399,7 @@ def test_pressing_what_is_already_selected_adds_no_history(site, campaign, open_
     page = open_page(HUB + '2/')
     _choose(page, 3)
     before = page.evaluate('history.length')
-    for link in ('.anv-tile[aria-current]', '.anv-switch [aria-current]'):
+    for link in ('.anv-tile[aria-current]:visible', '.anv-switch [aria-current]'):
         with page.expect_response(lambda response: response.url.endswith('/3/')):
             page.locator(link).click()
         page.wait_for_function("document.activeElement.matches('[data-anniversary-heading]')")
@@ -534,7 +535,7 @@ MEASURE = """() => {
     }
     return { page: document.documentElement.scrollWidth, broken, cut, names: names.map(n => n.textContent.trim()),
              type: Math.min(...words.map(e => parseFloat(getComputedStyle(e).fontSize))),
-             target: Math.min(...[...stage.querySelectorAll('a')].map(a => a.getBoundingClientRect().height)),
+             target: Math.min(...[...stage.querySelectorAll('a')].filter(a => a.offsetParent).map(a => a.getBoundingClientRect().height)),
              right: Math.max(...[...stage.querySelectorAll('*')].map(e => e.getBoundingClientRect().right)) }; }"""
 
 
@@ -550,6 +551,85 @@ def test_everything_fits_and_every_name_is_whole(site, campaign, open_page, widt
     assert found['target'] >= 44, f'a touch target of {found["target"]}px'
     assert found['broken'] == [] and found['cut'] == [], found
     assert set(found['names']) == set(LONG_NAMES.values())
+
+
+#: The parts of a chapter, from the top, as each kind of screen shows them.
+PHONE = ['.anv-mast', '.anv-scene', '.anv-award', '.anv-body', '.anv-prompt', '.anv-plat', '.anv-timeline', '.anv-steps']
+WIDE = ['.anv-mast', '.anv-scene', '.anv-timeline', '.anv-award', '.anv-body', '.anv-prompt', '.anv-plat', '.anv-steps']
+
+
+@pytest.mark.parametrize('width,order', [(320, PHONE), (375, PHONE), (767, PHONE), (768, WIDE), (1280, WIDE)])
+@pytest.mark.parametrize('n', [2, 7])
+def test_a_chapter_is_seen_read_and_tabbed_in_one_order(site, campaign, open_page, width, order, n):
+    """On the screen, to the keyboard and to a screen reader alike. A chapter holds two timelines and only one may exist for any of them."""
+    with outside_the_loop():
+        change(n, prompt='A placeholder question?', link_url='/badges/', link_label='See the badges')
+    page = open_page(f'{HUB}{n}/', width=width)
+    _settled(page)
+    order = [part for part in order if n == 7 or part != '.anv-plat']
+    seen = page.evaluate("""parts => parts.map(part => { const shown = [...document.querySelectorAll('#anniversary-stage ' + part)].filter(e => e.offsetParent);
+        const box = shown[0].getBoundingClientRect(); return [shown.length, box.top, box.bottom]; })""", order)
+    assert all(count == 1 for count, _, _ in seen), seen
+    assert all(above[2] <= below[1] + 1 for above, below in zip(seen, seen[1:])), seen
+    page.locator('[data-anniversary-heading]').focus()
+    stops = []
+    for _ in range(20):
+        page.keyboard.press('Tab')
+        part = page.evaluate("parts => parts.find(part => document.activeElement.closest('#anniversary-stage ' + part)) || ''", order)
+        if not part:
+            break
+        stops += [part] if part not in stops[-1:] else []
+    assert stops == [part for part in order if part not in ('.anv-award', '.anv-body', '.anv-mast')] or stops == [
+        part for part in order if part not in ('.anv-award', '.anv-body')], stops
+    tree = page.locator('#anniversary-stage').aria_snapshot()
+    assert tree.count('navigation "Anniversary trophies"') == 1
+    said = [tree.index(words) for words in ('unlocked together' if order[2] == '.anv-timeline' else 'Placeholder body', f'Placeholder body {n}', 'Previous and next')]
+    assert said == sorted(said)
+
+
+def test_choosing_from_the_timeline_on_a_phone_starts_at_the_top_of_the_chapter(site, campaign, open_page):
+    """It is below the words there, so the next chapter must not open half read."""
+    page = open_page(HUB + '2/', width=375, height=812, reduced_motion='reduce')
+    _choose(page, 5)
+    page.wait_for_function("document.activeElement.matches('[data-anniversary-heading]')")
+    box = page.locator('[data-anniversary-heading]').bounding_box()
+    assert 0 <= box['y'] < 400, box
+    page.go_back()
+    page.wait_for_function("document.querySelector('[data-anniversary-heading]')?.innerText === 'Placeholder heading 2'")
+
+
+def _luminance(colour):
+    parts = [c / 255 / 12.92 if c / 255 <= 0.04045 else ((c / 255 + 0.055) / 1.055) ** 2.4 for c in colour[:3]]
+    return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+
+
+@pytest.mark.parametrize('path', [HUB + 'opening/', HUB + '2/', HUB + '7/', TROPHIES])
+@pytest.mark.parametrize('width', [320, 375, 768, 1280])
+def test_every_word_stands_out_from_the_light_behind_it(site, campaign, open_page, width, path):
+    """4.5 to 1, against the brightest point behind each line as it is really painted: the light is a gradient, so a colour
+    that passes at the foot of the page can fail in the middle of it."""
+    site.now = release(2) if path != HUB + '7/' else release(7)
+    page = open_page(path, width=width)
+    _settled(page)
+    lines = page.evaluate("""() => { const ink = document.createElement('canvas').getContext('2d', {willReadFrequently: true});
+        return [...document.querySelectorAll('#anniversary-stage *')].filter(e => e.offsetParent && !e.closest('.anv-scene, .sr-only, .anv-switch, .pp-cta')
+            && [...e.childNodes].some(n => n.nodeType === 3 && n.data.trim())).map(e => { const b = e.getBoundingClientRect();
+            ink.clearRect(0, 0, 1, 1); ink.fillStyle = getComputedStyle(e).color; ink.fillRect(0, 0, 1, 1);
+            return { words: e.textContent.trim().slice(0, 40), colour: [...ink.getImageData(0, 0, 1, 1).data], box: [b.left, b.top + scrollY, b.right, b.bottom + scrollY] }; })
+            .filter(line => line.box[2] - line.box[0] > 2); }""")
+    page.add_style_tag(content='#anniversary-stage * { color: transparent !important; text-decoration: none !important; } #anniversary-stage svg { visibility: hidden; }')
+    page.evaluate("document.querySelectorAll('body *').forEach(e => { if (['fixed', 'sticky'].includes(getComputedStyle(e).position)) { e.style.visibility = 'hidden'; } })")
+    page.wait_for_timeout(300)      # the colours that fade
+    ground = Image.open(BytesIO(page.screenshot(full_page=True))).convert('RGB')
+    faint = {}
+    for line in lines:
+        left, top, right, bottom = (round(edge) for edge in line['box'])
+        behind = ground.crop((max(left, 0), top, min(right, ground.width), bottom))
+        brightest = max(_luminance(colour) for _, colour in behind.getcolors(maxcolors=behind.width * behind.height))
+        ratio = (_luminance(line['colour']) + 0.05) / (brightest + 0.05)
+        if ratio < 4.5:
+            faint[line['words']] = round(ratio, 2)
+    assert lines and not faint, faint
 
 
 @pytest.mark.parametrize('path', [HUB, TROPHIES])
@@ -580,11 +660,11 @@ def test_a_locked_trophy_is_read_out_and_never_a_stop(site, campaign, open_page,
     """Its number or chapter, that it is locked, when it opens and its grade are there to read. The keyboard passes it by."""
     site.now = release(2)
     page = open_page(path, width=width)
-    tree = page.locator('.anv-rail' if path == HUB else '.anv-rows').aria_snapshot()
+    tree = page.locator('.anv-rail:visible' if path == HUB else '.anv-rows').aria_snapshot()
     said = ' '.join(tree.split())
     assert ('Trophy 4 of 8, locked: opens Mar 16 2 PM ET Bronze' if path == HUB else 'Hidden trophy Bronze Chapter 4 Opens Mar 16, 2 PM ET') in said, tree
     assert page.locator('#anniversary-stage :is(.anv-tile--locked, .anv-row--locked) :is(a, button, [tabindex])').count() == 0
-    page.locator('.anv-rail a, a.anv-row').last.focus()
+    page.locator('.anv-rail:visible a, a.anv-row').last.focus()
     page.keyboard.press('Tab')
     assert page.evaluate("!document.activeElement.closest('.anv-tile--locked, .anv-row--locked')")
 
@@ -602,18 +682,18 @@ def test_a_page_left_open_through_a_withdrawal_and_the_archive(site, campaign, o
     """The finale is put off while somebody is reading it: the next press finds six. It returns, has a full day from
     then, and the hub changes over on that day's last second."""
     page = open_page()
-    assert page.locator('.anv-rail a').count() == 8
+    assert page.locator('.anv-rail:visible a').count() == 8
     site.now = release(7) + dt.timedelta(hours=20)
     with outside_the_loop():
         change(7, body='')
     _choose(page, 5)
-    assert page.locator('.anv-rail a').count() == 6 and page.locator('.anv-tile--locked .anv-grade').count() == 2
+    assert page.locator('.anv-rail:visible a').count() == 6 and page.locator('.anv-tile--locked:visible .anv-grade').count() == 2
     back = site.now = release(7) + dt.timedelta(hours=23)
     with outside_the_loop():
         change(7, body='Back.')
     _choose(page, 6)
     _choose(page, 7)
-    assert page.locator('.anv-rail a').count() == 8
+    assert page.locator('.anv-rail:visible a').count() == 8
     for now, rows in ((HANDOVER, 0), (back + dt.timedelta(hours=24, seconds=-1), 0), (back + dt.timedelta(hours=24), 8)):
         site.now = now
         page.goto(ORIGIN + HUB)
@@ -635,7 +715,7 @@ def test_a_word_with_no_end_never_pushes_the_page_wide(site, campaign, open_page
 @pytest.mark.parametrize('width', WIDTHS)
 def test_the_timeline_has_its_shape(site, campaign, open_page, width):
     page = open_page(HUB + '2/', width=width)
-    tops = page.evaluate("[...document.querySelectorAll('.anv-rail > li')].map(li => Math.round(li.getBoundingClientRect().top))")
+    tops = page.evaluate("[...document.querySelectorAll('.anv-rail > li')].filter(li => li.offsetParent).map(li => Math.round(li.getBoundingClientRect().top))")
     assert (len(set(tops)), tops.count(tops[0])) == ((2, 4) if width < 768 else (1, 8))
 
 
@@ -649,7 +729,7 @@ def test_trophy_art_is_a_rounded_square_of_the_right_size(site, campaign, open_p
         assert [Image.open(p).mode for p in paths] == ['RGB', 'RGBA']
     site.now = release(3)
     page = open_page(HUB + '2/', width=width)
-    found = page.evaluate("""() => [...document.querySelectorAll('.anv-tile .anv-art')].map(e => { const s = getComputedStyle(e), b = e.getBoundingClientRect(),
+    found = page.evaluate("""() => [...document.querySelectorAll('.anv-tile .anv-art')].filter(e => e.offsetParent).map(e => { const s = getComputedStyle(e), b = e.getBoundingClientRect(),
         i = e.querySelector('img')?.getBoundingClientRect(); return [b.width, b.height, parseFloat(s.borderTopLeftRadius), s.overflow, i ? i.width : null]; })""")
     assert len(found) == 8
     for w, h, radius, overflow, image in found:
@@ -659,7 +739,7 @@ def test_trophy_art_is_a_rounded_square_of_the_right_size(site, campaign, open_p
 @pytest.mark.parametrize('width', [320, 1280])
 def test_grade_selection_and_focus_do_not_look_alike(site, campaign, open_page, width):
     page = open_page(HUB + '3/', width=width)
-    page.locator('.anv-rail a').nth(1).focus()
+    page.locator('.anv-rail:visible a').nth(1).focus()
     page.keyboard.press('Tab')      # by keyboard, onto the selected one: it must show both at once
     _settled(page)
     look = page.evaluate("""() => { const a = document.activeElement, s = e => getComputedStyle(e);
@@ -669,7 +749,7 @@ def test_grade_selection_and_focus_do_not_look_alike(site, campaign, open_page, 
     assert look['on'] == 'step' and look['focus'] == ['solid', 'rgb(255, 255, 255)'] and look['ring'][0] == 'solid'
     assert len({look['focus'][1], look['ring'][1], look['grade'], look['other']}) == 4, look
     assert look['rule'] == 'underline', 'selection rests on colour alone'
-    gaps = page.evaluate("""() => [...document.querySelectorAll('a.anv-tile')].map(a => a.querySelector('.anv-grade').getBoundingClientRect().top
+    gaps = page.evaluate("""() => [...document.querySelectorAll('a.anv-tile')].filter(a => a.offsetParent).map(a => a.querySelector('.anv-grade').getBoundingClientRect().top
         - a.querySelector('.anv-tile__name').getBoundingClientRect().bottom)""")
     assert min(gaps) >= 6, 'a name runs into its grade'
 

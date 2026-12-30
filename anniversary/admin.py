@@ -8,12 +8,19 @@ is off, and times are refused while it is on, because a time in the past would r
 EVERY PRESS IS CHECKED AND CARRIED OUT WITH THE CAMPAIGN HELD (`_held`), so what was found when checking (that every grade
 is there, that the campaign is off) is still true when the row is written or deleted. A second press waits its turn, for
 as long as the first takes to store a picture.
+
+A PAGE OPENED BEFORE SOMEBODY ELSE'S SAVE CANNOT UNDO IT. Every field on a form is written, the switch and the release
+time included, so an old page would put old decisions back. Each page carries a fingerprint of the entry as it showed it
+(`seen`), and a press is refused if the entry no longer matches.
 """
 import datetime as dt
 from contextlib import contextmanager
+from hashlib import sha256
 
+from django import forms
 from django.contrib import admin, messages
-from django.core.exceptions import PermissionDenied
+from django.contrib.admin.utils import unquote
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.http import HttpResponseRedirect
 from django.template.response import TemplateResponse
@@ -26,6 +33,9 @@ from .campaign import EASTERN, PREVIEW, Campaign, eastern
 from .models import (CHAPTERS, DEFAULT_INTRO, DEFAULT_TITLE, FINAL_CHAPTER, OPENING, PLATINUM, POSITION_COUNT,
                      AnniversaryEntry, hold_campaign)
 
+STALE = ('This entry has been saved since you opened this page: by somebody else, in another tab, or by a second press of '
+         'Save. So this press saved nothing. Copy any new wording, then open the entry again.')
+TOP_FIELDS = ('position', 'readiness', 'seen')
 CLOSING_FIELDS = ('body', 'prompt', 'link_url', 'link_label')
 CHAPTER_FIELDS = ('heading', *CLOSING_FIELDS)
 SCENE_FIELDS = ('environment_image', 'environment_preview', 'environment_alt')
@@ -38,8 +48,38 @@ def _picture(image, width):
     return format_html('<img src="{}" alt="" style="width:{}px;height:auto;border-radius:6px">', image.url, width)
 
 
+def fingerprint(entry):
+    """Everything saved in `entry` and when, so no two saves look alike even on the same tick of the clock. Not the finale's
+    time: saving another entry can move that, and it is not on the form."""
+    saved = [str(f.value_from_object(entry)) for f in entry._meta.concrete_fields if f.name != 'finale_opens_at']
+    return sha256(repr(saved).encode()).hexdigest()
+
+
+def _is_stale(pk, seen):
+    """Has the entry changed since the page that sent `seen`? Locks it, for the campaign may have no opening to hold."""
+    entry = AnniversaryEntry.objects.select_for_update().filter(pk=pk).first()
+    return entry is None or fingerprint(entry) != seen
+
+
+class EntryForm(forms.ModelForm):
+    seen = forms.CharField(required=False, widget=forms.HiddenInput)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance.pk:
+            self.initial['seen'] = fingerprint(self.instance)
+
+    def clean(self):
+        cleaned = super().clean()
+        if self.instance.pk and _is_stale(self.instance.pk, self.cleaned_data.get('seen')):
+            raise ValidationError(STALE)
+        return cleaned
+
+
 @admin.register(AnniversaryEntry)
 class AnniversaryEntryAdmin(admin.ModelAdmin):
+    form = EntryForm
+    actions = None      # the only one is deleting a selection, which cannot say what each entry looked like
     list_display = ['label', 'title', 'release_at', 'status']
     list_display_links = ['label']
     readonly_fields = ['readiness', 'finale_opens_at', 'environment_preview', 'trophy_preview', 'cover_preview']
@@ -53,7 +93,7 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
         chapter = ('Chapter', {'fields': CHAPTER_FIELDS})
         if obj.position == OPENING:
             return [
-                ('Campaign', {'fields': ['position', 'readiness', 'is_active', 'release_at', 'finale_opens_at', 'social_image']}),
+                ('Campaign', {'fields': [*TOP_FIELDS, 'is_active', 'release_at', 'finale_opens_at', 'social_image']}),
                 ('Trophy List', {'fields': ['collection_title', 'collection_intro', 'cover_image', 'cover_preview', 'cover_alt'],
                                  'description': 'All optional, and all public from the opening.'}),
                 chapter,
@@ -65,7 +105,7 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
             ]
         if obj.position == PLATINUM:
             return [
-                (None, {'fields': ['position', 'readiness'],
+                (None, {'fields': TOP_FIELDS,
                         'description': f'Opens together with Trophy {FINAL_CHAPTER}, so it has no release time. Neither opens until both are '
                                        'finished and every earlier trophy is out.'}),
                 ('Trophy', {'fields': [f for f in TROPHY_FIELDS if f != 'trophy_grade']}),
@@ -75,7 +115,7 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
         together = ('Opens together with the Platinum. Neither opens until both are finished and every earlier trophy is out. '
                     'Its grade is Gold.')
         return [
-            (None, {'fields': ['position', 'readiness', 'release_at'],
+            (None, {'fields': [*TOP_FIELDS, 'release_at'],
                     'description': together if obj.position == FINAL_CHAPTER else ''}),
             ('Trophy', {'fields': TROPHY_FIELDS}),
             chapter,
@@ -139,7 +179,7 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
             return self._back(request, messages.ERROR,
                               'The campaign is on, and a time in the past would release a chapter at once. Set the time on '
                               'the chapter itself, or switch the campaign off first. Nothing was changed.')
-        starts = timezone.localtime(opening.release_at, EASTERN).replace(tzinfo=None, fold=0)
+        starts = timezone.localtime(opening.release_at, EASTERN).replace(tzinfo=None, fold=0, second=0, microsecond=0)
         # The clock on the wall, not 24 hours later: a clock change must not move a release. All of them are worked out
         # before any is written, so a time that cannot be used leaves no half-filled schedule behind.
         times = []
@@ -179,9 +219,14 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
         with self._held(request):
             return self._in_eastern(super().changeform_view, request, *args, **kwargs)
 
-    def delete_view(self, request, *args, **kwargs):
+    def delete_view(self, request, object_id, extra_context=None):
         with self._held(request):
-            return super().delete_view(request, *args, **kwargs)
+            entry = self.get_object(request, unquote(object_id))
+            if entry and request.method == 'POST' and _is_stale(entry.pk, request.POST.get('seen')):
+                return self._back(request, messages.ERROR,
+                                  f'{entry} was saved after you opened that page, so it was not deleted. Look at it again first.')
+            seen = fingerprint(entry) if entry else ''
+            return super().delete_view(request, object_id, {**(extra_context or {}), 'seen': seen})
 
     def changelist_view(self, request, extra_context=None):
         campaign = Campaign.load(preview=True)
@@ -189,8 +234,7 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
             for problem in campaign.problems():
                 messages.warning(request, problem)
         extra_context = {**(extra_context or {}), 'campaign': campaign}
-        with self._held(request):      # it is also where a selection is deleted
-            return self._in_eastern(super().changelist_view, request, extra_context)
+        return self._in_eastern(super().changelist_view, request, extra_context)
 
     @staticmethod
     @contextmanager

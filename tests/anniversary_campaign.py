@@ -78,31 +78,26 @@ def make_entry(position, images=True, **overrides):
         fields |= {'collection_title': 'Placeholder collection', 'collection_intro': 'Placeholder collection line.',
                    'is_active': True, 'invitation_title': 'Placeholder invitation', 'invitation_label': 'Take a look',
                    'invitation_text': 'Placeholder invitation text.', 'invitation_ends_at': INVITATION_ENDS}
-    entry = AnniversaryEntry(**(fields | overrides))
+    named = {}
+    if not images and position != PLATINUM:
+        named |= {'environment_image': f'anniversary/scene-{position}.webp', 'environment_small': f'anniversary/scene-small-{position}.webp'}
+    if not images and position != OPENING:
+        named |= {'trophy_image': f'anniversary/art-{position}.webp', 'trophy_small': f'anniversary/art-small-{position}.webp'}
+    entry = AnniversaryEntry(**(fields | named | overrides))
     if images:
         shade = 40 + position * 20
         if position != PLATINUM and 'environment_image' not in overrides:
             entry.environment_image = upload(colour=(shade, 90, 200 - shade))
         if position != OPENING and 'trophy_image' not in overrides:
             entry.trophy_image = trophy_upload(colour=(200, shade, 80, 255))
-        entry.save()
-        return entry
     entry.save()
-    named = {}
-    if position != PLATINUM and 'environment_image' not in overrides:
-        named |= {'environment_image': f'anniversary/scene-{position}.webp',
-                  'environment_small': f'anniversary/scene-small-{position}.webp'}
-    if position != OPENING and 'trophy_image' not in overrides:
-        named |= {'trophy_image': f'anniversary/art-{position}.webp', 'trophy_small': f'anniversary/art-small-{position}.webp'}
-    AnniversaryEntry.objects.filter(pk=entry.pk).update(**named)
-    entry.refresh_from_db()
     return entry
 
 
 def make_campaign(images=False, **opening):
     """All nine entries, keyed by position."""
     rows = {n: make_entry(n, images=images, **(opening if n == OPENING else {})) for n, _ in AnniversaryEntry.POSITIONS}
-    rows[OPENING].save()      # `images=False` names its files behind the model's back, so this is the first save of a whole set
+    rows[OPENING].refresh_from_db()      # the last of the nine gave the finale its time
     return rows
 
 

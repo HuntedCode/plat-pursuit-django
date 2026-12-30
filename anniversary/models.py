@@ -228,6 +228,9 @@ class AnniversaryEntry(models.Model):
 
     def clean(self):
         errors = {}
+        for name in ('release_at', 'invitation_ends_at'):      # to the minute, as pages show it. "Now" in the admin has seconds
+            if at := getattr(self, name):
+                setattr(self, name, at.replace(second=0, microsecond=0))
         if self.position == PLATINUM and self.release_at:
             errors['release_at'] = 'The Platinum unlocks with the seventh trophy, so it has no release time.'
         if bool(self.link_url) != bool(self.link_label):
@@ -286,8 +289,5 @@ class AnniversaryEntry(models.Model):
             if not getattr(self, field):
                 for target in targets:
                     setattr(self, target, '')
-        with transaction.atomic():
-            held = hold_campaign()
-            if self.position == OPENING:      # this copy may have been read before another save moved it
-                self.finale_opens_at = held.finale_opens_at if held else None
-            super().save(*args, **kwargs)      # campaign.py works out the finale's time from the result, in here
+        with transaction.atomic():      # campaign.py holds the campaign and keeps the finale's time, before and after the write
+            super().save(*args, **kwargs)

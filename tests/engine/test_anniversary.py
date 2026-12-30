@@ -13,8 +13,10 @@ from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
 from django.urls import reverse
+from django.utils import timezone
 from PIL import Image
 
+from anniversary.admin import fingerprint
 from anniversary.campaign import Campaign, invitation
 from anniversary.models import CHAPTERS, OPENING, PLATINUM, AnniversaryEntry
 from core.sitemaps import StaticViewSitemap
@@ -556,7 +558,35 @@ def test_the_opening_is_picture_then_welcome_then_trophies(client, n):
     assert html.count('Placeholder body 0.') == html.count('id="anniversary-timeline"') == 1
     if n:
         assert '#anniversary-timeline' not in chapter_page and 'anv-welcome' not in chapter_page
-        assert chapter_page.index('class="anv-rail"') < chapter_page.index('Placeholder body 3.')
+
+
+def _one_timeline(html, phone=False):
+    """A chapter as one kind of screen shows it: without the timeline that is hidden there."""
+    return re.sub(r'<nav class="anv-timeline {}".*?</nav>'.format('max-md:hidden' if phone else 'md:hidden'), '', html, flags=re.S)
+
+
+@pytest.mark.parametrize('n', CHAPTERS)
+def test_a_chapter_is_read_in_the_order_each_screen_shows_it(client, n):
+    """On a phone the trophy and the words come first, and the timeline sits with Previous and Next. Wider, it is under the picture."""
+    make_campaign()
+    change(n, prompt='A question?')
+    with at(release(7)):
+        html = client.get(chapter(n)).content.decode()
+    picture, timeline, steps = 'class="anv-scene"', 'class="anv-rail"', 'class="anv-steps"'
+    words = ['class="anv-award"', f'Placeholder body {n}.', 'A question?', *(['class="anv-plat"'] if n == 7 else [])]
+    for phone, order in ((True, [picture, *words, timeline, steps]), (False, [picture, timeline, *words, steps])):
+        shown = _one_timeline(html, phone)
+        places = [shown.index(mark) for mark in ('<h1', *order)]
+        assert places == sorted(places) and shown.count(timeline) == 1, (phone, places)
+
+
+def test_the_opening_and_the_platinum_have_one_timeline_for_every_screen(client):
+    make_campaign()
+    with at(release(7)):
+        for url in (OPENING_URL, chapter(8)):
+            html = client.get(url).content.decode()
+            assert html.count('class="anv-rail"') == html.count('class="anv-timeline"') == 1
+            assert html.index('class="anv-scene"') < html.index('class="anv-rail"') < html.index('<article')
 
 
 def test_every_open_trophy_says_its_grade_in_words(client):
@@ -565,7 +595,7 @@ def test_every_open_trophy_says_its_grade_in_words(client):
     with at(release(7)):
         journey, listed = client.get(chapter(3)), _rows(client.get(TROPHIES_URL))
     tiles = [' '.join(re.sub(r'<[^>]+>', ' ', tile).split())
-             for tile in re.findall(r'class="anv-tile"[^>]*>(.*?)</a>', journey.content.decode(), re.S)]
+             for tile in re.findall(r'class="anv-tile"[^>]*>(.*?)</a>', _one_timeline(journey.content.decode()), re.S)]
     labels = [GRADES[n].capitalize() for n in CHAPTERS] + ['Platinum']
     assert tiles == [f'Trophy {n} of 8: Placeholder trophy {n} {label}' for n, label in enumerate(labels, 1)]
     assert all(f'Placeholder trophy {n} {label} ' in row for (n, label), row in zip(enumerate(labels, 1), listed[1:] + listed[:1]))
@@ -668,7 +698,7 @@ def test_every_locked_trophy_says_its_own_grade_and_nothing_else(client, n):
     with at(release(n)):
         listed, journey = client.get(TROPHIES_URL).content.decode(), client.get(HUB).content.decode()
     rows = re.findall(r'<div class="anv-row anv-row--locked".*?</li>', listed, re.S)
-    tiles = re.findall(r'<div class="anv-tile anv-tile--locked".*?</li>', journey, re.S)
+    tiles = re.findall(r'<div class="anv-tile anv-tile--locked".*?</li>', _one_timeline(journey), re.S)
     assert len(rows) == len(tiles) == 8 - n
     grades = GRADES | {PLATINUM: 'platinum'}
     for blocks in (rows[1:] + rows[:1], tiles):
@@ -772,8 +802,8 @@ def test_an_htmx_request_for_a_locked_trophy_is_sent_to_the_hub(client):
 def test_the_rail_names_each_trophy_its_grade_and_its_state(client):
     make_campaign()
     with at(release(3)):
-        html = ' '.join(re.sub(r'<[^>]+>', ' ', client.get(chapter(3)).content.decode()).split())
-        raw = client.get(chapter(3)).content.decode()
+        raw = _one_timeline(client.get(chapter(3)).content.decode())
+    html = ' '.join(re.sub(r'<[^>]+>', ' ', raw).split())
     assert 'Trophy 3 of 8: Placeholder trophy 3 Gold' in html
     assert 'Trophy 4 of 8, locked: opens Mar 16 2 PM ET Bronze Trophy 5' in html
     assert '3 of 8 unlocked together' in html
@@ -1098,6 +1128,21 @@ def test_moving_a_release_moves_the_finales_day(client, position, moved, now, op
     _has_its_day_from(client, opens)
 
 
+@pytest.mark.parametrize('position', [4, 7])
+def test_a_release_moved_to_a_later_moment_that_has_passed_keeps_one_time_for_everything(client, position):
+    """The last two stay out. The hub, the card and every save after it go by the new time."""
+    make_campaign(invitation_ends_at=AFTER)
+    moved = release(7) + 20 * HOUR
+    with at(moved + HOUR):
+        change(position, release_at=moved)
+        assert client.get(HUB).context['unlocked'] == 8
+    assert _clock() == moved
+    with at(release(7) + 30 * HOUR):
+        change(3, body='Reworded.')
+    assert _clock() == moved
+    _has_its_day_from(client, moved)
+
+
 #: Taking the last two down and putting them back: (down, up)
 ROUND_TRIPS = {
     'switched off': (lambda: change(OPENING, is_active=False), lambda: change(OPENING, is_active=True)),
@@ -1377,7 +1422,9 @@ def _form_data(page):
         if bound.name in ('environment_image', 'trophy_image', 'social_image', 'cover_image'):
             continue
         if hasattr(bound.field.widget, 'widgets'):      # date and time are two inputs
-            for i, part in enumerate(bound.field.widget.decompress(value)):
+            with timezone.override(EASTERN):
+                parts = bound.field.widget.decompress(value)
+            for i, part in enumerate(parts):
                 data[f'{bound.html_name}_{i}'] = part or ''
         elif value is True:
             data[bound.html_name] = 'on'
@@ -1402,7 +1449,7 @@ def test_the_admin_reads_and_writes_eastern_time(client, day, utc_hour):
 def test_each_position_offers_only_its_own_fields(client):
     _superuser(client)
     add = client.get(reverse('admin:anniversary_anniversaryentry_add'))
-    assert set(add.context['adminform'].form.fields) == {'position'}
+    assert set(add.context['adminform'].form.fields) == {'position', 'seen'}
     rows = make_campaign()
 
     def fields(n):
@@ -1695,25 +1742,193 @@ def test_a_lost_grade_never_stands_in_the_way_of_taking_something_down(client, p
     assert _contents()[OPENING]['is_active'] is False
 
 
+def _delete_url(entry):
+    return reverse('admin:anniversary_anniversaryentry_delete', args=[entry.pk])
+
+
+def _delete_form(entry):
+    """What the confirmation sends, for a page opened now."""
+    return {'post': 'yes', 'seen': fingerprint(AnniversaryEntry.objects.get(pk=entry.pk))}
+
+
 def test_a_trophy_cannot_be_deleted_while_the_campaign_is_on(client):
     _superuser(client)
     rows = make_campaign()
     for n in (3, 7, PLATINUM):
-        assert client.post(reverse('admin:anniversary_anniversaryentry_delete', args=[rows[n].pk]), {'post': 'yes'}).status_code == 403
+        assert client.post(_delete_url(rows[n]), _delete_form(rows[n])).status_code == 403
     client.post(reverse(LIST), {'action': 'delete_selected', '_selected_action': [rows[3].pk, rows[4].pk], 'post': 'yes'})
     assert len(_contents()) == 9
     change(OPENING, is_active=False)
-    assert client.post(reverse('admin:anniversary_anniversaryentry_delete', args=[rows[3].pk]), {'post': 'yes'}).status_code == 302
+    asked = client.get(_delete_url(rows[3])).content.decode()
+    assert 'Delete Trophy 3?' in asked and f'name="seen" value="{_delete_form(rows[3])["seen"]}"' in asked
+    assert client.post(_delete_url(rows[3]), _delete_form(rows[3])).status_code == 302
     assert 3 not in _contents()
+
+
+def test_a_selection_cannot_be_deleted_from_the_list(client):
+    """It could not say what each entry looked like when it was chosen."""
+    _superuser(client)
+    rows = make_campaign(is_active=False)
+    assert 'delete_selected' not in client.get(reverse(LIST)).content.decode()
+    client.post(reverse(LIST), {'action': 'delete_selected', '_selected_action': [rows[3].pk], 'post': 'yes'})
+    assert len(_contents()) == 9
 
 
 def test_the_whole_campaign_can_be_deleted_while_it_is_on(client):
     _superuser(client)
     rows = make_campaign()
-    assert client.post(reverse('admin:anniversary_anniversaryentry_delete', args=[rows[OPENING].pk]), {'post': 'yes'}).status_code == 302
+    assert client.post(_delete_url(rows[OPENING]), _delete_form(rows[OPENING])).status_code == 302
     with at(release(3)):
         client.logout()
         assert client.get(HUB).status_code == 404 and invitation() is None
+
+
+#: Decisions made while an older page was open: (which entry, how the campaign was, what was decided)
+DECISIONS = {
+    'switched off': (OPENING, True, {'is_active': False}), 'switched on': (OPENING, False, {'is_active': True}),
+    'opening put off': (OPENING, True, {'release_at': release(OPENING) + HOUR}), 'card taken down': (OPENING, True, {'invitation_title': ''}),
+    'card end moved': (OPENING, True, {'invitation_ends_at': release(3)}),
+    'chapter put off': (3, True, {'release_at': AFTER}), 'chapter brought forward': (3, True, {'release_at': release(2) + HOUR}),
+    'finale put off': (7, True, {'release_at': AFTER}), 'chapter held back': (3, True, {'body': ''}),
+    'Platinum held back': (PLATINUM, True, {'body': ''}),
+}
+
+
+@pytest.mark.parametrize('what', list(DECISIONS))
+def test_a_page_opened_before_a_decision_cannot_undo_it(client, what):
+    """The old page is sent back for a small rewording. It carries the old switch and the old time with it."""
+    position, is_active, decided = DECISIONS[what]
+    _superuser(client)
+    rows = make_campaign(is_active=is_active)
+    url = _admin_url(rows[position])
+    old = _form_data(client.get(url)) | {'prompt': 'A new question?'}
+    change(position, **decided)
+    before = _contents()
+    for _ in range(2):      # sending the refused page again changes nothing either
+        refused = client.post(url, old)
+        html = refused.content.decode()
+        assert refused.status_code == 200 and 'this press saved nothing' in html and 'A new question?' in html, 'the wording was lost'
+        assert _contents() == before
+        assert refused.context['adminform'].form['seen'].value() == old['seen'], 'a refused page would pass the next time'
+    assert client.post(url, _form_data(client.get(url)) | {'prompt': 'A new question?'}).status_code == 302
+    after = _contents()[position]
+    assert after['prompt'] == 'A new question?' and all(after[name] == value for name, value in decided.items())
+
+
+def test_a_decision_on_the_same_tick_of_the_clock_still_counts(client):
+    """Or one written straight to the table, which leaves `updated_at` alone."""
+    with at(release(3)):
+        _superuser(client)
+        url = _admin_url(make_campaign()[OPENING])
+        old = _form_data(client.get(url))
+        for decide in (lambda: change(OPENING, invitation_title=''), lambda: AnniversaryEntry.objects.filter(position=OPENING).update(is_active=False)):
+            decide()
+            before = _contents()
+            assert 'this press saved nothing' in client.post(url, old).content.decode() and _contents() == before
+            old = _form_data(client.get(url))
+
+
+def test_times_filled_in_from_the_list_are_not_blanked_by_an_older_page(client):
+    _superuser(client)
+    make_entry(OPENING, images=False, is_active=False)
+    client.post(reverse(CREATE))
+    url = _admin_url(AnniversaryEntry.objects.get(position=2))
+    old = _form_data(client.get(url))
+    client.post(reverse(FILL))
+    assert 'this press saved nothing' in client.post(url, old).content.decode()
+    assert _contents()[2]['release_at'] == release(2)
+
+
+def test_a_page_that_does_not_say_when_it_was_opened_is_refused(client):
+    _superuser(client)
+    rows = make_campaign()
+    data = _form_data(client.get(_admin_url(rows[3])))
+    for seen in (None, '', 'nonsense', _delete_form(rows[4])['seen']):
+        sent = {k: v for k, v in (data | {'seen': seen}).items() if v is not None}
+        assert 'this press saved nothing' in client.post(_admin_url(rows[3]), sent).content.decode()
+
+
+def test_saving_one_entry_leaves_the_pages_open_on_the_others_good(client):
+    """The finale's time is on the opening's row, and moves with the seventh trophy. That is not a decision about the opening."""
+    _superuser(client)
+    rows = make_campaign()
+    pages = {n: _form_data(client.get(_admin_url(rows[n]))) for n in (OPENING, 3)}
+    change(7, release_at=release(7) + HOUR)
+    for n, data in pages.items():
+        assert client.post(_admin_url(rows[n]), data | {'prompt': 'A new question?'}).status_code == 302
+    assert _clock() == release(7) + HOUR
+
+
+@pytest.mark.parametrize('position,decided', [(OPENING, {'is_active': True}), (3, {'release_at': AFTER})])
+def test_a_deletion_confirmed_on_an_older_page_is_refused(client, position, decided):
+    _superuser(client)
+    rows = make_campaign(is_active=False)
+    old = _delete_form(rows[position])
+    change(position, **decided)
+    before = _contents()
+    for sent in (old, {'post': 'yes'}):
+        assert 'so it was not deleted' in _said(client.post(_delete_url(rows[position]), sent, follow=True))
+    assert _contents() == before
+
+
+def test_deleting_an_entry_that_is_already_gone_says_so(client):
+    _superuser(client)
+    rows = make_campaign(is_active=False)
+    old, url = _delete_form(rows[3]), _delete_url(rows[3])
+    AnniversaryEntry.objects.filter(position=3).delete()
+    assert client.post(url, old).status_code == 302
+
+
+# ── To the minute ─────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_times_are_kept_to_the_minute_the_pages_show(client):
+    """The admin's own "Now" fills in seconds. A trophy that opens at 2:30:45 would be a promise broken for most of a minute."""
+    _superuser(client)
+    make_campaign()
+    assert _post(client, 3, release_at_1='14:30:45').status_code == 302
+    assert _post(client, OPENING, invitation_ends_at_1='09:15:59').status_code == 302
+    rows = _contents()
+    opens = release(3) + HOUR / 2
+    assert rows[3]['release_at'] == opens and rows[OPENING]['invitation_ends_at'] == INVITATION_ENDS.replace(hour=9, minute=15)
+    with at(opens - SECOND):
+        assert 'Opens Mar 15, 2:30 PM ET' in _text(client.get(TROPHIES_URL)) and client.get(HUB).context['unlocked'] == 2
+    with at(opens):
+        assert client.get(HUB).context['unlocked'] == 3
+
+
+def test_a_card_that_would_end_in_the_minute_the_opening_releases_is_refused(client):
+    _superuser(client)
+    make_campaign()
+    refused = _post(client, OPENING, release_at_1='14:00:05', invitation_ends_at_0='2032-03-12', invitation_ends_at_1='14:00:50')
+    assert refused.status_code == 200 and 'would end before the opening releases' in refused.content.decode()
+
+
+def test_times_filled_in_from_the_opening_are_whole_minutes(client):
+    _superuser(client)
+    make_entry(OPENING, images=False, is_active=False, release_at=release(OPENING) + 45 * SECOND)
+    client.post(reverse(CREATE))
+    client.post(reverse(FILL))
+    assert [_contents()[n]['release_at'] for n in CHAPTERS] == [release(n) for n in CHAPTERS]
+
+
+# ── The preview, looking back ─────────────────────────────────────────────────────────────────────────────────
+
+def test_a_preview_of_the_past_opens_the_finale_when_it_really_opened(client):
+    """It was finished two days late. Standing at its planned time, a visitor saw six."""
+    make_campaign(invitation_ends_at=AFTER)
+    change(PLATINUM, body='')
+    late = release(7) + dt.timedelta(days=2)
+    with at(late):
+        change(PLATINUM, body='Written at last.')
+    with at(AFTER):
+        _superuser(client)
+        for when, unlocked, archived in ((release(7), 6, False), (HANDOVER, 6, False), (late - SECOND, 6, False), (late, 8, False),
+                                         (late + 24 * HOUR - SECOND, 8, False), (late + 24 * HOUR, 8, True)):
+            moment = f'&at={when.replace(tzinfo=None).isoformat()}'
+            page = client.get(HUB + PREVIEW + moment)
+            assert (page.context['unlocked'], _on_list(page)) == (unlocked, archived), when
+            assert client.get(chapter(7) + PREVIEW + moment).status_code == (200 if unlocked == 8 else 302)
+        assert client.get(HUB + PREVIEW).context['unlocked'] == 8
 
 
 def test_the_list_promises_the_finale_its_day_only_if_it_will_get_one(client):

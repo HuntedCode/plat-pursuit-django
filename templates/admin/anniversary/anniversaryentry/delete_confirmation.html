@@ -1,0 +1,15 @@
+{% extends "admin/delete_confirmation.html" %}
+
+{% comment %} Django's own question, plus `seen`: the entry as this page shows it, so one opened before somebody else's
+save cannot delete what they saved (anniversary/admin.py). {% endcomment %}
+{% block delete_confirm %}
+<p>Delete {{ object }}? Its words, pictures and times go with it. This cannot be undone.</p>
+<form method="post">{% csrf_token %}
+    <div>
+        <input type="hidden" name="post" value="yes">
+        <input type="hidden" name="seen" value="{{ seen }}">
+        <input type="submit" value="Yes, delete it">
+        <a href="#" class="button cancel-link">No, take me back</a>
+    </div>
+</form>
+{% endblock %}

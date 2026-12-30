@@ -7,6 +7,7 @@ from django.test import Client
 from django.urls import reverse
 
 from anniversary import campaign
+from anniversary.admin import fingerprint
 from anniversary.models import OPENING, PLATINUM, AnniversaryEntry
 from tests import concurrency
 from tests.anniversary_campaign import AFTER, change, make_campaign, release
@@ -91,7 +92,44 @@ def test_a_delete_waits_for_a_save_that_finishes_the_set():
     assert AnniversaryEntry.objects.get(position=OPENING).finale_opens_at is None
 
 
-@pytest.mark.parametrize('press', ['blank its grade', 'delete it', 'delete a selection'])
+@pytest.mark.parametrize('position,taken_down,has_opening', [
+    (OPENING, {'is_active': None}, True), (OPENING, {'invitation_title': ''}, True), (7, {'release_at_0': '2033-01-01'}, True),
+    (7, {'release_at_0': '2033-01-01'}, False),      # nothing to hold the campaign by: the entry's own row has to do
+])
+def test_of_two_presses_from_the_same_page_only_the_first_counts(position, taken_down, has_opening):
+    """Both pages were opened before either was sent. The second arrives while the first is not committed yet."""
+    rows = make_campaign()
+    if not has_opening:
+        rows[OPENING].delete()
+    first, second, user = Client(), Client(), UserFactory(is_staff=True, is_superuser=True)
+    for client in (first, second):
+        client.force_login(user)
+    url = reverse('admin:anniversary_anniversaryentry_change', args=[rows[position].pk])
+    page = _form_data(first.get(url))
+    sent = {name: value for name, value in (page | taken_down).items() if value is not None}
+    with transaction.atomic():
+        assert first.post(url, sent).status_code == 302
+        other = concurrency.start(lambda: second.post(url, page | {'prompt': 'A new question?'}).content.decode(), 'other')
+        other.wait_until_blocked()
+    assert 'this press saved nothing' in other.finish()
+    after = AnniversaryEntry.objects.get(position=position)
+    assert after.prompt == ''
+    assert not after.is_active if 'is_active' in taken_down else not after.invitation_title if position == OPENING else after.release_at > AFTER
+
+
+def test_a_deletion_waiting_behind_a_save_does_not_delete_what_was_saved():
+    client, entry = Client(), make_campaign(is_active=False)[OPENING]
+    client.force_login(UserFactory(is_staff=True, is_superuser=True))
+    url, sent = reverse('admin:anniversary_anniversaryentry_delete', args=[entry.pk]), {'post': 'yes', 'seen': fingerprint(AnniversaryEntry.objects.get(pk=entry.pk))}
+    with transaction.atomic():
+        change(OPENING, is_active=True)
+        other = concurrency.start(lambda: client.post(url, sent).status_code, 'other')
+        other.wait_until_blocked()
+    assert other.finish() == 302
+    assert AnniversaryEntry.objects.get(position=OPENING).is_active
+
+
+@pytest.mark.parametrize('press', ['blank its grade', 'delete it'])
 def test_a_grade_cannot_be_lost_while_the_campaign_is_being_switched_on(press):
     """The press is made while the switch is not committed yet. It must be judged by what is true once it is."""
     client, pk = Client(), make_campaign(is_active=False)[5].pk
@@ -99,9 +137,8 @@ def test_a_grade_cannot_be_lost_while_the_campaign_is_being_switched_on(press):
     form = _form_data(client.get(reverse('admin:anniversary_anniversaryentry_change', args=[pk])))
     url, data = {
         'blank its grade': (reverse('admin:anniversary_anniversaryentry_change', args=[pk]), form | {'trophy_grade': ''}),
-        'delete it': (reverse('admin:anniversary_anniversaryentry_delete', args=[pk]), {'post': 'yes'}),
-        'delete a selection': (reverse('admin:anniversary_anniversaryentry_changelist'),
-                               {'action': 'delete_selected', '_selected_action': [pk], 'post': 'yes'}),
+        'delete it': (reverse('admin:anniversary_anniversaryentry_delete', args=[pk]),
+                      {'post': 'yes', 'seen': fingerprint(AnniversaryEntry.objects.get(pk=pk))}),
     }[press]
     with transaction.atomic():
         change(OPENING, is_active=True)

@@ -17,6 +17,11 @@ both.
 THE FINALE'S DAY RUNS FROM WHEN IT REALLY OPENS, which is its scheduled time only if everything was ready by then. No
 visit can be relied on to notice, so each save works the moment out ahead (`settled_finale`) and keeps it on the opening's
 row. Finished early, that is the schedule, and nothing needs to happen at the time.
+
+THE PAGES CHECK A KEPT TIME BEFORE USING IT, AND SO DOES EVERY SAVE (`kept_finale`). Rows can change without it: older code
+after a rollback, a row written straight to the table. A time those rows could not have led to gives way to the schedule,
+so an unrelated save never starts the day again. The homepage card reads one row and cannot check: the next save of any
+entry puts right the time it goes by.
 """
 import logging
 from dataclasses import dataclass, field
@@ -25,7 +30,7 @@ from zoneinfo import ZoneInfo
 
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db.models.signals import post_delete, post_save, pre_delete
+from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
 from django.dispatch import receiver
 from django.forms.utils import from_current_timezone
 from django.utils import dateformat, timezone
@@ -130,9 +135,11 @@ class Campaign:
 
     @property
     def _finale_is_out(self):
-        """Every chapter finished and due, and the Platinum finished. One answer for both halves of the finale."""
+        """Every chapter finished and due, and the Platinum finished. One answer for both halves of the finale. If it opened
+        late, not before it did: only a preview can stand at a time like that."""
         platinum = self.entries.get(PLATINUM)
-        return bool(platinum and not platinum.missing() and all(self._is_due(self.entries.get(n)) for n in CHAPTERS))
+        return bool(platinum and not platinum.missing() and all(self._is_due(self.entries.get(n)) for n in CHAPTERS)
+                    and self._finale_opens <= self.now)
 
     def _release_time(self, position):
         entry = self.entries.get(position)
@@ -151,28 +158,59 @@ class Campaign:
         return all(n in self.entries and not self.entries[n].missing() for n in (OPENING, *TROPHIES))
 
     @property
+    def _is_ready(self):
+        return bool(self.opening and self.opening.is_active and self._is_finished)
+
+    def _had_its_day(self, kept):
+        """Has the day that began at `kept` been and gone, with the last two out? A row that holds them back now, and was
+        last saved before that day ended, was holding them back then: the day was cut short, or never began."""
+        ends = handover(kept)
+        return timezone.now() >= ends and not any(
+            row.updated_at < ends and (row.missing() or (row.release_at and row.release_at > kept)
+                                       or (row.position == OPENING and not row.is_active))
+            for row in self.entries.values())
+
+    @property
+    def kept_finale(self):
+        """The time on the opening's row, if these rows could have led to it, whatever moment is being previewed.
+
+        | The last two are                 | The time that fits                                                     |
+        |----------------------------------|------------------------------------------------------------------------|
+        | past their day in front          | the one kept                                                           |
+        | held back by anything unfinished | None                                                                   |
+        | ready                            | the schedule, or a later time that has passed: they opened late        |
+        """
+        kept, due = self.opening and self.opening.finale_opens_at, self._scheduled(PLATINUM)
+        if kept and self._had_its_day(kept):
+            return kept
+        if not self._is_ready:
+            return None
+        return kept if kept and due <= kept <= timezone.now() else due
+
+    @property
     def _finale_opens(self):
-        """When the last two really open or opened. The schedule stands in while the site has not kept a time: before
-        the campaign is on, or while something is unfinished."""
-        return (self.opening and self.opening.finale_opens_at) or self._scheduled(PLATINUM)
+        """When the last two really open or opened. The schedule stands in while there is no such time: before the
+        campaign is on, or while something is unfinished."""
+        return self.kept_finale or self._scheduled(PLATINUM)
 
     def settled_finale(self):
-        """What `finale_opens_at` should be, given these rows and the time now. Called on every save, and only there.
+        """What `finale_opens_at` becomes, given these rows, just written, and the time now. Called on every save, and only
+        there, once the time kept is known to fit the rows as they were before it (`_check_finale`).
 
         | The last two are                 | It becomes                                                             |
         |----------------------------------|------------------------------------------------------------------------|
         | past their day in front          | what it was, whatever happens later: the day has been had               |
         | held back by anything unfinished | None, so a return gets a fresh day                                      |
-        | open                             | what it was: an unrelated edit moves nothing                            |
+        | open                             | what it was, or the schedule if that was just moved to a later moment   |
         | ready                            | their scheduled time, or now if that has passed                         |
         """
         kept, due = self.opening.finale_opens_at, self._scheduled(PLATINUM)
         if kept and self.now >= handover(kept):
             return kept
-        if not self.opening.is_active or not self._is_finished:
+        if not self._is_ready:
             return None
         if kept and kept <= self.now and due <= self.now:
-            return kept
+            return max(kept, due)
         return max(due, self.now)
 
     def _slot(self, position):
@@ -248,7 +286,7 @@ class Campaign:
         """What stands between this content and a clean run, as sentences for the admin and the preview bar."""
         found = []
         now, kept, due = timezone.now(), self.opening and self.opening.finale_opens_at, self._scheduled(PLATINUM)
-        had_day = bool(kept and handover(kept) <= now)
+        had_day = bool(kept and self._had_its_day(kept))
         opening = 'open together' if had_day else 'open together, and get their full day in front,'
         for position, label in AnniversaryEntry.POSITIONS:
             entry = self.entries.get(position)
@@ -278,10 +316,22 @@ class Campaign:
         return found
 
 
-@receiver(pre_delete, sender=AnniversaryEntry)
-def _take_turns(**kwargs):
-    """Before anything is deleted, what `save()` does before anything is written."""
+def _keep_finale(at, opening, instance):
+    if opening and at != opening.finale_opens_at:
+        AnniversaryEntry.objects.filter(position=OPENING).update(finale_opens_at=at)
+    if instance.position == OPENING:      # this copy may have been read before another save moved it
+        instance.finale_opens_at = at
+
+
+@receiver([pre_save, pre_delete], sender=AnniversaryEntry)
+def _check_finale(instance, raw=False, **kwargs):
+    """Hold the campaign, so changes take turns, and put right a time that does not fit the rows as they stand. Only
+    then can what this change does to it be told apart from what happened before."""
+    if raw:
+        return
     hold_campaign()
+    campaign = Campaign.load()
+    _keep_finale(campaign.kept_finale, campaign.opening, instance)
 
 
 @receiver([post_save, post_delete], sender=AnniversaryEntry)
@@ -291,13 +341,8 @@ def _settle_finale(instance, raw=False, **kwargs):
     if raw:
         return
     campaign = Campaign.load()
-    if not campaign.opening:
-        return
-    at = campaign.settled_finale()
-    if at != campaign.opening.finale_opens_at:
-        AnniversaryEntry.objects.filter(position=OPENING).update(finale_opens_at=at)
-    if instance.position == OPENING:
-        instance.finale_opens_at = at
+    if campaign.opening:
+        _keep_finale(campaign.settled_finale(), campaign.opening, instance)
 
 
 def previewing_campaign(request):
