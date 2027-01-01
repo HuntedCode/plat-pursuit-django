@@ -729,6 +729,7 @@ def test_trophy_art_is_a_rounded_square_of_the_right_size(site, campaign, open_p
         assert [Image.open(p).mode for p in paths] == ['RGB', 'RGBA']
     site.now = release(3)
     page = open_page(HUB + '2/', width=width)
+    _settled(page)      # on a phone the tiles slide in with the story, and a size read on the way is rounded
     found = page.evaluate("""() => [...document.querySelectorAll('.anv-tile .anv-art')].filter(e => e.offsetParent).map(e => { const s = getComputedStyle(e), b = e.getBoundingClientRect(),
         i = e.querySelector('img')?.getBoundingClientRect(); return [b.width, b.height, parseFloat(s.borderTopLeftRadius), s.overflow, i ? i.width : null]; })""")
     assert len(found) == 8
