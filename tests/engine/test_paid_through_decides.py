@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 import requests
 import stripe
+from dateutil.relativedelta import relativedelta
 from django.contrib.messages import get_messages
 from django.core import mail
 from django.db import IntegrityError, transaction
@@ -140,15 +141,43 @@ def test_nobody_loses_access_before_the_date_they_were_shown(ended_by):
     assert not MembershipEnding.objects.exists() and told(member.user) == []
 
 
-@pytest.mark.parametrize('days, kept', [(1, False), (3, True)])
-def test_the_provider_can_end_it_up_to_two_days_before_the_date_shown(paypal, days, kept):
-    """Our date and PayPal's can differ by that much, and then PayPal's word counts."""
-    paypal.start('evt-0')
-    CustomUser.objects.filter(pk=paypal.user.pk).update(paypal_cancel_at=timezone.now() + timedelta(days=days))
-    paypal.paid = timezone.now() - timedelta(days=30)       # so the paid time is over now, or tomorrow
-    paypal.status = 'expired'
-    assert paypal.send('BILLING.SUBSCRIPTION.EXPIRED', 'evt-1') == 200
-    assert (paypal.membership()[0] == 'backer') is kept
+def expires_with_a_later_date_shown(paypal, now, paid_time_left, shown_in):
+    """PayPal says "expired" at `now`, while the member was shown a date `shown_in` away. Whether they keep access."""
+    with patch('django.utils.timezone.now', lambda: now):
+        paypal.start('evt-0')
+        CustomUser.objects.filter(pk=paypal.user.pk).update(paypal_cancel_at=now + shown_in)
+        # One calendar month back, as the rule counts. Thirty days back is the same day only after a 30-day month.
+        paypal.paid = now + paid_time_left - relativedelta(months=1)
+        paypal.status = 'expired'
+        status = paypal.send('BILLING.SUBSCRIPTION.EXPIRED', 'evt-1')
+        if status != 200:
+            pytest.fail(f'the event was not handled: {status}')     # never an expected failure
+        return paypal.membership()[0] == 'backer'
+
+
+#: The month that was paid for has 30, 31 and 28 days. All are days that the month before has too.
+AFTER_EACH_LENGTH_OF_MONTH = [datetime(2026, 12, 30, 23, 50, tzinfo=dt_timezone.utc),
+                              datetime(2027, 1, 1, 3, 21, tzinfo=dt_timezone.utc),
+                              datetime(2027, 3, 15, 12, tzinfo=dt_timezone.utc)]
+
+
+@pytest.mark.parametrize('now', AFTER_EACH_LENGTH_OF_MONTH, ids=lambda now: f'{now:%Y-%m-%d}')
+@pytest.mark.parametrize('shown_in, kept', [
+    (timedelta(days=1), False), (timedelta(days=2), False),
+    (timedelta(days=2, minutes=1), True), (timedelta(days=3), True),
+], ids=['1-day', '2-days', 'just-over-2-days', '3-days'])
+def test_the_provider_can_end_it_up_to_two_days_before_the_date_shown(paypal, now, shown_in, kept):
+    """Our date and PayPal's can differ by that much, and then PayPal's word counts. The paid time is over now."""
+    assert expires_with_a_later_date_shown(paypal, now, timedelta(0), shown_in) is kept
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'Known difference from docs/architecture/payment-webhooks.md: with paid time left, "expired" can end access more '
+    'than two days before the date shown. The correction is a change of its own, and takes this mark away.'))
+def test_expired_with_paid_time_left_also_stops_at_two_days_before_the_date_shown(paypal):
+    """A day of paid time left, and a date shown in three days. The two days count from now, not from the paid time."""
+    now = datetime(2027, 1, 1, 12, tzinfo=dt_timezone.utc)
+    assert expires_with_a_later_date_shown(paypal, now, timedelta(days=1), timedelta(days=3)) is True
 
 
 def test_the_end_date_goes_with_the_membership(ended_by):
