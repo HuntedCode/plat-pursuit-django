@@ -141,18 +141,32 @@ def test_nobody_loses_access_before_the_date_they_were_shown(ended_by):
     assert not MembershipEnding.objects.exists() and told(member.user) == []
 
 
+class EndedTooEarly(Exception):
+    """An ending that is right in every way but one: it came too long before the date the member was shown."""
+
+
 def expires_with_a_later_date_shown(paypal, now, paid_time_left, shown_in):
-    """PayPal says "expired" at `now`, while the member was shown a date `shown_in` away. Whether they keep access."""
+    """PayPal says "expired" at `now`, while the member was shown a date `shown_in` away. Whether they keep access.
+
+    Anything but a membership that goes on untouched, or one that this event properly ended, fails here."""
+    member = ('backer', 'paypal', True)
     with patch('django.utils.timezone.now', lambda: now):
-        paypal.start('evt-0')
+        assert paypal.start('evt-0') == 200 and paypal.membership() == member, 'there is a membership to end'
         CustomUser.objects.filter(pk=paypal.user.pk).update(paypal_cancel_at=now + shown_in)
         # One calendar month back, as the rule counts. Thirty days back is the same day only after a 30-day month.
         paypal.paid = now + paid_time_left - relativedelta(months=1)
         paypal.status = 'expired'
-        status = paypal.send('BILLING.SUBSCRIPTION.EXPIRED', 'evt-1')
-        if status != 200:
-            pytest.fail(f'the event was not handled: {status}')     # never an expected failure
-        return paypal.membership()[0] == 'backer'
+        assert paypal.send('BILLING.SUBSCRIPTION.EXPIRED', 'evt-1') == 200
+        after = paypal.membership()
+    assert PaymentEvent.objects.get(event_id='evt-1').completed_at, 'the event was settled, not put off'
+    endings = list(MembershipEnding.objects.values_list(
+        'user', 'provider', 'subscription_id', 'event_type', 'paid_through'))
+    if after == member:
+        assert date_shown(paypal.user) == now + shown_in and endings == []
+        return True
+    assert after == (None, None, False)
+    assert endings == [(paypal.user.pk, 'paypal', 'I-A', 'BILLING.SUBSCRIPTION.EXPIRED', now + paid_time_left)]
+    return False
 
 
 #: The month that was paid for has 30, 31 and 28 days. All are days that the month before has too.
@@ -171,13 +185,14 @@ def test_the_provider_can_end_it_up_to_two_days_before_the_date_shown(paypal, no
     assert expires_with_a_later_date_shown(paypal, now, timedelta(0), shown_in) is kept
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+@pytest.mark.xfail(strict=True, raises=EndedTooEarly, reason=(
     'Known difference from docs/architecture/payment-webhooks.md: with paid time left, "expired" can end access more '
     'than two days before the date shown. The correction is a change of its own, and takes this mark away.'))
 def test_expired_with_paid_time_left_also_stops_at_two_days_before_the_date_shown(paypal):
     """A day of paid time left, and a date shown in three days. The two days count from now, not from the paid time."""
     now = datetime(2027, 1, 1, 12, tzinfo=dt_timezone.utc)
-    assert expires_with_a_later_date_shown(paypal, now, timedelta(days=1), timedelta(days=3)) is True
+    if not expires_with_a_later_date_shown(paypal, now, timedelta(days=1), timedelta(days=3)):
+        raise EndedTooEarly     # the one failure that is expected: any other is an AssertionError, and is reported
 
 
 def test_the_end_date_goes_with_the_membership(ended_by):

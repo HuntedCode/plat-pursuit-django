@@ -64,6 +64,7 @@ def _page(client, profile):
     datetime(2027, 1, 1, 3, 21, tzinfo=pytz.UTC),       # still December, and last year, in New York
     datetime(2027, 1, 1, 5, 0, tzinfo=pytz.UTC),        # midnight there
     datetime(2027, 7, 1, 3, 59, tzinfo=pytz.UTC),       # still June there, in summer time
+    datetime(2027, 7, 1, 4, 0, tzinfo=pytz.UTC),        # midnight there, in summer time
     datetime(2027, 7, 15, 12, 0, tzinfo=pytz.UTC),
 ], ids=lambda now: f'{now:%Y-%m-%dT%H%M}')
 def test_there_is_exactly_one_timezone_control_and_it_is_the_header(client, monkeypatch, now):
