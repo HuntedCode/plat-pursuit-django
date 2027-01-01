@@ -46,8 +46,9 @@ def _utc(y, m, d, h=12):
     return pytz.UTC.localize(datetime(y, m, d, h))
 
 
-def _prev_month():
-    now = timezone.now()
+def _prev_month(tz='UTC'):
+    """The month before the one it is now in `tz`. For a hunter, that has to be their own zone."""
+    now = timezone.now().astimezone(pytz.timezone(tz))
     return (now.year - 1, 12) if now.month == 1 else (now.year, now.month - 1)
 
 
@@ -59,12 +60,20 @@ def _page(client, profile):
 # ── Where the control lives ───────────────────────────────────────────────────
 
 
-def test_there_is_exactly_one_timezone_control_and_it_is_the_header(client):
+@pytest.mark.parametrize('now', [
+    datetime(2027, 1, 1, 3, 21, tzinfo=pytz.UTC),       # still December, and last year, in New York
+    datetime(2027, 1, 1, 5, 0, tzinfo=pytz.UTC),        # midnight there
+    datetime(2027, 7, 1, 3, 59, tzinfo=pytz.UTC),       # still June there, in summer time
+    datetime(2027, 7, 1, 4, 0, tzinfo=pytz.UTC),        # midnight there, in summer time
+    datetime(2027, 7, 15, 12, 0, tzinfo=pytz.UTC),
+], ids=lambda now: f'{now:%Y-%m-%dT%H%M}')
+def test_there_is_exactly_one_timezone_control_and_it_is_the_header(client, monkeypatch, now):
     """There were two: a header button opening the prompt, and a utility row with its own `<select>` at
     the foot of the archive. One setting with two controls on one page is a page that cannot say which is
     the real one, and both had to be kept in step."""
+    monkeypatch.setattr('django.utils.timezone.now', lambda: now)
     profile = _hunter(tz='America/New_York')
-    year, month = _prev_month()
+    year, month = _prev_month('America/New_York')
     _trophy_at(profile, _utc(year, month, 15))
 
     body = _page(client, profile)

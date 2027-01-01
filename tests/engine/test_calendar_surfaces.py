@@ -435,18 +435,33 @@ def test_every_crest_is_reachable_before_the_script_narrows_the_row():
     assert sum(1 for c in crests if 'aria-selected="true"' in c) == 1
 
 
+def _squares(body):
+    """Each square's classes, in the order of the year. Without the mark of today, which falls on a different square
+    every day (`test_todays_square_is_marked_on_the_grid` has that one).
+
+    MATCHED ON THE CLASS, NOT ON `<div`. A square that holds a platinum renders as a `<button>`, so an
+    element-anchored pattern leaves out exactly the squares these tests are about, and moves every later one up."""
+    squares = re.findall(r'class="(pp-cal__day[^"]*)"', body)
+    assert len(squares) == 365
+    return [classes.replace(' pp-cal__day--today', '') for classes in squares]
+
+
+@pytest.fixture(params=[(1, 1), (1, 2), (1, 3), (7, 15)], ids=lambda today: '%d-%d' % today)
+def any_day(request, monkeypatch):
+    """Today is one of the squares the test reads, the one after them, or far away."""
+    now = dt.datetime(2027, *request.param, 12, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr('django.utils.timezone.now', lambda: now)
+
+
+@pytest.mark.usefixtures('any_day')
 def test_a_filled_day_carries_a_modifier_and_an_empty_one_does_not():
     """A CLASS, NOT ATTRIBUTES. A filled day used to carry up to three of
     `data-all`/`data-clean`/`data-contracts` so `:has()` could decide which painted."""
     run = _run(CHALLENGE_TYPE_CALENDAR)
     _fill(run, 1, 2)
     body = _body(run)
-    # MATCHED ON THE CLASS, NOT ON `<div`. A square that holds a platinum renders as a `<button>` now,
-    # so an element-anchored pattern silently stopped counting exactly the squares this test is about --
-    # it read 364 of 365 and the missing one was the filled day.
-    days = re.findall(r'class="(pp-cal__day[^"]*)"', body)
+    days = _squares(body)
 
-    assert len(days) == 365
     assert days[0] == 'pp-cal__day', 'January 1 is unfilled, so it is not a control'
     assert days[1] == 'pp-cal__day pp-cal__day--open pp-cal__day--on'
     assert 'data-all' not in body and 'data-clean' not in body
@@ -542,15 +557,15 @@ def test_the_day_sheet_is_one_shell_for_the_whole_board():
     assert 'cal-day-modal' not in _body(_run(CHALLENGE_TYPE_AZ))
 
 
+@pytest.mark.usefixtures('any_day')
 def test_a_shovelware_platinum_draws_no_square():
     """THE ONE LENS, stated on the rendered page: a platinum on a flagged game counts toward the
     comparison figure and draws nothing."""
     run = _run(CHALLENGE_TYPE_CALENDAR)
     CalendarDay.objects.filter(challenge=run, month=1, day=2).update(in_all=True, in_clean=False)
-    body = _body(run)
 
-    days = re.findall(r'<div class="(pp-cal__day[^"]*)"', body)
-    assert days[1] == 'pp-cal__day', 'a shovelware platinum must not tint a square'
+    # It can be opened, to say why it is still empty. Filled would add `--on`.
+    assert _squares(_body(run))[1] == 'pp-cal__day pp-cal__day--open', 'a shovelware platinum must not tint a square'
     assert Client().get(_url(run)).context['calendar_totals'] == {
         'done': 0, 'all': 1, 'struck': 0, 'open': 365}
 
