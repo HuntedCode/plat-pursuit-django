@@ -104,6 +104,10 @@ The home shells deliberately reuse existing pieces instead of building parallel 
 - **`/dashboard/` is a permanent redirect**: anything linking to `/dashboard/` will 301 to `/`. This is enforced by `RedirectView.as_view(pattern_name='home', permanent=True)` in `urls.py`. Update internal links to use `{% url 'home' %}` instead of `{% url 'dashboard' %}` going forward.
 - **The site heartbeat partial silently hides if its cache is empty**: if the `refresh_homepage_hourly` cron is broken for more than two hours (the partial falls back one hour), the entire community-pulse section disappears from every pre-synced state. Check the cron and the `site_heartbeat_*` cache keys if it goes missing.
 
+## The anniversary card
+
+While a campaign is running, `anniversary_invitation` puts one card on all four states: below the hero on the landing, below the claim prompt on the synced Home. It never raises and is `None` outside its window. It costs every homepage one small query, on purpose: a cached card can come back after it was taken down. `/?preview=anniversary` shows it to superusers. Every team preview of the homepage (`?preview=` anything) is sent `private, no-store`. See [anniversary.md](anniversary.md).
+
 ## Related Docs
 
 - [Onboarding](onboarding.md): the syncing hero, the enter moment, and the Career first-visit explainer.

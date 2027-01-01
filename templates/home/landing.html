@@ -125,6 +125,9 @@ Keyed on home_state, not is_authenticated, so ?preview=landing previews the true
     </section>
     {% endif %}
 
+    {# The anniversary card, below every hero so it never stands between a visitor and the search, link or sync. #}
+    {% if anniversary_invitation %}<div class="container mx-auto px-4 pt-4">{% include 'anniversary/_invitation.html' with invitation=anniversary_invitation %}</div>{% endif %}
+
     {# ── 2. The heartbeat: live proof, cron-cached ── #}
     {% if site_heartbeat %}
     <section class="land-pulse pp-arrive">

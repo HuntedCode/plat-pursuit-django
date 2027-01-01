@@ -382,6 +382,14 @@ stored `None` from a miss and would re-query on every render.
 
 **Files**: `plat_pursuit/context_processors.py`, `trophies/services/career_attention.py`
 
+### Anniversary
+
+See [anniversary.md](../features/anniversary.md).
+
+| Key Pattern | TTL | Purpose |
+|-------------|-----|---------|
+| `anniversary:overdue:{position}` | 1h | Limits the "due but unfinished" error to one an hour |
+
 ### Fundraiser
 
 | Key Pattern | TTL | Purpose |

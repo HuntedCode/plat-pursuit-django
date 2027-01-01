@@ -259,6 +259,7 @@ INSTALLED_APPS = [
     'notifications.apps.NotificationsConfig',
     'fundraiser.apps.FundraiserConfig',
     'art_reveal.apps.ArtRevealConfig',
+    'anniversary.apps.AnniversaryConfig',
     'milestones.apps.MilestonesConfig',
     'django_htmx',
 ]
@@ -673,7 +674,7 @@ LOGGING = {
         **{
             name: {"level": "INFO"}
             for name in (
-                "api", "art_reveal", "challenges", "core", "deferred_notifications",
+                "anniversary", "api", "art_reveal", "challenges", "core", "deferred_notifications",
                 "fundraiser", "milestones", "notifications", "plat_pursuit", "psn_api",
                 "trophies", "users",
             )

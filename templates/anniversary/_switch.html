@@ -1,0 +1,7 @@
+{% comment %} Journey or Trophy List. Both sides carry the selected chapter. {% endcomment %}
+{% with journey=entry.get_absolute_url|add:suffix %}
+<nav class="pp-switch anv-switch" aria-label="Anniversary views">
+    <a class="pp-switch__chip{% if not on_list %} is-active{% endif %}" href="{{ journey }}" hx-get="{{ journey }}"{% if not on_list %} aria-current="page" hx-push-url="false"{% endif %}>Journey</a>
+    <a class="pp-switch__chip{% if on_list %} is-active{% endif %}" href="{{ trophies_url }}" hx-get="{{ trophies_url }}"{% if on_list %} aria-current="page" hx-push-url="false"{% endif %}>Trophy List</a>
+</nav>
+{% endwith %}

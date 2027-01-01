@@ -1,0 +1,77 @@
+{% comment %} The Trophy List: the whole set in one place, drawn like one of the site's trophy lists. It is not one: there is
+no game behind it and nobody earned anything, so it says "unlocked together" and never "earned". {% endcomment %}
+<section class="anv-surface">
+<header class="anv-list-head">
+    <div class="anv-cover">
+        {% if opening.cover_small %}
+        <img src="{{ opening.cover_small.url }}" srcset="{{ opening.cover_small.url }} 300w, {{ opening.cover_image.url }} 600w" sizes="(min-width: 1024px) 228px, (min-width: 768px) 176px, 104px" alt="{{ opening.cover_alt }}" width="600" height="800">
+        {% else %}
+        <img src="{{ opening.environment_small.url }}" alt="{{ opening.environment_alt }}" width="800" height="450" style="object-position: {{ opening.focal_x }}% {{ opening.focal_y }}%;">
+        {% endif %}
+    </div>
+
+    <div class="min-w-0">
+        <p class="anv-kicker">Platinum Pursuit<span aria-hidden="true"> / </span>Anniversary{% if is_archive %} archive{% endif %}</p>
+        <h1 class="anv-title" tabindex="-1" data-anniversary-heading>{{ collection }}</h1>
+        <p class="anv-list-head__intro">{{ intro }}</p>
+    </div>
+    {% include 'anniversary/_switch.html' %}
+
+    <div class="anv-progress">
+        <p class="anv-progress__line"><span><b>{{ unlocked }} of {{ total }}</b> unlocked together</span><span class="pp-tally">{{ progress|floatformat }}%</span></p>
+        <div aria-hidden="true">{% include 'components/horizon.html' with progress=progress height='8px' %}</div>
+        {% if grade_totals %}
+        <p class="anv-progress__set" id="anniversary-set">The full set</p>
+        <ul class="anv-grades" role="list" aria-labelledby="anniversary-set">
+            {% for grade, label, count in grade_totals %}
+            <li data-grade="{{ grade }}">{% include 'partials/icons/trophy_cup.html' with color='var(--anv-c)' size='anv-grade__cup' %}<span><b class="pp-tally">{{ count }}</b> {{ label }}</span></li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+    </div>
+
+    {% with address=latest.get_absolute_url|add:suffix %}
+    <a class="anv-latest" href="{{ address }}" hx-get="{{ address }}">
+        <img src="{{ latest.environment_small.url }}" alt="" width="800" height="450">
+        <span class="anv-latest__words"><small>{% if is_archive %}Revisit the finale{% elif latest.position %}Latest chapter{% else %}Start here{% endif %}</small><span>{{ latest.heading }} <span aria-hidden="true">&rarr;</span></span></span>
+    </a>
+    {% endwith %}
+</header>
+
+    <div class="anv-list">
+        <div class="anv-head">
+            <h2 id="anniversary-trophies">Community trophies</h2>
+            {% with address=opening.get_absolute_url|add:suffix %}
+            <a class="anv-link" href="{{ address }}" hx-get="{{ address }}"><span class="max-md:sr-only">Introduction:&nbsp;</span>{{ opening.heading }}</a>
+            {% endwith %}
+        </div>
+        <ul class="anv-rows" role="list" aria-labelledby="anniversary-trophies">
+            {% for slot in slots %}
+            <li>
+                {% if slot.entry %}
+                {% with address=slot.entry.get_absolute_url|add:suffix %}
+                <a class="anv-row" data-grade="{{ slot.entry.grade }}" href="{{ address }}" hx-get="{{ address }}"{% if slot.entry == entry %} aria-current="true"{% endif %}>
+                    <span class="anv-art"><img src="{{ slot.entry.trophy_small.url }}" alt="" width="192" height="192" loading="lazy"></span>
+                    <span class="anv-row__words">
+                        <span class="anv-row__top"><span class="anv-row__name">{{ slot.entry.trophy_name }}</span> {% include 'anniversary/_grade.html' with label=slot.entry.grade_label %}</span>
+                        <span class="anv-row__desc">{{ slot.entry.trophy_description }}</span>
+                    </span>
+                    <span class="anv-row__when"><b>Unlocked together</b> <span>{{ slot.date }}</span></span>
+                    <span class="anv-row__go" aria-hidden="true">&rarr;</span>
+                </a>
+                {% endwith %}
+                {% else %}
+                <div class="anv-row anv-row--locked" data-grade="{{ slot.grade }}">
+                    <span class="anv-art anv-art--locked">{% include 'anniversary/_lock.html' %}</span>
+                    <span class="anv-row__words">
+                        <span class="anv-row__top"><span class="anv-row__name">{% if slot.position == total %}Hidden Platinum{% else %}Hidden trophy{% endif %}</span>{% if slot.grade %} {% include 'anniversary/_grade.html' with label=slot.grade_label %}{% endif %}</span>
+                        <span class="anv-row__desc">{% if slot.position == total %}Unlocks with the seventh trophy{% else %}Chapter {{ slot.position }}{% endif %}</span>
+                    </span>
+                    <span class="anv-row__when">{% if slot.at %}Opens <span>{{ slot.day }}, {{ slot.time }}</span>{% else %}Coming soon{% endif %}</span>
+                </div>
+                {% endif %}
+            </li>
+            {% endfor %}
+        </ul>
+    </div>
+</section>

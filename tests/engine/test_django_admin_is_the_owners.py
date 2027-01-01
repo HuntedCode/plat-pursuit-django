@@ -287,7 +287,12 @@ def test_nothing_else_on_the_site_links_to_django_admin():
     import re
 
     root = pathlib.Path(__file__).resolve().parents[2]
-    allowed = {'templates/staff/admin_hub.html'}
+    allowed = {
+        'templates/staff/admin_hub.html',
+        # Pages of Django admin itself, behind its own superuser gate, so they advertise nothing.
+        'templates/admin/anniversary/anniversaryentry/change_list.html',
+        'templates/admin/anniversary/anniversaryentry/proof.html',
+    }
     patterns = [re.compile(p) for p in (
         r'href=["\']/admin/',
         r'{%\s*url\s+["\']admin:',

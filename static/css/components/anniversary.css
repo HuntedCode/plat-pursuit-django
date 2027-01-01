@@ -1,0 +1,256 @@
+/* ============================================================================
+ * ANNIVERSARY -- the Journey and the Trophy List at /anniversary/2027/, and the homepage card.
+ *
+ * ONE SURFACE PER VIEW, one soft light behind it, and rules rather than boxes between its parts, so the picture is the
+ * only loud thing on the page. The one block set apart inside it is the Platinum's.
+ *
+ * THREE SIGNALS THAT NEVER SHARE A LOOK. Grade is a small cup and a word, in the trophy's metal (`--anv-c`). Selected is
+ * a cyan ring or bar. Keyboard focus is a white outline standing off what it surrounds.
+ *
+ * NOTHING HERE LOOKS EARNED. The site's real trophy lists mark what a hunter has earned with a green edge; these rows
+ * have no such mark, because these trophies belong to everyone.
+ * ========================================================================== */
+.anv { --anv-c: var(--pp-primary); }
+/* The site scrolls smoothly for everyone. Here the skip link and each selection scroll, so those who asked for less get none. */
+@media (prefers-reduced-motion: reduce) { html:has(.anv) { scroll-behavior: auto; } }
+.anv [data-grade="bronze"] { --anv-c: var(--pp-metal-bronze); }
+.anv [data-grade="silver"] { --anv-c: var(--pp-metal-silver); }
+.anv [data-grade="gold"] { --anv-c: var(--pp-metal-gold); }
+.anv [data-grade="platinum"] { --anv-c: var(--pp-metal-platinum); }
+
+/* Edge to edge on a phone (it takes back `main`'s padding), a rounded sheet from 640px, where `main` stops filling the screen. */
+.anv-surface { margin: 0 -1rem 12px; padding: 12px 16px 24px; overflow: clip;
+    background: radial-gradient(ellipse 80% 640px at 50% 300px, oklch(0.31 0.045 232), transparent), var(--pp-bg-0); }
+@media (min-width: 640px) { .anv-surface { margin-inline: 0; border-radius: var(--pp-radius-lg); box-shadow: inset 0 0 0 1px var(--pp-divider); } }
+@media (min-width: 768px) { .anv-surface { padding: 14px 16px 32px; } }
+@media (min-width: 1024px) { .anv-surface { padding-inline: 20px; } }
+
+/* ---- Shared words ---- */
+.anv-kicker { font-size: 12px; font-weight: 700; letter-spacing: 0.1em; line-height: 1.45; text-transform: uppercase; color: var(--pp-text-dim); }
+.anv-title { font-family: var(--pp-font-display); font-weight: 800; line-height: 1.08; letter-spacing: -0.02em; text-wrap: balance; color: var(--pp-text); overflow-wrap: break-word; scroll-margin: 128px; }
+.anv-title:focus, .anv-timeline:focus { outline: none; }
+.anv-link { display: inline-flex; align-items: center; min-height: 44px; font-size: 14px; font-weight: 600; color: var(--pp-primary); }
+.anv-link:hover { text-decoration: underline; text-underline-offset: 4px; }
+.anv a:focus-visible, .anv-title:focus-visible, .anv-light :focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+.anv-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 20px; font-size: 14px; color: var(--pp-text-dim); }
+.anv-head b, .anv-progress b, .anv-grades b { color: var(--pp-text); }
+.anv-grade { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600; line-height: 1.3; white-space: nowrap; color: var(--anv-c); }
+.anv-grade__cup { width: 13px; height: 13px; }
+.anv-lock { width: 22px; height: 22px; }
+.anv .htmx-request { opacity: 0.6; }
+.anv-body { font-size: 17px; line-height: 1.7; color: color-mix(in oklab, var(--pp-text) 92%, transparent); overflow-wrap: break-word; }
+.anv-body p + p { margin-top: 1em; }
+
+/* Trophy art: a softly rounded square. A full picture covers the ground; an object on transparency stands on it. */
+.anv-art { flex: none; display: block; width: 56px; height: 56px; overflow: hidden; border-radius: 7px; background: var(--pp-bg-1); }
+.anv-art img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.anv-art--locked { display: grid; place-items: center; color: var(--pp-text-mute); background: transparent; border: 1px dashed color-mix(in oklab, var(--pp-text-mute) 60%, transparent); }
+
+/* Full width on a phone, two equal halves. */
+.anv-switch { display: flex; flex-wrap: nowrap; }
+.anv-switch .pp-switch__chip { flex: 1 1 0; justify-content: center; min-height: 44px; font-size: 14px; white-space: nowrap; }
+@media (min-width: 768px) { .anv-switch { flex: none; } .anv-switch .pp-switch__chip { flex: none; } }
+
+/* ---- The Journey: the heading is centred over the picture, with the switch beside it once there is room. ---- */
+.anv-mast { display: grid; justify-items: center; gap: 10px; padding-bottom: 14px; text-align: center; }
+.anv-mast__words { min-width: 0; max-width: 100%; }
+.anv-mast .anv-title { margin-top: 4px; font-size: clamp(1.7rem, 4.2vw, 3rem); }
+.anv-mast__jump { grid-row: 3; margin-block: -10px -8px; }
+.anv-mast > .anv-switch { order: -1; width: 100%; }
+@media (min-width: 768px) { .anv-mast > .anv-switch { width: auto; justify-self: end; } }
+@media (min-width: 1024px) {
+    .anv-mast { grid-template-columns: minmax(230px, 1fr) minmax(0, auto) minmax(230px, 1fr); align-items: center; gap: 0 20px; padding-block: 10px 22px; }
+    .anv-mast__words { grid-area: 1 / 2; }
+    .anv-mast > .anv-switch { grid-area: 1 / 3; order: 0; align-self: start; }
+    .anv-mast__jump { grid-area: 1 / 1; justify-self: start; align-self: start; margin-block: 4px; }
+}
+
+/* THE PICTURE IS NEVER CROPPED. It is as wide as the surface unless that would make it taller than what the screen has left
+   under the site's bar and the heading; then its width gives way, and its shape does not. The floor keeps a very short
+   window from shrinking it to a stamp. The allowances have room for a heading of two lines. */
+.anv-scene__frame { --anv-tallest: max(280px, 100svh - 156px); position: relative; display: block; width: min(100%, var(--anv-tallest) * 16 / 9); margin-inline: auto; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 6px; background: var(--pp-bg-1); box-shadow: 0 14px 60px rgb(0 0 0 / 0.35); }
+@media (min-width: 1024px) { .anv-scene__frame { --anv-tallest: max(440px, 100svh - 240px); } }
+/* A short laptop: the heading gives up its size and its air before the picture gives up any of its own. */
+@media (min-width: 1024px) and (max-height: 720px) {
+    .anv-surface { padding-top: 10px; }
+    .anv-mast { padding-block: 0 10px; }
+    .anv-mast .anv-title { margin-top: 1px; font-size: 2rem; }
+    .anv-scene__frame { --anv-tallest: max(440px, 100svh - 180px); }
+}
+.anv-scene__frame img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.anv-scene__cue { position: absolute; right: 12px; bottom: 12px; display: inline-flex; align-items: center; gap: 7px; padding: 8px 13px; border-radius: 999px; font-size: 13px; font-weight: 600; color: #fff; background: rgb(5 8 12 / 0.8); border: 1px solid rgb(255 255 255 / 0.3); }
+.anv-scene__cue svg { width: 15px; height: 15px; }
+@media (max-width: 767px) { .anv-plat__go { display: none; } .anv-scene__cue { right: 6px; bottom: 6px; padding: 7px; } }   /* the mark alone: the words would cover a tenth of the picture */
+.anv-scene__frame:hover .anv-scene__cue { border-color: rgb(255 255 255 / 0.7); }
+/* A picture that failed leaves its description, centred in the frame (anniversary.js). */
+.anv-missing { position: absolute; inset: 0; display: grid; place-content: center; padding: 24px; text-align: center; font-size: 14px; color: var(--pp-text-dim); }
+
+/* The opening's welcome. Its first paragraph is the greeting. */
+.anv-welcome { max-width: 62ch; margin: 22px auto 14px; }
+.anv-welcome p:first-child { font-size: 18px; color: var(--pp-text); }
+@media (min-width: 1024px) { .anv-welcome { margin-block: 32px 24px; } .anv-welcome p:first-child { font-size: 20px; } }
+
+.anv-timeline { max-width: 1040px; margin: 12px auto 0; }
+/* Two rows of four on a phone, so a whole name fits; one line of eight from tablet up. */
+.anv-rail { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px 0; margin: 6px 0 0; padding: 0; list-style: none; }
+@media (min-width: 768px) { .anv-rail { grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 0; } }
+.anv-tile { display: flex; flex-direction: column; align-items: center; gap: 7px; height: 100%; min-height: 84px; padding: 5px 1px; text-align: center; text-decoration: none; color: var(--pp-text-dim); border-radius: 6px; }
+.anv-tile .anv-art { outline: 2px solid transparent; outline-offset: 2px; transition: outline-color var(--pp-dur-fast) ease; }
+@media (min-width: 1024px) { .anv-tile { gap: 9px; padding-inline: 5px; } .anv-tile .anv-art { width: 72px; height: 72px; border-radius: 8px; outline-offset: 3px; } }
+/* Never clamped: a trophy's whole name is the point of the tile. */
+.anv-tile__name { max-width: 100%; font-size: 12px; font-weight: 600; line-height: 1.3; overflow-wrap: break-word; }
+@media (min-width: 1024px) { .anv-tile__name { font-size: 13px; } }
+.anv-tile__line { display: block; }
+a.anv-tile:hover { color: var(--pp-text); }
+a.anv-tile:hover .anv-art { outline-color: color-mix(in oklab, var(--pp-text) 45%, transparent); }
+/* Selected is a ring, brighter words AND a rule under them, so it does not rest on colour alone. */
+.anv-tile[aria-current] { color: var(--pp-text); }
+.anv-tile[aria-current] .anv-art, a.anv-tile[aria-current]:hover .anv-art { outline-color: var(--pp-primary); }
+.anv-tile[aria-current] .anv-tile__name { font-weight: 700; text-decoration: underline 2px var(--pp-primary); text-underline-offset: 4px; }
+.anv-tile--locked .anv-tile__name { font-weight: 500; color: var(--pp-text-mute); }
+
+/* ---- The words: one column, the award above them. ---- */
+.anv-story { max-width: 66ch; margin: 26px auto 0; }
+.anv-award { display: flex; align-items: center; gap: 16px; margin-bottom: 24px; padding-block: 18px; border-block: 1px solid var(--pp-border); }
+.anv-award .anv-art { width: 88px; height: 88px; border-radius: 9px; }
+.anv-award .anv-grade { font-size: 13px; }
+.anv-award .anv-grade__cup, .anv-plat .anv-grade__cup { width: 15px; height: 15px; }
+.anv-award__name { display: block; margin-top: 3px; font-family: var(--pp-font-display); font-size: 1.3rem; font-weight: 800; line-height: 1.2; color: var(--pp-text); overflow-wrap: break-word; }
+.anv-award__desc { margin-top: 3px; font-size: 15px; line-height: 1.45; color: var(--pp-text-dim); }
+.anv-award__when { margin-top: 5px; font-size: 13px; color: var(--pp-text-mute); }
+.anv-award__when span, .anv-row__when span { white-space: nowrap; }
+@media (min-width: 1024px) {
+    .anv-story { margin-top: 38px; }
+    .anv-award { gap: 22px; }
+    .anv-award .anv-art { width: 96px; height: 96px; }
+    .anv-award__name { font-size: 1.6rem; }
+}
+/* Inside the words, so on phones only: ruled off from them, with Previous and Next straight after. */
+.anv-story .anv-timeline { margin-top: 28px; padding-top: 8px; border-top: 1px solid var(--pp-divider); }
+.anv-timeline + .anv-steps { margin-top: 20px; }
+.anv-prompt { margin-top: 24px; padding: 4px 0 4px 16px; border-left: 2px solid var(--pp-primary); }
+.anv-prompt p { font-size: 16px; line-height: 1.55; color: var(--pp-text-dim); }
+.anv-prompt p + .pp-cta { margin-top: 10px; }
+
+/* The Platinum, from the seventh chapter and on its own page: the one thing set apart, because it closes the set. */
+.anv-plat, .anv-story--finale { border: 1px solid color-mix(in oklab, var(--pp-metal-platinum) 32%, var(--pp-border)); border-radius: 12px;
+    background: radial-gradient(ellipse at 75% 0%, color-mix(in oklab, var(--pp-secondary) 16%, transparent), transparent 70%), color-mix(in oklab, var(--pp-primary) 9%, var(--pp-bg-0)); }
+.anv-plat { display: flex; align-items: center; gap: 16px; margin-top: 26px; padding: 14px 16px; text-decoration: none; transition: border-color var(--pp-dur-fast) ease; }
+.anv-plat:hover { border-color: var(--pp-metal-platinum); }
+.anv-plat .anv-award__name { font-size: 1.2rem; }
+.anv-plat__go { margin-left: auto; color: var(--anv-c); }
+.anv-story--finale { max-width: 730px; padding: 24px 16px 16px; }
+.anv-story--finale .anv-award { flex-direction: column; margin-bottom: 18px; padding: 0; border: 0; text-align: center; }
+.anv-story--finale .anv-award .anv-art { width: 112px; height: 112px; }
+.anv-story--finale .anv-award__when { color: var(--pp-text-dim); }
+.anv-story--finale .anv-body { max-width: 58ch; margin-inline: auto; text-align: center; text-wrap: balance; }
+@media (min-width: 768px) { .anv-story--finale { padding: 36px 36px 24px; } .anv-story--finale .anv-award .anv-art { width: 144px; height: 144px; border-radius: 12px; } }
+
+.anv-steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 28px; padding-top: 18px; border-top: 1px solid var(--pp-divider); }
+.anv-step { display: flex; flex-direction: column; justify-content: center; gap: 2px; min-height: 56px; padding: 9px 14px; border-radius: var(--pp-radius-lg); text-decoration: none; color: var(--pp-text); border: 1px solid var(--pp-border); transition: border-color var(--pp-dur-fast) ease, background-color var(--pp-dur-fast) ease; }
+.anv-step small { font-size: 12px; color: var(--pp-text-dim); }
+.anv-step span { font-size: 14px; font-weight: 600; line-height: 1.3; overflow-wrap: break-word; }
+.anv-step span span { white-space: nowrap; }
+a.anv-step:hover { border-color: color-mix(in oklab, var(--pp-primary) 60%, var(--pp-border)); }
+.anv-step--next { grid-column: 2; text-align: right; }
+a.anv-step--next { border-color: color-mix(in oklab, var(--pp-primary) 50%, transparent); background: color-mix(in oklab, var(--pp-primary) 14%, transparent); }
+a.anv-step--next small { color: var(--pp-primary); }
+a.anv-step--next:hover { border-color: var(--pp-primary); background: color-mix(in oklab, var(--pp-primary) 20%, transparent); }
+.anv-step--locked { padding-inline: 0; border: 0; color: var(--pp-text-dim); }
+
+/* ---- The enlarged picture. It opens whole. Zoomed, it is wider than any screen and the view scrolls. 100%, not 100vw: that
+   would run it under the space the page keeps for a scrollbar. ---- */
+.anv-light { width: 100%; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; color: #fff; background: rgb(4 7 12 / 0.97); }
+.anv-light[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+.anv-light::backdrop { background: rgb(4 7 12 / 0.97); }
+.anv-light__bar { display: flex; justify-content: space-between; gap: 12px; padding: 8px 12px; }
+.anv-light__bar button { min-height: 44px; padding: 0 18px; font-size: 14px; font-weight: 600; border: 1px solid rgb(255 255 255 / 0.4); border-radius: 999px; cursor: pointer; }
+.anv-light__bar button:hover { border-color: #fff; background: rgb(255 255 255 / 0.1); }
+.anv-light__view { container-type: size; display: flex; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.anv-light .anv-light__view:focus-visible { outline-offset: -3px; }
+/* Sized from the view, never from the file, so turning a phone or resizing the window fits it again. */
+.anv-light__view img { flex: none; display: block; margin: auto; width: min(100cqw, 100cqh * 16 / 9); max-width: none; height: auto; aspect-ratio: 16 / 9; object-fit: contain; cursor: zoom-in; }
+.anv-light.is-zoomed .anv-light__view img { width: max(150cqw, 1200px); cursor: zoom-out; }
+.anv-light__hint { min-height: 40px; padding: 10px 16px; text-align: center; font-size: 13px; line-height: 20px; color: rgb(255 255 255 / 0.8); }
+html:has(.anv-light[open]) { overflow: hidden; }
+
+/* ---- The Trophy List: cover, title, switch, progress, latest chapter. ---- */
+.anv-list-head { display: grid; grid-template-columns: 104px minmax(0, 1fr); align-items: center; gap: 14px; padding-bottom: 18px; }
+.anv-list-head > .anv-switch { grid-column: 1 / -1; order: -1; }
+.anv-list-head > .anv-progress, .anv-list-head > .anv-latest { grid-column: 1 / -1; }
+.anv-list-head .anv-title { margin-top: 4px; font-size: clamp(1.45rem, 3.4vw, 3rem); }
+.anv-list-head__intro { margin-top: 6px; font-size: 14px; line-height: 1.45; color: var(--pp-text-dim); }
+.anv-cover { aspect-ratio: 3 / 4; overflow: hidden; border-radius: 8px; background: var(--pp-bg-1); }
+.anv-cover img { display: block; width: 100%; height: 100%; object-fit: cover; }
+@media (min-width: 768px) {
+    .anv-list-head { grid-template-columns: 176px minmax(0, 1fr) auto; grid-template-rows: auto auto 1fr; gap: 14px 24px; }
+    .anv-cover { grid-row: 1 / 4; align-self: start; }
+    .anv-list-head > .anv-switch { grid-column: 3; order: 0; align-self: start; }
+    .anv-list-head > .anv-progress, .anv-list-head > .anv-latest { grid-column: 2 / -1; }
+}
+@media (min-width: 1024px) {
+    .anv-list-head__intro { font-size: 16px; }
+    .anv-list-head { grid-template-columns: 228px minmax(0, 1fr) 240px; grid-template-rows: auto 1fr; gap: 14px 32px; padding-block: 10px 30px; }
+    .anv-cover { grid-row: 1 / 3; }
+    .anv-list-head > .anv-switch { justify-self: end; }
+    .anv-list-head > .anv-progress { grid-column: 2; align-self: start; padding-top: 14px; }
+    .anv-list-head > .anv-latest { grid-column: 3; align-self: end; }
+}
+
+.anv-progress__line { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 8px; font-size: 14px; color: var(--pp-text-dim); }
+.anv-progress__line .pp-tally { font-weight: 700; color: var(--pp-text); }
+/* What the set is made of, named so it is not read as what is open so far. */
+.anv-progress__set { margin-top: 14px; font-size: 13px; font-weight: 600; color: var(--pp-text-dim); }
+.anv-grades { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 5px 0 0; padding: 0; list-style: none; font-size: 14px; color: var(--pp-text-dim); }
+.anv-grades li { display: inline-flex; align-items: center; gap: 6px; }
+.anv-grades .anv-grade__cup { width: 16px; height: 16px; }
+
+.anv-latest { display: grid; grid-template-columns: 128px minmax(0, 1fr); align-items: center; overflow: hidden; border-radius: 8px; text-decoration: none; color: var(--pp-text); background: rgb(0 0 0 / 0.28); border: 1px solid var(--pp-border); transition: border-color var(--pp-dur-fast) ease; }
+.anv-latest:hover { border-color: color-mix(in oklab, var(--pp-primary) 60%, var(--pp-border)); }
+.anv-latest img { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; }
+.anv-latest__words { display: block; min-width: 0; padding: 8px 14px; font-size: 14px; font-weight: 600; line-height: 1.3; overflow-wrap: break-word; }
+.anv-latest small { display: block; font-size: 12px; font-weight: 600; color: var(--pp-text-dim); }
+@media (min-width: 1024px) { .anv-latest { grid-template-columns: minmax(0, 1fr); } .anv-latest__words { padding: 10px 14px; } }
+
+/* One line to a trophy, ruled off from the next. */
+.anv-list h2 { font-family: var(--pp-font-display); font-size: 1.1rem; font-weight: 800; color: var(--pp-text); }
+.anv-rows { margin: 4px 0 0; padding: 0; list-style: none; }
+.anv-rows > li { border-top: 1px solid var(--pp-divider); }
+.anv-rows > li:last-child { border-bottom: 1px solid var(--pp-divider); }
+.anv-row { display: grid; grid-template-columns: 56px minmax(0, 1fr); align-items: center; gap: 2px 14px; min-height: 76px; padding: 13px 10px; text-decoration: none; color: var(--pp-text-dim); transition: background-color var(--pp-dur-fast) ease; }
+a.anv-row:hover { background: rgb(255 255 255 / 0.04); }
+.anv-row[aria-current] { background: color-mix(in oklab, var(--pp-primary) 7%, transparent); box-shadow: inset 3px 0 var(--pp-primary); }
+.anv a.anv-row:focus-visible { outline-offset: 1px; }      /* rows touch; still clear of the selected one's bar */
+.anv-row .anv-art { grid-row: 1 / 3; }
+.anv-row__words { display: block; min-width: 0; }
+.anv-row__top { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; }
+.anv-row__name { min-width: 0; font-family: var(--pp-font-display); font-size: 17px; font-weight: 700; line-height: 1.3; color: var(--pp-text); overflow-wrap: break-word; }
+.anv-row--locked .anv-row__name { color: var(--pp-text-dim); }
+.anv-row .anv-grade { font-size: 13px; }
+.anv-row__desc { display: block; margin-top: 2px; font-size: 14px; line-height: 1.4; }
+.anv-row__when { grid-column: 2; font-size: 13px; color: var(--pp-text-dim); }
+.anv-row__when b { font-weight: 600; color: var(--pp-text); }
+.anv-row__go { display: none; }
+@media (min-width: 768px) {
+    .anv-row { grid-template-columns: 56px minmax(0, 1fr) auto 18px; gap: 2px 18px; padding-inline: 14px; }
+    .anv-row .anv-art { grid-row: auto; }
+    .anv-row__when { grid-column: 3; text-align: right; }
+    .anv-row__when > * { display: block; }
+    .anv-row__go { display: block; }
+    .anv-list h2 { font-size: 1.25rem; }
+    a.anv-row:hover .anv-row__go { color: var(--pp-text); }
+}
+
+/* The picture and words settle in together on every selection. `backwards` holds the start state from the first
+   paint, so there is no flash and nothing to undo if the animation never runs. */
+@media (prefers-reduced-motion: no-preference) {
+    .anv-scene__frame img { animation: anvScene 0.5s var(--pp-ease) backwards; }
+    .anv-story, .anv-welcome, .anv-rows { animation: anvWords 0.32s var(--pp-ease) backwards; }
+    .anv-light[open] .anv-light__view img { animation: anvScene 0.25s var(--pp-ease) backwards; }
+}
+@keyframes anvScene { from { opacity: 0; } }
+@keyframes anvWords { from { opacity: 0; transform: translateY(6px); } }
+
+/* ---- The homepage card ---- */
+.anv-invite__row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; }
+.anv-invite__row > div { flex: 1 1 260px; }

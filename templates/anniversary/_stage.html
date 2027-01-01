@@ -1,0 +1,14 @@
+{% comment %} Whichever view is showing. Rendered inside hub.html, and alone for an htmx selection, so the selected and
+unlocked states always come from the server.
+
+Every selection is a real link, so all of this works without JavaScript. anniversary.js adds focus, the enlarged picture
+and failure handling. A link opts in with `hx-get` and inherits the rest from here. The one
+that is already selected adds no history: Back would only show the same thing again.
+
+`hx-sync` drops a selection still on its way when another is pressed. Without it the first answer replaces the stage the
+second was aimed at, and the address moves on while the display does not. It hangs on #main-content, which outlives the
+swap. {% endcomment %}
+{% if request.htmx %}<title>{{ seo_title|default:"Anniversary" }} - Platinum Pursuit</title>{% endif %}
+<div id="anniversary-stage" class="anv" hx-target="#anniversary-stage" hx-swap="outerHTML" hx-push-url="true" hx-sync="#main-content:replace">
+{% if entry %}{% include body %}{% endif %}
+</div>

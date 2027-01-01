@@ -1,0 +1,16 @@
+{% extends "admin/change_list.html" %}
+
+{% block object-tools %}
+{{ block.super }}
+<div class="module" style="clear:both;padding:10px 0 16px">
+    <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+        <form method="post" action="{% url 'admin:anniversary_create_all' %}">{% csrf_token %}<button type="submit" class="button">Create all nine entries</button></form>
+        <form method="post" action="{% url 'admin:anniversary_fill_times' %}">{% csrf_token %}<button type="submit" class="button">Fill in release times</button></form>
+        <a href="{% url 'admin:anniversary_proof' %}">Proof sheet</a>
+    </div>
+    <p class="help">Both buttons only fill gaps: nothing already entered is changed. Release times run one a day from the opening's.</p>
+    {% if campaign.moments %}
+    <p style="display:flex;flex-wrap:wrap;gap:4px 16px"><b>Preview at:</b> {% include 'anniversary/_preview_links.html' %}<a href="{% url 'home' %}?preview=anniversary">Homepage card</a></p>
+    {% endif %}
+</div>
+{% endblock %}

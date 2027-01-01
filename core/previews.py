@@ -9,7 +9,7 @@ that opens only half of a thing is not a preview.
 
 WHAT EVERY DOOR SHARES, and what a new one must not vary:
 
-  STAFF OR MODERATOR, always. Several of these bypass the gate they exist to preview, so the
+  STAFF OR MODERATOR, at least. (The anniversary narrows it to superusers: `previewing_campaign`.) Several of these bypass the gate they exist to preview, so the
   querystring cannot be something anybody can type.
   NO STATE IS WRITTEN. Previewing never spends anything and never has to be undone -- which is the
   property that makes it safe to hand to someone and say "just add this to the URL".
@@ -38,6 +38,12 @@ def is_team(user) -> bool:
     from trophies.mixins import is_mod_or_admin
 
     return is_mod_or_admin(user)
+
+
+def previewing_anything(request) -> bool:
+    """Whether this request came through any of the doors, whichever page it is on. Such a page may show what no visitor
+    can see, so no cache may keep it."""
+    return bool(request.GET.get('preview')) and is_team(request.user)
 
 
 def previewing(request, slug) -> bool:
