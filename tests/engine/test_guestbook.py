@@ -13,12 +13,12 @@ from django.urls import reverse
 
 from anniversary.models import OPENING, PLATINUM, AnniversaryEntry
 from guestbook import rules, services
-from guestbook.models import GuestbookSettings, IdentityVersion, Signature, SignatureReport
+from guestbook.models import GuestbookSettings, OpenPreview, Signature, SignatureReport
 from guestbook.text import TextRefused, clean
 from tests.anniversary_campaign import AFTER, EASTERN, SECOND, change, release
 from tests.engine.test_anniversary import at, chapter
 from tests.factories import UserFactory
-from tests.guestbook_helpers import address, approve, decline, hand_in, make_guestbook, member, on_the_list, press, question, set_switches, take_down
+from tests.guestbook_helpers import address, approve, decline, hand_in, make_guestbook, member, on_the_list, placeholder_deadline, press, question, set_switches, signature_by, take_down  # noqa: F401 -- a fixture
 from trophies.models import BannedWord, Profile
 
 pytestmark = pytest.mark.django_db
@@ -330,7 +330,7 @@ def test_markup_is_only_ever_words():
 
 # ── Preview, then agree ───────────────────────────────────────────────────────────────────────────────────────
 
-def test_the_preview_shows_exactly_what_will_be_public_and_stores_nothing():
+def test_the_preview_shows_exactly_what_will_be_public_and_stores_no_words():
     make_guestbook()
     who = member('Mixed_Case-ID')
     client = _client(who)
@@ -338,7 +338,8 @@ def test_the_preview_shows_exactly_what_will_be_public_and_stores_nothing():
         page = press(client, 3, 'preview', text='  Exactly   this. ')
         body = page.content.decode()
         drawn = body[body.index('<figure'):body.index('</figure>')]
-        assert 'Exactly this.' in drawn and '<bdi>Mixed_Case-ID</bdi>' in drawn
+        assert 'Exactly this.' in drawn and '<a' not in drawn
+        assert 'Signed as <bdi>Mixed_Case-ID</bdi> on <time datetime="2032-03-19">March 19, 2032</time>' in drawn
         assert 'archive' in body and 'anyone can read it' in body and question(3) in body
         assert not Signature.objects.exists()
         press(client, 3, 'agree', token=page.context['preview'].token, agreed='yes')
@@ -384,7 +385,7 @@ def test_a_preview_belongs_to_one_member_one_entry_and_one_wording(monkeypatch):
 
 @pytest.mark.parametrize('happens,now_shown', [
     (lambda who: _rename(who, 'Placeholder-New'), 'Placeholder-New'), (lambda who: change(3, prompt='Another question?'), 'Another question?'),
-])
+], ids=['name', 'question'])
 def test_what_changed_since_the_preview_is_shown_before_it_can_be_signed(happens, now_shown):
     make_guestbook()
     who = member()
@@ -419,7 +420,7 @@ def test_a_question_replaced_during_the_press_is_shown_as_it_is_now():
         with patch('guestbook.rules.find', side_effect=replaced_after_the_first_look):
             page = press(client, 3, 'agree', token=seen.token, agreed='yes')
     assert page.context['preview'].question == 'Another question?' and question(3) not in page.content.decode()
-    assert not Signature.objects.exists()
+    assert not Signature.objects.exists(), 'it was written under the old words, and taken back'
 
 
 def test_an_htmx_press_answers_with_the_guestbook_alone():
@@ -468,10 +469,7 @@ def test_older_signatures_come_a_page_at_a_time(client):
     who = member()
     with at(ALL_OUT):
         for n in range(14):
-            other = member(f'Placeholder-{n:02}')
-            IdentityVersion.objects.create(profile=other)
-            Signature.objects.create(user=other.user, profile=other, position=3, attempt=1, text=f'Answer number {n:02}.', shown_as=other.display_psn_username,
-                                     psn_account=other.account_id, identity_version=0, question=question(3), status='approved', consent_version=1, consented_at=ALL_OUT)
+            signature_by(member(f'Placeholder-{n:02}'), text=f'Answer number {n:02}.')
         first = client.get(address(3))
         assert [s.text for s in first.context['rows']] == [f'Answer number {n:02}.' for n in range(13, 1, -1)]
         last = first.context['rows'][-1].pk
@@ -507,10 +505,10 @@ def test_one_more_try_after_a_decline_or_a_withdrawal_and_no_third(how):
             assert hand_in(client, 3, f'Try {attempt}.').status_code == 302
             signature = Signature.objects.live().get()
             assert signature.attempt == attempt
-            assert 'already signed' in press(client, 3, 'preview', text='Another.').content.decode()
+            assert 'cannot sign this one again' in press(client, 3, 'preview', text='Another.').content.decode()
             _close(signature, how)
         assert 'name="text"' not in client.get(address(3)).content.decode()
-        assert 'already signed' in press(client, 3, 'preview', text='A third.').content.decode()
+        assert 'cannot sign this one again' in press(client, 3, 'preview', text='A third.').content.decode()
         assert hand_in(client, 4).status_code == 302, 'every entry has its own'
     assert Signature.objects.filter(position=3).count() == 2
 
@@ -523,7 +521,7 @@ def test_no_second_try_after_a_take_down():
     page = _public(client=client)
     assert 'Your answer was taken down' in page and 'name="text"' not in page
     with at(ALL_OUT):
-        assert 'already signed' in press(client, 3, 'preview', text='Again.').content.decode()
+        assert 'cannot sign this one again' in press(client, 3, 'preview', text='Again.').content.decode()
 
 
 def test_sending_the_same_agreement_twice_signs_once():
@@ -542,107 +540,24 @@ def test_closing_erases_the_words_and_the_name(how):
     signature = _signed(text='Erase me.', approved=how == 'removed')
     _close(signature, how)
     signature.refresh_from_db()
-    assert (signature.text, signature.shown_as, signature.psn_account, signature.profile, signature.status) == ('', '', '', None, how) and signature.decided_at
+    assert (signature.text, signature.shown_as, signature.signed_on, signature.status) == ('', '', None, how) and signature.decided_at
     with at(ALL_OUT):
         client = _client(signature.user.profile)
         assert 'Erase me.' not in client.get(address(3)).content.decode() + client.get(MINE).content.decode()
 
 
-@pytest.mark.parametrize('wrong', [{'status': 'declined'}, {'status': 'pending', 'text': ''}, {'psn_account': ''}, {'attempt': 3}, {'attempt': 0}, {'position': 9}, {'attempt': 2}],
-                         ids=['closed with words', 'open without', 'nobody in particular', 'third try', 'no try', 'no such entry', 'two at once'])
+@pytest.mark.parametrize('wrong', [{'status': 'declined'}, {'status': 'pending', 'text': ''}, {'signed_on': None}, {'attempt': 3}, {'attempt': 0}, {'position': 9}, {'attempt': 2}],
+                         ids=['closed with words', 'open without', 'on no day', 'third try', 'no try', 'no such entry', 'two at once'])
 def test_the_database_keeps_the_promises_too(wrong):
     make_guestbook()
     made = _signed()
-    fields = {'user': made.user, 'profile': made.profile, 'position': 3 if wrong == {'attempt': 2} else 5, 'attempt': 1, 'text': 'Words.', 'shown_as': 'Name',
-              'psn_account': 'psn-1', 'question': 'Q?', 'consent_version': 1, 'consented_at': ALL_OUT}
+    fields = {'user': made.user, 'position': 3 if wrong == {'attempt': 2} else 5, 'attempt': 1, 'text': 'Words.', 'shown_as': 'Name',
+              'signed_on': dt.date(2032, 3, 19), 'question': 'Q?', 'consent_version': 1, 'consented_at': ALL_OUT}
     with pytest.raises(IntegrityError), transaction.atomic():
         Signature.objects.create(**(fields | wrong))
 
 
-# ── Closing after a week ──────────────────────────────────────────────────────────────────────────────────────
-
-def test_signing_closes_seven_full_days_after_the_last_two_open():
-    with at(release(0)):
-        make_guestbook()
-    signature = _signed()
-    client, closes = _client(member('Placeholder-Two')), ALL_OUT + WEEK
-    with at(closes - SECOND):
-        assert 'Open until Mar 26, 2 PM ET' in client.get(address(3)).content.decode()
-        seen = press(client, 3, 'preview', text='Just in time?').context['preview']
-    with at(closes):
-        page = client.get(address(3)).content.decode()
-        assert 'Signing has closed.' in page and 'name="text"' not in page and signature.text in page
-        assert 'Signing is closed.' in press(client, 3, 'agree', token=seen.token, agreed='yes').content.decode()
-        assert 'Signing is closed.' in press(client, 3, 'preview', text='Late.').content.decode()
-    assert Signature.objects.count() == 1
-
-
-def test_signing_that_opens_late_still_gets_its_week():
-    opened = ALL_OUT + dt.timedelta(days=5)
-    with at(release(0)):
-        make_guestbook(accepting=False)
-    with at(opened):
-        set_switches(accepting=True)
-    for now, is_open in ((opened + WEEK - SECOND, True), (opened + WEEK, False)):
-        with at(now):
-            assert rules.find(3).is_open is is_open
-
-
-def test_a_pause_does_not_add_time():
-    with at(release(0)):
-        make_guestbook()
-    with at(ALL_OUT + dt.timedelta(days=3)):
-        set_switches(accepting=False)
-        assert not rules.find(3).is_open
-    with at(ALL_OUT + dt.timedelta(days=6)):
-        set_switches(accepting=True)
-        assert rules.find(3).is_open
-    with at(ALL_OUT + WEEK):
-        assert not rules.find(3).is_open
-
-
-def test_the_week_counts_from_when_the_last_two_really_opened():
-    with at(release(0)):
-        make_guestbook()
-        change(PLATINUM, body='')
-    late = ALL_OUT + dt.timedelta(days=4, hours=3)
-    with at(late - SECOND):
-        assert rules.find(3).is_open and rules.find(3).closes_at is None
-    with at(late):
-        change(PLATINUM, body='Written at last.')
-    with at(late + WEEK - SECOND):
-        assert rules.find(3).is_open
-    with at(late + WEEK):
-        assert not rules.find(3).is_open
-
-
-@pytest.mark.parametrize('later', [lambda: change(3, body=''), lambda: change(5, release_at=AFTER), lambda: change(PLATINUM, body='')])
-def test_closed_stays_closed_when_an_entry_is_taken_down_afterwards(later):
-    with at(release(0)):
-        make_guestbook()
-    with at(ALL_OUT + WEEK + SECOND):
-        later()
-    with at(ALL_OUT + WEEK * 2):
-        assert not rules.find(1).is_open
-
-
-def test_the_week_keeps_its_time_of_day_when_the_clocks_change():
-    """Placeholder dates around the US change on 14 March 2032."""
-    switches = GuestbookSettings(first_accepted_at=dt.datetime(2032, 3, 10, 14, tzinfo=EASTERN))
-
-    class Out:
-        kept_finale = dt.datetime(2032, 3, 9, 14, tzinfo=EASTERN)
-    assert rules.closing_time(Out, switches) == dt.datetime(2032, 3, 17, 14, tzinfo=EASTERN).astimezone(dt.UTC)
-
-
-def test_no_closing_date_is_given_before_the_last_two_are_out():
-    with at(release(0)):
-        make_guestbook()
-    with at(release(3)):
-        assert rules.find(3).closes_at is None and 'Open until' not in _client(member()).get(address(3)).content.decode()
-
-
-# ── A question that changes ───────────────────────────────────────────────────────────────────────────────────
+# ── A question that is not there. The form refuses to change one that has been answered (test_guestbook_desk.py), but an entry can be deleted ───────────────────────────────────────────────────────────────────────────────────
 
 def test_an_answer_never_appears_under_another_question():
     make_guestbook()
@@ -650,17 +565,17 @@ def test_an_answer_never_appears_under_another_question():
     change(3, prompt='A different question?')
     assert 'The old answer.' not in _public()
     own = _public(client=_client(signature.user.profile))
-    assert 'Hidden: the question changed after you signed.' in own and 'Withdraw this one to answer the new question' in own
+    assert 'Hidden: this entry is not asking the question you answered.' in own
     with at(ALL_OUT):
         assert Client().get(_report_url(signature)).status_code == 404
         client = _client(signature.user.profile)
         assert 'nothing to show again' in press(client, 3, 'again').content.decode()
         client.post(_withdraw_url(signature))
+        assert 'cannot be signed right now' in press(client, 3, 'preview', text='The new answer.').content.decode()
+        change(3, prompt=question(3))
         hand_in(client, 3, 'The new answer.')
         approve(Signature.objects.live().get().pk)
-    assert 'The new answer.' in _public()
-    change(3, prompt=question(3))
-    assert 'The new answer.' not in _public() and 'The old answer.' not in _public()
+    assert 'The new answer.' in _public() and 'The old answer.' not in _public()
 
 
 def test_a_waiting_answer_to_an_old_question_cannot_be_approved():
@@ -672,7 +587,7 @@ def test_a_waiting_answer_to_an_old_question_cannot_be_approved():
     assert signature.status == 'pending'
 
 
-# ── Name, link and privacy ────────────────────────────────────────────────────────────────────────────────────
+# ── What a PSN profile goes through. Used by the other files too ────────────────────────────────────────────────────────────────────────────────────
 
 def _rename(profile, name):
     """As a sync saves it."""
@@ -691,104 +606,6 @@ def _unlink(profile):
 
 def _relink(profile, user):
     Profile.objects.get(pk=profile.pk).link_to_user(user)
-
-
-CHANGES = {'name': (lambda p, u: _rename(p, 'Placeholder-New'), lambda p, u: _rename(p, 'Placeholder-One')),
-           'privacy': (lambda p, u: _private(p), lambda p, u: _private(p, False)),
-           'link': (lambda p, u: _unlink(p), lambda p, u: _relink(p, u))}
-
-
-@pytest.mark.parametrize('what', CHANGES)
-def test_a_change_hides_a_signature_until_it_is_agreed_to_again_even_if_it_changes_back(what):
-    make_guestbook()
-    signature = _signed(text='Still mine?')
-    user, profile = signature.user, signature.profile
-    there, back = CHANGES[what]
-    there(profile, user)
-    assert 'Still mine?' not in _public()
-    back(profile, user)
-    assert 'Still mine?' not in _public(), 'it came back by itself'
-    client = _client(Profile.objects.get(pk=profile.pk))
-    with at(ALL_OUT):
-        assert 'Hidden: your PSN ID, link or privacy changed' in client.get(address(3)).content.decode()
-        assert services.find_public(signature.pk) is None
-        seen = press(client, 3, 'again')
-        assert 'Still mine?' in seen.content.decode() and not Signature.objects.public_on(AnniversaryEntry.objects.get(position=3)).exists()
-        press(client, 3, 'agree', token=seen.context['preview'].token, agreed='yes')
-    assert 'Still mine?' in _public(), 'same words, same name: already approved'
-    assert Signature.objects.get().pk == signature.pk
-
-
-def test_a_new_name_is_never_put_on_an_old_signature():
-    make_guestbook()
-    signature = _signed(text='Who said this?')
-    reporter = member('Placeholder-Two')
-    SignatureReport.objects.create(signature=signature, reporter=reporter.user, reason='other', details='Look at this.')
-    _rename(signature.profile, 'Placeholder-New')
-    page = _public()
-    assert 'Who said this?' not in page and 'Placeholder-New' not in page
-    client = _client(signature.user.profile)
-    with at(ALL_OUT):
-        seen = press(client, 3, 'again').context['preview']
-        assert seen.shown_as == 'Placeholder-New'
-        press(client, 3, 'agree', token=seen.token, agreed='yes')
-    new = Signature.objects.get()
-    assert (new.pk, new.shown_as, new.status, new.text, new.attempt) == (signature.pk, 'Placeholder-New', 'pending', 'Who said this?', 1)
-    assert services.approve(signature.pk, signature.version) is False, 'a page opened before the change could approve it unseen'
-    assert new.reports.get().details == 'Look at this.' and not new.decided_at
-    assert 'Who said this?' not in _public()
-    approve(new.pk)
-    assert 'Who said this?' in _public() and 'Placeholder-New' in _public()
-
-
-def test_a_change_while_waiting_stops_the_approval():
-    make_guestbook()
-    signature = _signed(approved=False)
-    _private(signature.profile)
-    _private(signature.profile, False)
-    assert approve(signature.pk) is False
-
-
-def test_reading_checks_every_part_of_who_it_is_by_itself():
-    """With the count put back after each change, so that only the comparison with the profile stands."""
-    make_guestbook()
-    signature = _signed(text='Checked on reading.')
-    for fields in ({'display_psn_username': 'Other'}, {'psn_history_public': False}, {'is_linked': False}, {'user': None}, {'account_id': 'psn-Other'}):
-        before = Profile.objects.filter(pk=signature.profile_id).values(*fields).get()
-        Profile.objects.filter(pk=signature.profile_id).update(**fields)
-        IdentityVersion.objects.update(number=signature.identity_version)
-        assert 'Checked on reading.' not in _public(), fields
-        Profile.objects.filter(pk=signature.profile_id).update(**before)
-        IdentityVersion.objects.update(number=signature.identity_version)
-        assert 'Checked on reading.' in _public()
-
-
-def test_whoever_links_the_psn_id_next_gets_neither_the_words_nor_the_blame():
-    make_guestbook()
-    signature = _signed(text='From before.')
-    _unlink(signature.profile)
-    newcomer = UserFactory()
-    _relink(signature.profile, newcomer)
-    client = _signed_in(newcomer)
-    assert 'From before.' not in _public(client=client) and 'name="text"' in _public(client=client)
-    with at(ALL_OUT):
-        assert client.get(_withdraw_url(signature)).status_code == 404
-        assert 'From before.' not in client.get(MINE).content.decode()
-        assert hand_in(client, 3, 'From after.').status_code == 302
-
-
-def test_agreeing_again_works_after_signing_has_closed_and_brings_no_new_words():
-    with at(release(0)):
-        make_guestbook()
-    signature = _signed()
-    _private(signature.profile)
-    _private(signature.profile, False)
-    client = _client(Profile.objects.get(pk=signature.profile_id))
-    with at(ALL_OUT + WEEK * 2):
-        seen = press(client, 3, 'again', text='Different words.').context['preview']
-        assert seen.text == signature.text
-        press(client, 3, 'agree', token=seen.token, agreed='yes')
-    assert signature.text in _public(now=ALL_OUT + WEEK * 2)
 
 
 # ── Withdrawing ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -827,7 +644,7 @@ def test_nobody_else_can_withdraw_or_see_it_there():
 
 # ── Deleting the account ──────────────────────────────────────────────────────────────────────────────────────
 
-def test_deleting_the_account_erases_its_signatures_and_unsigns_its_reports():
+def test_deleting_the_account_erases_its_signatures_previews_and_reports():
     make_guestbook()
     signature, kept = _signed(), _signed(member('Placeholder-Two'), text='Somebody else.')
     user = signature.user
@@ -835,17 +652,11 @@ def test_deleting_the_account_erases_its_signatures_and_unsigns_its_reports():
     user.set_password('placeholder')
     user.save()
     client = _client(user.profile)
+    with at(ALL_OUT):
+        press(client, 4, 'preview', text='Never signed.')
     response = client.post(reverse('settings'), {'action': 'delete_account', 'password': 'placeholder'})
     assert response.status_code == 302 and not type(user).objects.filter(pk=user.pk).exists()
-    assert list(Signature.objects.all()) == [kept]
-    assert SignatureReport.objects.values_list('reporter', 'details', 'reason').get() == (None, '', 'spam')
-
-
-def test_the_tables_hold_no_database_link_to_accounts_or_profiles():
-    """One would take a lock on a busy table when created, and stop older code from deleting an account."""
-    with connection.cursor() as cursor:
-        cursor.execute("SELECT confrelid::regclass::text FROM pg_constraint WHERE contype = 'f' AND conrelid::regclass::text LIKE 'guestbook%'")
-        assert cursor.fetchall() == [('guestbook_signature',)]
+    assert list(Signature.objects.all()) == [kept] and not SignatureReport.objects.exists() and not OpenPreview.objects.exists()
 
 
 # ── Reports ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -881,7 +692,7 @@ def test_reporting_still_works_after_signing_has_closed():
         _client(member('Placeholder-Two')).post(_report_url(signature), {'reason': 'spam'})
     assert SignatureReport.objects.count() == 1
     take_down(signature.pk)
-    assert signature.text not in _public(now=ALL_OUT + WEEK * 3) and SignatureReport.objects.get().handled_at
+    assert signature.text not in _public(now=ALL_OUT + WEEK * 3) and not SignatureReport.objects.exists()
 
 
 def test_a_member_barred_from_reporting_is_told_so():
@@ -912,11 +723,10 @@ def test_a_report_that_loses_to_a_take_down_is_refused():
 
 
 @pytest.mark.parametrize('there,words,link', [
-    (lambda s: _rename(s.profile, 'Placeholder-New'), 'your PSN ID, link or privacy changed', True),
-    (lambda s: Profile.objects.filter(pk=s.profile_id).update(display_psn_username='Placeholder-New'), 'your PSN ID, link or privacy changed', True),
-    (lambda s: change(3, prompt='Another?'), 'the question has changed or gone', False),
+    (lambda s: GuestbookSettings.objects.update(recovered_at=ALL_OUT), 'It stays hidden until you agree to it again.', True),
+    (lambda s: change(3, prompt='Another?'), 'its question is not there right now', False),
     (lambda s: None, 'Approved.', False),
-], ids=['renamed', 'renamed unseen', 'question changed', 'nothing'])
+], ids=['restored', 'question gone', 'nothing'])
 def test_your_signatures_says_what_is_hidden_and_why(there, words, link):
     make_guestbook()
     signature = _signed()
@@ -950,13 +760,13 @@ def test_the_queue_opens_on_what_is_waiting(owner):
     for show, text in (('public', 'Done already.'), ('all', 'Waiting here.')):
         with at(ALL_OUT):
             assert text in owner.get(QUEUE, {'show': show}).content.decode()
-    _private(waiting.profile)
+    GuestbookSettings.objects.update(recovered_at=ALL_OUT)
     assert 'Waiting here.' not in owner.get(QUEUE).content.decode()
     hidden = owner.get(QUEUE, {'show': 'hidden'}).content.decode()
     assert 'Waiting here.' in hidden and 'the member has to agree again' in hidden
     change(3, prompt='Another?')
-    assert 'the question changed' in owner.get(QUEUE, {'show': 'hidden'}).content.decode()
-    SignatureReport.objects.create(signature=done, reason='spam')
+    assert 'its question is not on the entry' in owner.get(QUEUE, {'show': 'hidden'}).content.decode()
+    SignatureReport.objects.create(signature=done, reporter=UserFactory(), reason='spam')
     assert '1 signature reported' in owner.get(QUEUE).content.decode()
     SignatureReport.objects.create(signature=done, reporter=waiting.user, reason='abuse')
     SignatureReport.objects.create(signature=done, reporter=UserFactory(), reason='spam', handled_at=AFTER)
@@ -976,7 +786,7 @@ def test_the_founders_decisions(owner):
     _decide(owner, 'decline', second, confirmed='yes')
     assert Signature.objects.get(pk=second.pk).status == 'declined'
     assert 'The first words.' in _decide(owner, 'take_down', first).content.decode() and 'The first words.' in _public()
-    SignatureReport.objects.create(signature=first, reason='spam')
+    SignatureReport.objects.create(signature=first, reporter=UserFactory(), reason='spam')
     _decide(owner, 'dismiss_reports', first)
     assert SignatureReport.objects.get().handled_at and 'The first words.' in _public()
     _decide(owner, 'take_down', first, confirmed='yes')
@@ -1031,21 +841,15 @@ def test_the_switches_page_and_an_old_copy_of_it(owner):
     with at(release(0)):
         assert owner.post('/admin/guestbook/guestbooksettings/add/', {'accepting': 'on', 'seen': ''}).status_code == 302
     switches = GuestbookSettings.objects.get()
-    assert switches.accepting and not switches.showing and switches.first_accepted_at == release(0)
+    assert switches.accepting and not switches.showing
     assert owner.get('/admin/guestbook/guestbooksettings/add/').status_code == 403
     url = '/admin/guestbook/guestbooksettings/1/change/'
     seen = owner.get(url).context['adminform'].form.initial['seen']
     assert owner.post(url, {'seen': seen}).status_code == 302
     assert 'this press saved nothing' in owner.post(url, {'accepting': 'on', 'showing': 'on', 'seen': seen}).content.decode()
     switches.refresh_from_db()
-    assert (switches.accepting, switches.showing, switches.first_accepted_at) == (False, False, release(0))
+    assert (switches.accepting, switches.showing) == (False, False)
     assert owner.post('/admin/guestbook/guestbooksettings/1/delete/', {'post': 'yes'}).status_code == 403
-
-
-def test_the_switches_page_says_when_signing_closes(owner):
-    with at(release(0)):
-        make_guestbook()
-        assert 'Mar 26, 2032, 2:00 PM Eastern' in owner.get('/admin/guestbook/guestbooksettings/1/change/').content.decode()
 
 
 # ── What members are told ─────────────────────────────────────────────────────────────────────────────────────
@@ -1060,4 +864,4 @@ def test_settings_offers_the_way_to_withdraw_only_to_those_who_signed():
     signature = _signed()
     set_switches(accepting=False, showing=False)
     assert MINE in _client(signature.user.profile).get(reverse('settings')).content.decode()
-    assert 'guestbook' not in _client(member('Placeholder-Two')).get(reverse('settings')).content.decode()
+    assert 'guestbook' not in _client(member('Placeholder-Two')).get(reverse('settings')).content.decode().lower()

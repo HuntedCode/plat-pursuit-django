@@ -8,6 +8,6 @@
     </div>
     <div class="gbk-actions">
         <button class="pp-cta" type="submit" name="step" value="preview">Preview</button>
-        {% if book.closes_at %}<span class="gbk-until">Open until {{ book.closes }}</span>{% endif %}
+        <span class="gbk-until">Open through {{ book.last_day }}, Eastern time</span>
     </div>
 </form>

@@ -1,6 +1,6 @@
 {% for signature in rows %}
 <li class="gbk-row"{% if older_than and forloop.first %} tabindex="-1" data-guestbook-focus{% endif %}>
-    {% include 'guestbook/_signature.html' with text=signature.text shown_as=signature.shown_as only %}
+    {% include 'guestbook/_signature.html' with text=signature.text shown_as=signature.shown_as on=signature.signed_on only %}
     <a class="gbk-report" href="{% url 'guestbook_report' signature.pk %}">Report<span class="sr-only"> the answer by {{ signature.shown_as }}</span></a>
 </li>
 {% if forloop.last and more %}

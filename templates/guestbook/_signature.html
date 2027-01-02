@@ -1,3 +1,3 @@
-{% comment %} One signature, drawn the same in the preview, to its writer and in public: what was agreed to is what is shown. Each part is
-set in its own direction, so neither can run into the other. {% endcomment %}
-<figure class="gbk-sig"><blockquote dir="auto">{{ text }}</blockquote><figcaption><bdi>{{ shown_as }}</bdi></figcaption></figure>
+{% comment %} One signature, drawn the same in the preview, to its writer and in public: what was agreed to is what is shown. Plain words, never a link
+to a profile. Each part is set in its own direction, so neither can run into the other. {% endcomment %}
+<figure class="gbk-sig"><blockquote dir="auto">{{ text }}</blockquote><figcaption>Signed as <bdi>{{ shown_as }}</bdi> on <time datetime="{{ on|date:'Y-m-d' }}">{{ on|date:'F j, Y' }}</time></figcaption></figure>

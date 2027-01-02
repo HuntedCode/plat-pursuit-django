@@ -1,11 +1,23 @@
 """Making and signing a placeholder guestbook, for the guestbook tests. Nothing here is, or may become, campaign content."""
+import datetime as dt
 import re
+
+import pytest
 
 from anniversary.models import AnniversaryEntry
 from guestbook import services
 from guestbook.models import GuestbookSettings, Signature
-from tests.anniversary_campaign import make_campaign
+from tests.anniversary_campaign import EASTERN, make_campaign, release
 from tests.factories import ProfileFactory
+
+
+#: The campaign these tests run is in 2032, so its last day is too. `test_guestbook_deadline.py` tests the real one.
+CLOSES = dt.datetime(2032, 4, 1, tzinfo=EASTERN)
+
+
+@pytest.fixture(autouse=True)
+def placeholder_deadline(monkeypatch):
+    monkeypatch.setattr('guestbook.rules.CLOSES_AT', CLOSES)
 
 
 def question(n):
@@ -34,6 +46,13 @@ def make_guestbook(**switches):
 
 def member(name='Placeholder-One', **fields):
     return ProfileFactory(**{'display_psn_username': name, 'psn_username': name.lower(), 'account_id': f'psn-{name.removeprefix("Placeholder-")}', **fields})
+
+
+def signature_by(who, n=3, text='Placeholder answer.', **fields):
+    """One written straight into the table, approved, for tests that are not about signing."""
+    return Signature.objects.create(**{'user': who.user, 'position': n, 'attempt': 1, 'text': text, 'shown_as': who.display_psn_username,
+                                       'signed_on': dt.date(2032, 3, 19), 'question': AnniversaryEntry.objects.get(position=n).prompt,
+                                       'status': 'approved', 'consent_version': 1, 'consented_at': release(7), **fields})
 
 
 def press(client, n, step, **data):

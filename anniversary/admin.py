@@ -29,7 +29,7 @@ from django.utils import dateformat, timezone
 from django.utils.html import format_html
 from django.views.decorators.http import require_POST
 
-from guestbook.rules import frozen_answers
+from guestbook.rules import Unsure, settled_question
 
 from .campaign import EASTERN, PREVIEW, Campaign, eastern
 from .models import (CHAPTERS, DEFAULT_INTRO, DEFAULT_TITLE, FINAL_CHAPTER, OPENING, PLATINUM, POSITION_COUNT,
@@ -65,10 +65,6 @@ def _is_stale(pk, seen):
 
 class EntryForm(forms.ModelForm):
     seen = forms.CharField(required=False, widget=forms.HiddenInput)
-    change_question = forms.BooleanField(
-        required=False, label='Change the question',
-        help_text='The prompt is the question the guestbook asks, and signing has begun, so it is settled. Tick this to change it all '
-                  'the same. Every answer to the old words is hidden for as long as they are not put back exactly.')
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -79,10 +75,15 @@ class EntryForm(forms.ModelForm):
         cleaned = super().clean()
         if self.instance.pk and _is_stale(self.instance.pk, self.cleaned_data.get('seen')):
             raise ValidationError(STALE)
-        if self.instance.pk and 'prompt' in cleaned and cleaned['prompt'] != self.instance.prompt and not cleaned.get('change_question'):
-            if (answers := frozen_answers(self.instance)) is not None:
-                self.add_error('prompt', f'Signing has begun, so this question is settled. Changing it hides the answers it has now: {answers}. '
-                                         'Put the old words back, or tick "Change the question" below.')
+        if self.instance.pk and 'prompt' in cleaned and cleaned['prompt'] != self.instance.prompt:
+            try:
+                settled = settled_question(self.instance.position)
+            except Unsure:
+                self.add_error('prompt', 'The guestbook could not say whether this question has been answered, so it cannot be changed right now. '
+                                         'Put the old words back to save everything else, or try again in a minute.')
+            else:
+                if settled not in (None, cleaned['prompt']):
+                    self.add_error('prompt', f'This question has been answered in the guestbook, so it stays as it was: {settled}')
         return cleaned
 
 
@@ -98,15 +99,6 @@ class AnniversaryEntryAdmin(admin.ModelAdmin):
     # ── Which fields a position has ──
 
     def get_fieldsets(self, request, obj=None):
-        """With the box for changing a settled question under the question, once it is settled."""
-        sets = self._fieldsets(obj)
-        if obj is None or frozen_answers(obj) is None:
-            return sets
-        return [(name, {**options, 'fields': [f for field in options['fields'] for f in (
-            [field, 'change_question'] if field == 'prompt' else [field])]}) for name, options in sets]
-
-    @staticmethod
-    def _fieldsets(obj):
         if obj is None:
             return [(None, {'fields': ['position'], 'description': 'Pick a position and save. Its fields come next.'})]
         chapter = ('Chapter', {'fields': CHAPTER_FIELDS})

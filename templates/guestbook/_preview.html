@@ -4,18 +4,17 @@
     <input type="hidden" name="token" value="{{ preview.token }}">
     <h3 class="gbk-check" tabindex="-1"{% if not error %} data-guestbook-focus{% endif %}>Check it before you sign</h3>
     <p class="gbk-say">This is exactly how it will look:</p>
-    {% include 'guestbook/_signature.html' with text=preview.text shown_as=preview.shown_as only %}
+    {% include 'guestbook/_signature.html' with text=preview.text shown_as=preview.shown_as on=preview.day only %}
     <ul class="gbk-terms">
         <li>Until it is approved, only you and the site owner can see it.</li>
-        <li>Once approved, anyone can read it, with your PSN ID.</li>
-        <li>It stays in the anniversary archive after signing closes.</li>
-        <li>You can't edit it, and neither can we. You can withdraw it at any time, and then it is erased from the site. Our backups may keep a copy until they are replaced.</li>
-        <li>If your PSN ID, link or privacy changes, it is hidden until you agree again.</li>
+        <li>Once approved, anyone can read it in the anniversary archive, under this question, with this PSN ID and date (US Eastern). It stays there after signing closes.</li>
+        <li>It is a record of the day. It does not change if you rename, make your trophies private, or unlink your PSN account.</li>
+        <li>You can't edit it, and neither can we. You can withdraw it at any time from Settings, and then it is erased from the site. Signing closes at the end of {{ book.last_day }}, Eastern time: after that you can't sign again in its place. Our backups may keep a copy until they are replaced.</li>
     </ul>
-    <label class="pp-check gbk-agree"><input type="checkbox" name="agreed" value="yes"{% if error %} aria-describedby="guestbook-error" data-guestbook-focus{% endif %}><span>Show this answer publicly with my PSN ID, <bdi>{{ preview.shown_as }}</bdi></span></label>
+    <label class="pp-check gbk-agree"><input type="checkbox" name="agreed" value="yes"{% if error %} aria-describedby="guestbook-error" data-guestbook-focus{% endif %}><span>Publish this answer, signed as <bdi>{{ preview.shown_as }}</bdi> on {{ preview.day|date:"F j, Y" }}, and keep it in the archive</span></label>
     {% if error %}<div class="pp-field__errors" id="guestbook-error" role="alert"><p class="pp-field__error">{{ error }}</p></div>{% endif %}
     <div class="gbk-actions">
-        <button class="pp-cta" type="submit" name="step" value="agree">{% if preview.again %}Show it again{% else %}Sign{% endif %}</button>
+        <button class="pp-cta" type="submit" name="step" value="agree">{% if preview.again %}Agree again{% else %}Sign{% endif %}</button>
         {% if not preview.again %}<button class="pp-cta pp-cta--ghost" type="submit" name="step" value="edit">Change it</button>{% endif %}
     </div>
 </form>

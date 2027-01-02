@@ -1449,10 +1449,8 @@ def test_the_admin_reads_and_writes_eastern_time(client, day, utc_hour):
 def test_each_position_offers_only_its_own_fields(client):
     _superuser(client)
     add = client.get(reverse('admin:anniversary_anniversaryentry_add'))
-    assert set(add.context['adminform'].form.fields) == {'position', 'seen', 'change_question'}
+    assert set(add.context['adminform'].form.fields) == {'position', 'seen'}
     rows = make_campaign()
-    for page in (add, *(client.get(_admin_url(row)) for row in rows.values())):
-        assert 'name="change_question"' not in page.content.decode(), 'offered only once signing has begun'
 
     def fields(n):
         return set(client.get(_admin_url(rows[n])).context['adminform'].form.fields)

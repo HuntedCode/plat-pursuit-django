@@ -1,36 +1,56 @@
-from django.contrib.auth import get_user_model
-from django.core.management.base import BaseCommand
-from django.db import transaction
-from django.db.models import Exists, OuterRef
+from django.core.management.base import BaseCommand, CommandError
+from django.db import connection, transaction
+from django.utils import timezone
 
-from guestbook import watch
-from guestbook.models import GuestbookSettings, IdentityVersion, Signature, SignatureReport
-from trophies.models import Profile
+from guestbook import services
+from guestbook.models import GuestbookSettings, OpenPreview, Signature
 
 
 class Command(BaseCommand):
-    help = ('Make the guestbook safe to switch on again after older code has run, or after the database was restored from a backup. '
-            'Switches it off, erases what deleted accounts left behind, and checks that the database is keeping watch. After a '
-            'restore use --hold: nobody can tell who has withdrawn or changed since the backup was made.')
+    help = ('Run after the database was restored from a backup, before the site is opened again. Switches the guestbook off, makes every '
+            'agreement and preview from before this moment void, and hides each signature until its writer agrees to it again. With '
+            '--closed, first erases those the lost database says were withdrawn, declined or taken down.')
 
     def add_arguments(self, parser):
-        parser.add_argument('--hold', action='store_true', help='Hide every signature until its writer agrees to it again.')
+        parser.add_argument('--closed', metavar='FILE', help=(
+            'The closed signatures of the database that was replaced, one to a line, as "account entry try outcome". How to get them: '
+            '"Restoring the database" in docs/features/anniversary-guestbook.md.'))
 
     @transaction.atomic
-    def handle(self, *, hold, **options):
+    def handle(self, *, closed=None, **options):
         GuestbookSettings.hold()
-        for switches in GuestbookSettings.objects.all():
-            switches.accepting = switches.showing = False
-            switches.save()
-        gone = ~Exists(get_user_model().objects.filter(pk=OuterRef('user_id')))
-        erased = Signature.objects.filter(gone).delete()[1].get('guestbook.Signature', 0)
-        unsigned = SignatureReport.objects.filter(~Exists(get_user_model().objects.filter(pk=OuterRef('reporter_id'))), reporter_id__isnull=False)
-        unsigned = unsigned.update(reporter=None, details='')
-        IdentityVersion.objects.filter(~Exists(Profile.objects.filter(pk=OuterRef('pk')))).delete()
-        kept = watch.is_kept()
-        held = Signature.objects.live().exclude(identity_version=None).update(identity_version=None) if hold or not kept else 0
-        self.stdout.write(f'Both switches are off. Erased, because the account is gone: {erased} signatures, and the name and words on '
-                          f'{unsigned} reports. Hidden until the writer agrees again: {held}.')
-        if not kept:
-            self.stdout.write('THE DATABASE IS NOT KEEPING WATCH, so nobody knows what changed meanwhile and every signature is held. Run '
-                              '"migrate guestbook 0001" and then "migrate guestbook", and this command again.')
+        with connection.cursor() as cursor:      # waits for anybody signing or deciding right now, and nobody starts until this is done
+            tables = ', '.join(connection.ops.quote_name(model._meta.db_table) for model in (OpenPreview, Signature))
+            cursor.execute(f'LOCK TABLE {tables} IN EXCLUSIVE MODE')
+        erased, missing = self._close(closed) if closed else (0, [])
+        OpenPreview.objects.all().delete()
+        switches = GuestbookSettings.load()
+        switches.accepting = switches.showing = False
+        switches.recovered_at = timezone.now()
+        switches.save()
+        self.stdout.write(f'Both switches are off and every open preview is void. Erased, because they were closed after the backup was made: {erased}. '
+                          f'Hidden until the writer agrees again: {Signature.objects.live().count()}.')
+
+        if missing:
+            self.stdout.write(f'Taken down since, but made after the backup, so nothing here stops these accounts from signing again: {", ".join(missing)}. '
+                              'To stop one, restrict it on its staff page.')
+
+    @staticmethod
+    def _close(path):
+        """By account, entry and try, never by number: a restored database gives the same numbers out again."""
+        erased, missing, outcomes = 0, [], set(Signature.Status.values) - set(Signature.LIVE)
+        with open(path, encoding='utf-8') as lines:
+            for number, line in enumerate(lines, 1):
+                match line.split():
+                    case []:
+                        continue
+                    case [user, position, attempt, outcome] if outcome in outcomes and all(map(str.isdecimal, (user, position, attempt))):
+                        signature = Signature.objects.filter(user_id=user, position=position, attempt=attempt).first()
+                        if signature is None and outcome == Signature.Status.REMOVED:
+                            missing.append(f'account {user} on entry {position}')
+                        elif signature and signature.is_live:
+                            services.close(signature, outcome)
+                            erased += 1
+                    case _:
+                        raise CommandError(f'Line {number} is not "account entry try outcome". Nothing was changed.')
+        return erased, missing

@@ -8,7 +8,7 @@ from allauth.account.views import ConfirmEmailView, EmailVerificationSentView, S
 from django.conf import settings
 from django.core import signing
 from django.core.cache import cache
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django.db.models import Case, Count, IntegerField, Q, Value, When
 from django.db.models.functions import Lower
 from django.utils import timezone
@@ -145,7 +145,7 @@ class SettingsView(LoginRequiredMixin, View):
         return render(request, self.template_name, self._context(request, password_form))
 
     def _context(self, request, password_form=None):
-        from guestbook.models import Signature
+        from guestbook import rules as guestbook
         from users.services.marks import worn_level_dict
         from trophies.models import UserConceptRating
         profile = getattr(request.user, 'profile', None)
@@ -173,7 +173,7 @@ class SettingsView(LoginRequiredMixin, View):
             'deletion_grace_until': membership.grace_until if membership.state == 'grace' else None,
             'has_blurbs': has_blurbs,
             # The one way to withdraw that is always there, whatever the guestbook's switches say.
-            'has_signatures': Signature.objects.live().filter(user=request.user).exists(),
+            'has_signatures': guestbook.has_signatures(request.user),
         }
 
     @staticmethod
@@ -309,18 +309,14 @@ class SettingsView(LoginRequiredMixin, View):
         - Game lists are DELETED outright (names, descriptions and notes are prose, and the
           profile survives to be re-linked, so leaving them hands a stranger who later
           verifies that PSN handle the previous owner's private lists).
-        - Guestbook signatures are ERASED, as the account's row goes, by the database itself
-          (`guestbook/migrations/0003_erase_with_account.py`).
+        - Guestbook signatures, and reports sent about others, are ERASED as the account's row goes, by the database
+          itself (`guestbook/migrations/0001_time_capsule.py`).
         - The user row and everything personal cascade away (allauth emails, tenure periods).
 
         Guards: cancel-first membership check re-verified server-side (the template hides the
         form when blocked, but templates are not access control), password re-entry behind the
         same throttle shape as the password action, CSRF via the normal form path.
         """
-        from core.models import EmailLog
-        from gamelists.models import GameList
-        from trophies.models import BlurbReport, UserConceptRating
-
         # Staff first, before anything destructive: moderation history PROTECTs its moderator
         # FK ("never delete moderator history"), so a staff self-delete would 500 mid-flow.
         # Staff offboarding is a by-hand process anyway.
@@ -353,9 +349,28 @@ class SettingsView(LoginRequiredMixin, View):
 
         user = request.user
         profile = getattr(user, 'profile', None)
+        try:
+            self._erase(request, profile)
+        except DatabaseError as error:
+            # Not `exception`: the database's own message can quote the row it stopped at.
+            logger.error('Account deletion FAILED and was undone: user %s (%s)', user.pk, type(error).__name__)
+            messages.error(request, 'Something went wrong, so nothing has been deleted and your account is as it was. Please try '
+                                    'again in a few minutes. If it keeps happening, write to support@platpursuit.com.')
+            return redirect('settings')
+        return redirect('account_deleted')
+
+    @staticmethod
+    def _erase(request, profile):
+        """Everything deletion does, or nothing."""
+        from core.models import EmailLog
+        from gamelists.models import GameList
+        from trophies.models import BlurbReport, UserConceptRating
+
+        user = request.user
         # One transaction for every irreversible step: a failure anywhere rolls the whole
-        # thing back rather than leaving a half-destroyed, logged-out account. The logout is
-        # inside on purpose -- the session flush is a DB write and belongs to the same fate.
+        # thing back rather than leaving a half-destroyed account. The logout waits until it
+        # has committed: some of the database's own checks only run then, and a deletion that
+        # was undone must leave the member signed in, to try again.
         with transaction.atomic():
             if profile is not None:
                 # Dismissed with the same bookkeeping the admin's own dismiss action writes
@@ -388,11 +403,12 @@ class SettingsView(LoginRequiredMixin, View):
 
             logger.info("Account deletion: user %s (profile %s)", user.pk,
                         profile.pk if profile else None)
-            # Log out BEFORE the delete so the session stops referencing a row that is
-            # about to go; the goodbye page renders anonymously.
-            logout(request)
-            user.delete()
-        return redirect('account_deleted')
+            # A copy is deleted, so that `request.user` is still somebody if this fails. There is none
+            # left when this press waited for another one that did the same.
+            account = CustomUser.objects.filter(pk=user.pk).first()
+            if account is not None:
+                account.delete()
+        logout(request)
 
 
 @login_required

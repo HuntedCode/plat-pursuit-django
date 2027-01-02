@@ -180,7 +180,7 @@
             <div class="stg-row">
                 <div class="stg-row__say">
                     <span class="stg-row__name">Guestbook signatures</span>
-                    <span class="stg-row__sub">See what you signed, or withdraw it.</span>
+                    <span class="stg-row__sub">See what you signed, or withdraw it. Unlinking your PSN account does not remove it.</span>
                 </div>
                 <a href="{% url 'guestbook_mine' %}" class="pp-cta pp-cta--ghost">Your signatures</a>
             </div>
@@ -240,7 +240,7 @@
                 <span class="stg-danger__sub">
                     Permanent. Your PSN profile and ratings stay public.
                     {% if has_blurbs %}Your written quick takes are erased, so <a href="{% url 'export_quick_takes' %}">download a copy</a> first if you want to keep them.{% endif %}
-                    {% if has_signatures %}Your guestbook signatures are erased.{% endif %}
+                    {% if has_signatures %}Your guestbook signatures are erased from the site.{% endif %}
                     {% if deletion_grace_until %}Your remaining membership time (through {{ deletion_grace_until|date:"F j, Y" }}) ends now and cannot be refunded.{% endif %}
                 </span>
             </div>

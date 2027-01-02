@@ -68,7 +68,7 @@ PlatPursuit has custom management commands in 9 Django apps: `trophies` (most of
 
 | Command | Purpose | Key Arguments | Example |
 |---------|---------|---------------|---------|
-| `recover_guestbook` | Make the [guestbook](../features/anniversary-guestbook.md) safe to switch on again after older code ran or a backup was restored: switches it off, erases what deleted accounts left, checks the database triggers. Safe to run again. | `--hold` (after a restore: hide every signature until its writer agrees again) | `python manage.py recover_guestbook --hold` |
+| `recover_guestbook` | After the database was restored from a backup, before the site is opened: switches the [guestbook](../features/anniversary-guestbook.md#restoring-the-database) off, makes every earlier preview and agreement void, and hides each signature until its writer agrees again. Not needed after a code rollback. Safe to run again. | `--closed FILE` (what the lost database says was withdrawn, declined or taken down, to erase again) | `python manage.py recover_guestbook --closed closed.txt` |
 
 ### core
 

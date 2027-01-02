@@ -1,16 +1,19 @@
 """The guestbook in a real browser: under a chapter, at the narrowest phones, by keyboard, without JavaScript, and when a
 press fails. `tests/engine/test_anniversary_browser.py` explains the harness and owns the fixtures."""
+import datetime as dt
 from urllib.parse import parse_qs
 
 import pytest
+from django.utils import timezone
 
 from anniversary.models import OPENING, AnniversaryEntry
 from guestbook import services
-from guestbook.models import IdentityVersion, Signature
+from guestbook.models import GuestbookSettings, Signature
 from tests.anniversary_campaign import release
 from tests.engine.test_anniversary_browser import HUB, ORIGIN, _choose, _heading, _settled, outside_the_loop
 from tests.engine.test_anniversary_browser import campaign, open_page, pytestmark, site  # noqa: F401 -- fixtures, and the browser skip
-from tests.guestbook_helpers import address, approve, member, question, set_switches
+from tests.guestbook_helpers import address, approve, member, placeholder_deadline, question, set_switches, signature_by  # noqa: F401 -- a fixture
+from trophies.models import Profile
 
 #: A long question, and an answer as long as one may be, in words and without a break.
 LONG_QUESTION = ('Placeholder question words that go on and on ' * 3)[:117] + '?'
@@ -55,10 +58,7 @@ def book(campaign, posting):
 
 def _approved(text, name='Placeholder-Two', n=3):
     with outside_the_loop():
-        who = member(name)
-        IdentityVersion.objects.create(profile=who)
-        Signature.objects.create(user=who.user, profile=who, position=n, attempt=1, text=text, shown_as=name, status='approved', consent_version=1,
-                                 psn_account=who.account_id, identity_version=0, question=AnniversaryEntry.objects.get(position=n).prompt, consented_at=release(7))
+        signature_by(member(name), n, text)
 
 
 def _reach(page):
@@ -249,7 +249,7 @@ def test_right_to_left_words_and_the_name_keep_to_themselves(book, open_page):
     _reach(page)
     quote, name = page.locator('.gbk-row blockquote'), page.locator('.gbk-row figcaption')
     assert quote.evaluate('e => getComputedStyle(e).direction') == 'rtl' and name.evaluate('e => getComputedStyle(e).direction') == 'ltr'
-    assert name.inner_text() == 'Placeholder-Two'
+    assert name.inner_text() == 'Signed as Placeholder-Two on March 19, 2032'
 
 
 @pytest.mark.parametrize('n', [OPENING, 7, 8])
@@ -261,18 +261,18 @@ def test_every_kind_of_page_has_room_for_it(book, open_page, n):
         assert _too_wide(page) == []
 
 
-def test_hidden_signatures_can_be_shown_again(book, open_page):
+def test_a_signature_held_after_a_recovery_can_be_agreed_to_again(book, posting, open_page):
     with outside_the_loop():
-        made = services.agree(book.user, services.preview(book.user, services.rules.find(3), 'Mine.'))
-        approve(made.pk)
-        book.refresh_from_db()
-        book.display_psn_username = 'Placeholder-New'
-        book.save(update_fields=['display_psn_username'])
+        approve(services.agree(book.user, services.preview(book.user, services.rules.find(3), 'Mine.')).pk)
+        was = str(Signature.objects.get().signed_on)
+        GuestbookSettings.objects.update(recovered_at=timezone.now())
+        Profile.objects.get(pk=book.pk).unlink_user()
+    posting.now += dt.timedelta(minutes=1)
     page = open_page(f'{HUB}3/', width=375)
     _reach(page)
-    page.get_by_role('button', name='Show it again').click()
+    page.get_by_role('button', name='Look at it again').click()
     page.get_by_text('Check it before you sign').wait_for()
-    assert page.locator('form figcaption').inner_text() == 'Placeholder-New'
+    assert page.locator('form figcaption time').get_attribute('datetime') == was
     page.get_by_role('checkbox').check()
-    page.get_by_role('button', name='Show it again').click()
+    page.get_by_role('button', name='Agree again').click()
     page.get_by_text('Waiting for review').wait_for()

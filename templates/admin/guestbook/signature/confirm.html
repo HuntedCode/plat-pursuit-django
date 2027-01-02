@@ -7,7 +7,7 @@
     <input type="hidden" name="confirmed" value="yes">
     <ul>
         {% for signature, reviewed, version in rows %}
-        <li><input type="hidden" name="{{ checkbox }}" value="{{ signature.pk }}"><input type="hidden" name="{{ reviewed }}" value="{{ version }}">{{ signature.get_position_display }}: <q dir="auto">{{ signature.text }}</q> <bdi>{{ signature.shown_as }}</bdi></li>
+        <li><input type="hidden" name="{{ checkbox }}" value="{{ signature.pk }}"><input type="hidden" name="{{ reviewed }}" value="{{ version }}">{{ signature.get_position_display }}: <q dir="auto">{{ signature.text }}</q> <bdi>{{ signature.shown_as }}</bdi>, {{ signature.signed_on }}</li>
         {% endfor %}
     </ul>
     <input type="submit" value="Yes, erase them">

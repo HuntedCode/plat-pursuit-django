@@ -1,4 +1,4 @@
-"""The founder's desk: only what was read can be decided, the switches keep their word, and a settled question stays as it is."""
+"""The founder's desk: only what was read can be decided, the switches keep their word, and an answered question stays as it is."""
 import datetime as dt
 
 import pytest
@@ -11,9 +11,9 @@ from guestbook.admin import REPORTS_SHOWN, SignatureAdmin
 from guestbook.models import GuestbookSettings, Signature, SignatureReport
 from tests.anniversary_campaign import change, release
 from tests.engine.test_anniversary import _admin_url, _form_data, at
-from tests.engine.test_guestbook import ALL_OUT, QUEUE, WEEK, _private, _public, _signed, owner  # noqa: F401 -- `owner` is a fixture
+from tests.engine.test_guestbook import ALL_OUT, QUEUE, WEEK, _public, _signed, owner  # noqa: F401 -- `owner` is a fixture
 from tests.factories import UserFactory
-from tests.guestbook_helpers import make_guestbook, member, on_the_list, question, set_switches
+from tests.guestbook_helpers import decline, make_guestbook, member, on_the_list, placeholder_deadline, question, set_switches, signature_by  # noqa: F401 -- a fixture
 
 pytestmark = pytest.mark.django_db
 
@@ -60,13 +60,12 @@ def test_each_one_is_ticked_by_hand(owner):
 
 @pytest.mark.parametrize('action', ['approve', 'decline'])
 def test_a_page_from_before_it_was_agreed_to_again_decides_nothing(owner, action):
-    """Same words, same name, same row: but hidden and agreed to afresh since the founder read it."""
+    """Same words, same name, same row: but held and agreed to afresh since the founder read it."""
     make_guestbook()
     signature = _signed(approved=False)
     old_page = owner.get(QUEUE)
-    _private(signature.profile)
-    _private(signature.profile, False)
-    with at(ALL_OUT):
+    GuestbookSettings.objects.update(recovered_at=ALL_OUT)
+    with at(ALL_OUT + WEEK):
         services.agree(signature.user, services.preview_again(signature.user, rules.find(3)))
     assert 'Left alone: 1.' in _press(owner, action, on_the_list(old_page, signature))
     assert Signature.objects.get().status == 'pending'
@@ -122,14 +121,13 @@ def test_reports_the_list_has_no_room_for_wait_their_turn(owner):
         assert SignatureReport.objects.filter(handled_at=None).count() == left
 
 
-def test_taking_down_keeps_nothing_a_reporter_wrote(owner):
-    """They may have quoted the answer, and a take-down keeps no copy of it."""
+def test_taking_down_deletes_what_was_reported(owner):
+    """It may quote the answer, and a take-down keeps no copy of that."""
     make_guestbook()
     signature = _signed(text='Erase this.')
     _report(signature, 'It says "Erase this."')
     assert 'Taken down: 1.' in _press(owner, 'take_down', on_the_list(owner.get(QUEUE, {'show': 'all'}), signature))
-    report = SignatureReport.objects.get()
-    assert (report.details, report.reporter, report.reason) == ('', None, 'spam') and report.handled_at
+    assert not SignatureReport.objects.exists()
 
 
 def test_a_take_down_takes_a_report_nobody_read_with_it(owner):
@@ -139,7 +137,7 @@ def test_a_take_down_takes_a_report_nobody_read_with_it(owner):
     page = owner.get(QUEUE, {'show': 'all'})
     _report(signature, 'Sent a moment later.')
     assert 'Taken down: 1.' in _press(owner, 'take_down', on_the_list(page, signature))
-    assert SignatureReport.objects.values_list('details', 'handled_at__year').get()[0] == ''
+    assert not SignatureReport.objects.exists()
 
 
 # ── What the list says ────────────────────────────────────────────────────────────────────────────────────────
@@ -172,66 +170,73 @@ def test_hidden_rows_do_not_cost_a_query_each(owner):
         with at(ALL_OUT), CaptureQueriesContext(connection) as queries:
             assert owner.get(QUEUE, {'show': 'hidden'}).content.decode().count('Hidden: ') >= 1
         return len(queries)
-    _private(_signed(member('Placeholder-00')).profile)
+    GuestbookSettings.objects.update(recovered_at=ALL_OUT)
+    signature_by(member('Placeholder-00'))
+    cost()      # the first look also loads what the site keeps
     one = cost()
     for n in range(1, 5):
-        _private(_signed(member(f'Placeholder-{n:02}')).profile)
+        signature_by(member(f'Placeholder-{n:02}'))
     assert cost() == one
 
 
-# ── The switches and the week ─────────────────────────────────────────────────────────────────────────────────
-
-def test_switching_off_and_on_again_never_moves_the_last_day():
-    with at(release(2)):
-        make_guestbook()
-    for day, accepting in ((3, False), (5, True), (8, False), (9, True)):
-        with at(release(day)):
-            set_switches(accepting=accepting)
-    assert GuestbookSettings.load().first_accepted_at == release(2)
-    ends = release(7) + WEEK
-    for now, is_open in ((ends - dt.timedelta(seconds=1), True), (ends, False)):
-        with at(now):
-            assert rules.find(3).is_open is is_open
-
-
-def test_showing_alone_does_not_start_the_week():
-    with at(release(2)):
-        make_guestbook(accepting=False)
-    assert GuestbookSettings.load().first_accepted_at is None
-
-
-# ── A settled question ────────────────────────────────────────────────────────────────────────────────────────
+# ── An answered question ────────────────────────────────────────────────────────────────────────────────────────
 
 def _save_prompt(client, n, prompt, **extra):
     url = _admin_url(AnniversaryEntry.objects.get(position=n))
     return client.post(url, _form_data(client.get(url)) | {'prompt': prompt, **extra})
 
 
-def test_a_question_can_be_reworded_freely_until_signing_has_opened(owner):
-    make_guestbook(accepting=False, showing=False)
-    page = owner.get(_admin_url(AnniversaryEntry.objects.get(position=3))).content.decode()
-    assert 'change_question' not in page
-    assert _save_prompt(owner, 3, 'Reworded?').status_code == 302
-    assert AnniversaryEntry.objects.get(position=3).prompt == 'Reworded?'
+def _prompt(n=3):
+    return AnniversaryEntry.objects.get(position=n).prompt
+
+
+def test_a_question_can_be_reworded_until_somebody_answers_it(owner):
+    make_guestbook()
+    assert _save_prompt(owner, 3, 'Reworded?').status_code == 302 and _prompt() == 'Reworded?'
+    _signed(n=4)
+    assert _save_prompt(owner, 3, 'Once more?').status_code == 302 and _prompt() == 'Once more?', 'each entry has its own'
 
 
 @pytest.mark.parametrize('n', [0, 3, 7, PLATINUM])
-def test_once_signing_has_opened_changing_a_question_warns_first(owner, n):
+@pytest.mark.parametrize('answer', ['waiting', 'approved', 'closed'])
+def test_an_answered_question_cannot_be_changed(owner, n, answer):
+    """From the first answer on, one nobody has read yet and one that is erased included. There is no way around it in the form."""
     make_guestbook()
-    signature = _signed(n=n, text='To the old words.')
+    signature = _signed(n=n, text='To these words.', approved=answer == 'approved')
+    if answer == 'closed':
+        decline(signature.pk)
     set_switches(accepting=False)
-    refused = _save_prompt(owner, n, 'Reworded?')
-    said = refused.content.decode()
-    assert refused.status_code == 200 and 'hides the answers it has now: 1.' in said and 'name="change_question"' in said and 'Reworded?' in said
-    assert AnniversaryEntry.objects.get(position=n).prompt == question(n) and 'To the old words.' in _public(n)
-    assert _save_prompt(owner, n, 'Reworded?', change_question='on').status_code == 302
-    assert 'To the old words.' not in _public(n)
-    assert _save_prompt(owner, n, question(n), change_question='on').status_code == 302
-    assert 'To the old words.' in _public(n) and Signature.objects.get().pk == signature.pk
+    for reworded in ('Reworded?', ''):
+        refused = _save_prompt(owner, n, reworded, change_question='on')
+        assert refused.status_code == 200 and 'so it stays as it was: ' + question(n) in refused.content.decode()
+        assert _prompt(n) == question(n)
+    assert ('To these words.' in _public(n)) is (answer == 'approved')
 
 
-def test_everything_else_about_an_entry_still_saves_once_signing_has_opened(owner):
+def test_an_entry_deleted_and_entered_again_takes_only_the_question_that_was_answered(owner):
     make_guestbook()
+    _signed(text='To these words.')
+    change(3, prompt='')
+    assert _save_prompt(owner, 3, 'Another?').status_code == 200 and _prompt() == ''
+    assert _save_prompt(owner, 3, question(3)).status_code == 302 and 'To these words.' in _public()
+
+
+def test_a_question_waits_when_the_guestbook_cannot_be_asked_and_everything_else_saves(owner, caplog):
+    make_guestbook()
+    _signed(text='Placeholder words.')
+    url = _admin_url(AnniversaryEntry.objects.get(position=3))
+    with connection.cursor() as cursor:
+        cursor.execute('ALTER TABLE guestbook_signature RENAME TO guestbook_elsewhere')
+    refused = _save_prompt(owner, 3, 'Reworded?')
+    assert refused.status_code == 200 and 'cannot be changed right now' in refused.content.decode() and _prompt() == question(3)
+    assert 'could not say whether a question has been answered (ProgrammingError)' in caplog.text and 'Placeholder words' not in caplog.text
+    assert owner.post(url, _form_data(owner.get(url)) | {'body': 'Reworded body.'}).status_code == 302
+    assert AnniversaryEntry.objects.get(position=3).body == 'Reworded body.'
+
+
+def test_everything_else_about_an_entry_still_saves_once_it_has_been_answered(owner):
+    make_guestbook()
+    _signed()
     url = _admin_url(AnniversaryEntry.objects.get(position=3))
     assert owner.post(url, _form_data(owner.get(url)) | {'body': 'Reworded body.'}).status_code == 302
     assert AnniversaryEntry.objects.get(position=3).body == 'Reworded body.'

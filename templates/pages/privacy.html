@@ -29,7 +29,7 @@ When the policy's substance changes, move "Last updated". {% endcomment %}
             <ul>
                 <li><strong>Account Information:</strong> When you create an account, we collect your email address and username.</li>
                 <li><strong>PlayStation Network Data:</strong> When you link your PSN account, we collect your PSN username and publicly available trophy data through the PlayStation Network API.</li>
-                <li><strong>User-Generated Content:</strong> Any game ratings, written quick takes, guestbook signatures, or game lists you make on our platform. A guestbook signature is a short answer shown with your PSN ID.</li>
+                <li><strong>User-Generated Content:</strong> Any game ratings, written quick takes, guestbook signatures, or game lists you make on our platform. A guestbook signature is a short answer, kept with your PSN ID and the date as they were when you signed.</li>
                 <li><strong>Discord Linking:</strong> If you connect your Discord account, we store your Discord user ID so our bot can grant server roles that match your standing here. Unlinking is available any time through the bot.</li>
             </ul>
 
@@ -57,7 +57,7 @@ When the policy's substance changes, move "Last updated". {% endcomment %}
             <p>We use the following third-party services that may collect information:</p>
 
             <h3>PlayStation Network API</h3>
-            <p>We retrieve publicly available trophy and profile data from Sony's PlayStation Network. This data is used solely to provide trophy tracking features.</p>
+            <p>We retrieve publicly available trophy and profile data from Sony's PlayStation Network. We use it to provide trophy tracking and the community features you choose to use. If you sign the anniversary guestbook, the signature keeps a copy of your PSN ID as it was that day.</p>
 
             <h3>Stripe and PayPal</h3>
             <p>For memberships and fundraiser donations, we use Stripe and PayPal for payment processing. Your card and bank details never touch our servers. Their use of your personal information is governed by the <a href="https://stripe.com/privacy" target="_blank" rel="noopener noreferrer">Stripe Privacy Policy</a> and the <a href="https://www.paypal.com/us/legalhub/privacy-full" target="_blank" rel="noopener noreferrer">PayPal Privacy Statement</a>. We keep our own records of your membership status, billing history, and donations (never your payment card details) so your perks work and your support is credited.</p>
@@ -77,18 +77,19 @@ When the policy's substance changes, move "Last updated". {% endcomment %}
                 <li>Your sign-in, email address, and personal account data are permanently removed.</li>
                 <li>Your PSN trophy history remains public, the same as any hunter who never registered, and your game ratings stay with it so community averages stay honest.</li>
                 <li>Your written quick takes are erased permanently. We offer you a download of them before you confirm.</li>
-                <li>Your guestbook signatures are erased from the site. Any reports you sent about other signatures stay, without your name or your words.</li>
+                <li>Your guestbook signatures, and any reports you sent about other signatures, are erased from the site.</li>
                 <li>Stripe and PayPal retain their own transaction records, as payment processors are required to.</li>
             </ul>
             <p>Guestbook signatures work like this:</p>
             <ul>
                 <li>We read each one before it is shown. Until then only you and the site owner can see it.</li>
-                <li>Once approved it is public, with your PSN ID, and stays in the archive after signing closes.</li>
+                <li>To sign, you need a linked PSN account with public trophy history. We check that when you preview and when you sign.</li>
+                <li>Once approved it is public, with the PSN ID and the date you signed with, and stays in the archive after signing closes. It is plain text, not a link to your profile.</li>
+                <li>It belongs to your website account and is a record of the day. Renaming, making your trophies private, or unlinking your PSN account does not change it, hide it or remove it. Withdrawing it does.</li>
                 <li>We approve it, decline it, or take it down. We never change its words.</li>
-                <li>You can withdraw one at any time from your Settings page, even after signing closes. Its words and your PSN ID are erased from the site straight away. The same happens if we decline it or take it down.</li>
-                <li>After that we keep a record without the words: which question, what happened, and when. We use it only to show you what happened and to work out whether you can answer that question again. It goes when you delete your account.</li>
-                <li>If your PSN ID, your PSN link or your trophy privacy changes, it is hidden until you agree to show it again. To notice, we keep your PSN account number with it, and never show it.</li>
-                <li>If you report a signature, only the site owner sees your report. What you wrote is erased once the report is dealt with, and your name is removed from it once the signature is closed.</li>
+                <li>You can withdraw one at any time from your Settings page, even after signing closes, and without a linked PSN account. Once signing has closed you cannot sign again in its place. Its words, your PSN ID and the date you signed are erased from the site straight away, with any reports about it. The same happens if we decline it or take it down.</li>
+                <li>After that we keep a record without the words: your account, which question, what happened, and when. We use it only to show you what happened and to work out whether you can answer that question again. It goes when you delete your account.</li>
+                <li>If you report a signature, only the site owner sees your report. What you wrote is erased once the report is dealt with. The rest of the report is erased when the signature is closed, or when you delete your account.</li>
                 <li>Our database backups may keep erased words until those backups are replaced. We use backups only to repair the site. If we ever have to restore one, we hide every signature in it until its writer agrees to show it again.</li>
             </ul>
 

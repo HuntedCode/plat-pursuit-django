@@ -17,18 +17,15 @@ from django.db.models import Count, Exists, OuterRef, Prefetch, Q, Subquery
 from django.db.models.functions import Coalesce
 from django.http import HttpResponseRedirect
 from django.template.response import TemplateResponse
-from django.utils import dateformat, timezone
+from django.utils import dateformat
 from django.utils.html import format_html, format_html_join
 
-from anniversary.campaign import EASTERN, Campaign
 from anniversary.models import AnniversaryEntry
 
-from . import rules, services, watch
+from . import rules, services
 from .models import GuestbookSettings, Signature, SignatureReport
 
 STALE = 'The switches have been saved since you opened this page, so this press saved nothing. Open it again and look first.'
-UNWATCHED = ('The database is not keeping track of changed PSN IDs and deleted accounts, so the guestbook cannot be switched on. See '
-             '"Turning it off, and rolling back" in docs/features/anniversary-guestbook.md.')
 #: How many of a signature's open reports the list shows. Any others take their place once these are dealt with.
 REPORTS_SHOWN = 10
 
@@ -52,38 +49,35 @@ class SwitchesForm(forms.ModelForm):
         GuestbookSettings.hold()
         if cleaned.get('seen', '') != self._saved(GuestbookSettings.objects):
             raise ValidationError(STALE)
-        turned_on = any(cleaned.get(name) and not getattr(self.instance, name) for name in ('accepting', 'showing'))
-        if turned_on and not watch.is_kept():      # switching one off must always work
-            raise ValidationError(UNWATCHED)
         return cleaned
 
 
 @admin.register(GuestbookSettings)
 class GuestbookSettingsAdmin(admin.ModelAdmin):
     form = SwitchesForm
-    fields = ['accepting', 'showing', 'first_accepted_at', 'closes', 'seen']
-    readonly_fields = ['first_accepted_at', 'closes']
+    fields = ['accepting', 'showing', 'closes', 'recovered_at', 'seen']
+    readonly_fields = ['closes', 'recovered_at']
     list_display = ['__str__', 'accepting', 'showing', 'closes']
 
     def has_add_permission(self, request):
         return super().has_add_permission(request) and not GuestbookSettings.objects.exists()
 
+    def get_model_perms(self, request):
+        """For the admin's menu, which is on every one of its pages: none of them may need this table. So no "Add" there, only on the list."""
+        return {'add': False, 'change': True, 'delete': False, 'view': True} if request.user.is_superuser else {}
+
     def has_delete_permission(self, request, obj=None):
-        return False      # it would forget when signing first opened, and give everyone another week
+        return False      # it would forget the last recovery, and show what is held since
 
     @admin.display(description='Signing closes')
     def closes(self, switches):
-        at = rules.closing_time(Campaign.load(), switches)
-        if at is None:
-            return 'Seven full days after the last two trophies open, or after signing first opens if that is later.'
-        return dateformat.format(timezone.localtime(at, EASTERN), 'M j, Y, g:i A') + ' Eastern, unless the last two open later than planned.'
+        return dateformat.format(rules.CLOSES_AT, 'M j, Y, g:i A') + ' Eastern, whatever happens before.'
 
 
 class Queue(admin.SimpleListFilter):
     """What needs doing, first. The list opens on what is waiting."""
     title = 'show'
     parameter_name = 'show'
-    WAITING = 'waiting'
 
     def lookups(self, request, model_admin):
         return [('reported', 'Reported'), ('public', 'Public now'), ('hidden', 'Hidden'), ('closed', 'Closed'), ('all', 'Everything')]
@@ -117,7 +111,7 @@ class ReportInline(admin.TabularInline):
 
 @admin.register(Signature)
 class SignatureAdmin(admin.ModelAdmin):
-    list_display = ['entry', 'text', 'shown_as', 'question', 'state', 'reported', 'created_at']
+    list_display = ['entry', 'text', 'shown_as', 'question', 'state', 'reported', 'signed_on']
     list_display_links = ['entry']
     list_filter = [Queue, 'position']
     search_fields = ['shown_as', 'text']
@@ -125,8 +119,7 @@ class SignatureAdmin(admin.ModelAdmin):
     list_per_page = 50
     actions = ['approve', 'decline', 'take_down', 'dismiss_reports']
     inlines = [ReportInline]
-    fields = ['position', 'question', 'text', 'shown_as', 'state', 'attempt', 'consented_at', 'consent_version', 'created_at',
-              'decided_at']
+    fields = ['position', 'question', 'text', 'shown_as', 'state', 'attempt', 'signed_on', 'consented_at', 'consent_version', 'decided_at']
 
     def has_add_permission(self, request):
         return False
@@ -143,14 +136,14 @@ class SignatureAdmin(admin.ModelAdmin):
         return actions
 
     def get_queryset(self, request):
-        """`is_current`: would it show, once approved? Answering today's question, under a name still agreed to."""
+        """`is_current`: would it show, once approved? Answering today's question, and agreed to since the last recovery."""
         asked = AnniversaryEntry.objects.filter(position=OuterRef('position'), prompt=OuterRef('question')).exclude(prompt='')
-        named = Signature.objects.filter(pk=OuterRef('pk')).under_their_name()
+        agreed = Signature.objects.filter(pk=OuterRef('pk')).agreed_since(GuestbookSettings.load().recovered_at)
         # Counted by itself: joined in, it would have the two checks above run again for every report.
         reports = SignatureReport.objects.filter(signature=OuterRef('pk'), handled_at=None).order_by().values(
             'signature').annotate(n=Count('pk')).values('n')
         return super().get_queryset(request).annotate(
-            is_asked=Exists(asked), is_current=Exists(asked) & Exists(named), open_reports=Coalesce(Subquery(reports), 0)
+            is_asked=Exists(asked), is_current=Exists(asked) & Exists(agreed), open_reports=Coalesce(Subquery(reports), 0)
         ).prefetch_related(Prefetch(
             'reports', SignatureReport.objects.filter(handled_at=None).order_by('pk')[:REPORTS_SHOWN], to_attr='reports_shown'))
 
@@ -171,7 +164,7 @@ class SignatureAdmin(admin.ModelAdmin):
     @admin.display(description='State')
     def state(self, signature):
         if signature.is_live and not signature.is_current:
-            why = 'the member has to agree again' if signature.is_asked else 'the question changed'
+            why = 'the member has to agree again' if signature.is_asked else 'its question is not on the entry'
             return f'{signature.get_status_display()}. Hidden: {why}'
         return signature.get_status_display()
 
@@ -241,7 +234,7 @@ class SignatureAdmin(admin.ModelAdmin):
     @admin.action(description='Approve', permissions=['view'])
     def approve(self, request, queryset):
         self._decide(request, queryset, lambda pk, version, _: services.approve(pk, version), 'Approved',
-                     'something they depend on did: the PSN ID, its privacy, or the question.')
+                     'the member has to agree again, or the question is not there.')
 
     @admin.action(description='Decline and erase', permissions=['view'])
     def decline(self, request, queryset):

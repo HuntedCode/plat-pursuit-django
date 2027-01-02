@@ -17,7 +17,7 @@ from core.error_views import not_found
 from trophies.models import Profile
 
 from . import rules, services
-from .models import TEXT_MAX, Signature, SignatureReport
+from .models import TEXT_MAX, GuestbookSettings, Signature, SignatureReport
 
 PAGE_SIZE = 12
 DETAILS_MAX = SignatureReport._meta.get_field('details').max_length
@@ -25,7 +25,7 @@ DETAILS_MAX = SignatureReport._meta.get_field('details').max_length
 
 class _Page(View):
     """Never stored by a browser or the edge: a copy would outlive a withdrawal. The "not here" answer and the way
-    to signing in included."""
+    to signing in included. Nor listed by a search engine, which the header says for the parts htmx loads too: they have no head to say it in."""
 
     def turned_away(self, request):
         """The answer to give instead of this page, if any."""
@@ -36,6 +36,7 @@ class _Page(View):
         except Http404 as missing:
             response = not_found(request, missing)
         patch_cache_control(response, private=True, no_store=True)
+        response['X-Robots-Tag'] = 'noindex'
         patch_vary_headers(response, ['HX-Request'])
         return response
 
@@ -46,9 +47,9 @@ class GuestbookView(_Page):
 
     | Press              | `step`    | Answer                                                     |
     |--------------------|-----------|------------------------------------------------------------|
-    | Preview            | `preview` | The signature exactly as it would show. Nothing is stored   |
+    | Preview            | `preview` | The signature exactly as it would show                      |
     | Change it          | `edit`    | The form, with the words back in it                         |
-    | Show it again      | `again`   | The same answer under the PSN ID they have now               |
+    | Show it again      | `again`   | A held signature, to agree to once more                     |
     | Sign               | `agree`   | Stored, waiting for review                                  |
     """
 
@@ -109,21 +110,21 @@ class GuestbookView(_Page):
         found = book.signatures
         if older_than:
             found = found.filter(pk__lt=older_than)
-        found = list(found.only('pk', 'text', 'shown_as')[:PAGE_SIZE + 1])
+        found = list(found.only('pk', 'text', 'shown_as', 'signed_on')[:PAGE_SIZE + 1])
         return {'rows': found[:PAGE_SIZE], 'more': len(found) > PAGE_SIZE}
 
     def _show(self, book, older_than=None, **extra):
         user = self.request.user
-        profile = Profile.objects.filter(user=user).first() if user.is_authenticated else None
         context = {'book': book, 'limit': TEXT_MAX, 'older_than': older_than, **self._rows(book, older_than), **extra}
         if user.is_authenticated:
-            context |= {'standing': services.standing(user, book.entry, profile), 'why_not': services.why_not(profile)}
+            profile = Profile.objects.filter(user=user).first()
+            context |= {'standing': services.standing(user, book), 'why_not': services.why_not(profile)}
         template = 'guestbook/_guestbook.html' if self.request.htmx else 'guestbook/page.html'
         return render(self.request, template, context)
 
 
 class _Mine(_Page):
-    """Outside the Journey, so that withdrawing still works when signing has closed, when both switches are off, and when the
+    """Asks for the website account and nothing else. Outside the Journey, so that withdrawing still works when signing has closed, when both switches are off, and when the
     whole campaign is."""
 
     def turned_away(self, request):
@@ -138,11 +139,11 @@ class MySignaturesView(_Mine):
     def get(self, request):
         questions = dict(AnniversaryEntry.objects.values_list('position', 'prompt'))
         books = rules.every()
-        profile = Profile.objects.filter(user=request.user).first()
+        recovered_at = GuestbookSettings.load().recovered_at
 
         def row(signature):
-            hidden = services.why_hidden(signature, questions.get(signature.position), profile) if signature.is_live else ''
-            book = books.get(signature.position) if hidden in services.AGREE_AGAIN else None
+            hidden = services.why_hidden(signature, questions.get(signature.position), recovered_at) if signature.is_live else ''
+            book = books.get(signature.position) if hidden == 'held' else None
             return {'signature': signature, 'hidden': hidden, 'address': book.address if book else ''}
         return render(request, 'guestbook/mine.html', {'rows': [row(signature) for signature in _newest_of_each(request.user)]})
 
@@ -155,7 +156,8 @@ class WithdrawView(_Mine):
         return signature
 
     def get(self, request, pk):
-        return render(request, 'guestbook/withdraw.html', {'signature': self._signature(pk)})
+        return render(request, 'guestbook/withdraw.html', {
+            'signature': self._signature(pk), 'has_closed': rules.has_closed(), 'last_day': rules.last_day()})
 
     def post(self, request, pk):
         if services.withdraw(request.user, pk):
@@ -206,4 +208,4 @@ def _never_used():
 
 
 def _newest_of_each(user):
-    return list(Signature.objects.filter(user=user).with_theirs().order_by('position', '-attempt').distinct('position'))
+    return list(Signature.objects.filter(user=user).order_by('position', '-attempt').distinct('position'))
