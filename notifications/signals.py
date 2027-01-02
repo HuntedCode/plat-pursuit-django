@@ -227,11 +227,15 @@ def notify_platinum_earned(sender, instance, created, **kwargs):
 
 
 @receiver(post_save, sender=Profile)
-def notify_discord_linked(sender, instance, created, **kwargs):
+def notify_discord_linked(sender, instance, created, update_fields=None, **kwargs):
     """
     Triggered when Discord is verified for a profile.
-    Only notifies when is_discord_verified flips from False to True.
+    Only notifies when this save flips is_discord_verified from False to True. A save that leaves the field out (a sync's) may hold an old
+    True after the member unlinked, and has verified nothing.
     """
+    if update_fields is not None and 'is_discord_verified' not in update_fields:
+        return
+
     previous_verified = getattr(instance, '_previous_is_discord_verified', None)
 
     # Only notify if is_discord_verified flipped from False to True
