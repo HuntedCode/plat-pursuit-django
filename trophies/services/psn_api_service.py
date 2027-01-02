@@ -6,9 +6,9 @@ from django.utils import timezone
 from django.db import transaction, IntegrityError, OperationalError
 from tenacity import retry, stop_after_attempt, wait_fixed, retry_if_exception_type
 from collections import defaultdict
-from django.db.models import CASCADE, Count, Max, Min, Q
+from django.db.models import CharField, Count, Max, Min, Q, Value
 from trophies.services.psn_metadata_service import capture_title_stats_observation
-from trophies.models import Profile, Game, ProfileGame, ProfileTrophyGroup, Trophy, EarnedTrophy, Concept, TrophyGroup
+from trophies.models import APIAuditLog, Profile, Game, ProfileGame, ProfileTrophyGroup, Trophy, EarnedTrophy, Concept, TrophyGroup
 from psnawp_api.models.title_stats import TitleStats
 from psnawp_api.models.trophies import TrophyTitle, TrophyGroupSummary
 from trophies.discord_utils.discord_notifications import PLATINUM_NEWS_WINDOW, queue_platinum_announcement
@@ -51,6 +51,14 @@ PSN_PROFILE_FIELDS = (
     'trophy_level', 'progress', 'earned_trophy_summary', 'psn_history_public', 'last_synced',
 )
 
+# Any other field of a profile may say something a person decided or was given (a link, a perk, a role, a setting), so a row where one of
+# them is not at its default is never deleted as an empty duplicate. New fields count until they are listed here. A verification code is
+# listed because it cannot be used on a duplicate: the About Me text it is looked for in is saved on the other row.
+_SAYS_NOTHING = {
+    *PSN_PROFILE_FIELDS, 'id', 'created_at', 'country', 'country_code', 'flag', 'sync_status', 'sync_progress_value', 'sync_progress_target',
+    'verification_code', 'verification_expires_at',
+} - {'account_id'}
+
 
 class PsnApiService:
     """Service class for PSN API data processing and model updates."""
@@ -61,22 +69,17 @@ class PsnApiService:
         account_id = legacy["profile"].get("accountId")
         new_psn_username = legacy["profile"].get("onlineId").lower()
 
-        duplicate = None
         # Check if another profile already has this account_id (duplicate detection)
         if account_id and profile.account_id != account_id:
             existing_profile = Profile.objects.filter(account_id=account_id).exclude(id=profile.id).first()
 
             if existing_profile:
-                # A duplicate exists - automatically merge into the existing profile
+                # What PSN said belongs on the row that has the account. Nothing is taken from the other row: no link, no content.
+                # `delete_duplicate_profile` decides whether it was only a name.
                 logger.warning(
-                    f"Duplicate account_id detected: Profile {profile.id} ({profile.psn_username}) "
-                    f"has same account_id {account_id} as Profile {existing_profile.id} ({existing_profile.psn_username}). "
-                    f"Auto-merging: updating existing profile to new username '{new_psn_username}' and deleting duplicate."
+                    f"Profiles {profile.id} and {existing_profile.id} are the same PSN account. Continuing this sync on {existing_profile.id}."
                 )
-
-                # Update the existing profile with new data and continue sync on it
-                duplicate, profile = profile, existing_profile
-                logger.info(f"Switched to existing profile {profile.id} for sync continuation")
+                profile = existing_profile
 
         # Update profile data from PSN
         profile.psn_username = new_psn_username
@@ -113,114 +116,77 @@ class PsnApiService:
                 raise ValueError(f"Race condition: account_id {account_id} already exists")
             elif 'psn_username' in error_msg:
                 # The username we're trying to update to already exists as another profile
-                # This means we successfully merged into existing but the old duplicate still exists
-                logger.warning(f"Username {new_psn_username} already exists - this is expected during merge cleanup")
-                # Just re-save without updating psn_username since it's already correct on existing profile
+                # Another row still has the name: the duplicate, until it is deleted or a person has reconciled the two.
+                logger.warning(f"Profile {profile.id} keeps its old username: another profile has the new one.")
                 profile.save(update_fields=[field for field in PSN_PROFILE_FIELDS if field != 'psn_username'])
             else:
                 raise
 
-        if duplicate is not None:
-            cls._move_links(duplicate.id, profile.id)
         return profile
 
     @staticmethod
-    @transaction.atomic
-    def _move_links(duplicate_id: int, kept_id: int) -> None:
-        """Move the website and Discord link from a duplicate row to the kept row of the same PSN account, as both are NOW.
+    def _what_deleting_would_lose(profile: Profile) -> list[str]:
+        """Names of what this row holds that a person decided, made or was given. Empty for a row that is only a name. Names, never values: they go
+        into the log.
 
-        Each link moves only if the kept row has none. If both have one, both stay: `delete_duplicate_profile` then refuses, and a
-        person decides. Nor does anything move from a row that has a PSN account of its own, since that is somebody else's row.
-
-        Both links are unique, so they leave the duplicate before they reach the kept row. Both rows are held for this short
-        transaction alone, lowest id first, and no network call happens inside it.
+        Every table that points at a profile counts, whatever its deletion rule: a restriction or a donation would stay behind without
+        knowing whose it was. Except the log of our own PSN calls, which every sync adds to. One statement, so one moment.
         """
-        rows = {row.id: row for row in Profile.objects.select_for_update().filter(id__in=[duplicate_id, kept_id]).order_by('id')}
-        if len(rows) < 2:
-            return
-        duplicate, kept = rows[duplicate_id], rows[kept_id]
-        if duplicate.account_id:
-            logger.warning(f"Profile {duplicate_id} has a PSN account of its own. Its links stay. Manual review required.")
-            return
-
-        moving, emptied = {}, {}
-        if duplicate.user_id and kept.user_id:
-            logger.warning(f"Profiles {duplicate_id} and {kept_id} are both linked to a website account. Manual review required.")
-        elif duplicate.user_id:
-            moving |= {'user_id': duplicate.user_id, 'is_linked': duplicate.is_linked}
-            emptied |= {'user_id': None, 'is_linked': False}
-        if duplicate.discord_id and kept.discord_id:
-            logger.warning(f"Profiles {duplicate_id} and {kept_id} are both linked to Discord. Manual review required.")
-        elif duplicate.discord_id:
-            moving |= {'discord_id': duplicate.discord_id, 'discord_linked_at': duplicate.discord_linked_at,
-                       'is_discord_verified': duplicate.is_discord_verified}
-            emptied |= {'discord_id': None, 'discord_linked_at': None, 'is_discord_verified': False}
-        if not moving:
-            return
-        for row, values in ((duplicate, emptied), (kept, moving)):
-            for name, value in values.items():
-                setattr(row, name, value)
-            row.save(update_fields=list(values))
-        logger.info(f"Moved {', '.join(sorted(moving))} from duplicate profile {duplicate_id} to profile {kept_id}")
+        held = [field.name for field in Profile._meta.concrete_fields
+                if field.name not in _SAYS_NOTHING and getattr(profile, field.attname) != field.get_default()]
+        pointing = [
+            relation.related_model._base_manager.filter(**{relation.field.name: profile.pk}).order_by()
+            .annotate(held_by=Value(relation.related_model._meta.label, CharField())).values_list('held_by', flat=True)[:1]
+            for relation in Profile._meta.get_fields(include_hidden=True)
+            if relation.auto_created and not relation.concrete and relation.related_model is not APIAuditLog
+        ]
+        return held + sorted(set(pointing[0].union(*pointing[1:], all=True)))
 
     @classmethod
     def delete_duplicate_profile(cls, duplicate_profile_id: int, merged_into_profile_id: int):
         """
-        Safely delete a duplicate profile after it has been merged into another profile.
+        Delete a second row for a PSN account, if it is only a name. True if it is gone.
 
-        This should only be called after all data has been transferred to the target profile.
+        Anything else is left exactly as it is for a person to reconcile, and the log says what it holds: a link, a perk, a setting, a PSN
+        account of its own, or any record pointing at it. The same goes if the kept row is gone or no longer the one with this name.
+
+        The row is held from the look to the deletion. A link or a record saved first is seen here. A link or a new record that comes later
+        waits, and is then refused with an error.
         """
         try:
-            # Held while it is looked at, or a link made between the look and the deletion would go with it.
             with transaction.atomic():
                 duplicate = Profile.objects.select_for_update().get(id=duplicate_profile_id)
+                held = cls._what_deleting_would_lose(duplicate)
+                if not held:
+                    # Weaker than the other lock, so that what points at the kept row can still be saved meanwhile.
+                    kept = Profile.objects.select_for_update(no_key=True).filter(
+                        id=merged_into_profile_id, account_id__isnull=False, display_psn_username__iexact=duplicate.psn_username,
+                    ).exclude(id=duplicate_profile_id).first()
+                    if kept is not None:
+                        duplicate.delete()
+                    else:
+                        held = ['a name that is not (or no longer) that of the other row']
+                if held:
+                    # Nothing else moves this date on a duplicate, so it would look overdue for ever and be queued again on every run. Not
+                    # while somebody waits for a verification: to them a newer date means "we read your About Me", and nobody did.
+                    now = timezone.now()
+                    Profile.objects.filter(id=duplicate_profile_id).exclude(verification_expires_at__gt=now).update(last_synced=now)
 
-                # Safety check: ensure this profile doesn't have a user or Discord link that wasn't transferred
-                if duplicate.user_id:
-                    logger.warning(
-                        f"Duplicate profile {duplicate_profile_id} still has user {duplicate.user_id} linked. "
-                        f"Not deleting to prevent data loss. Manual review required."
-                    )
-                    return False
-
-                if duplicate.discord_id:
-                    logger.warning(
-                        f"Duplicate profile {duplicate_profile_id} still has Discord ID {duplicate.discord_id}. "
-                        f"Not deleting to prevent data loss. Manual review required."
-                    )
-                    return False
-
-                if duplicate.account_id:
-                    logger.warning(f"Profile {duplicate_profile_id} has a PSN account of its own. Not deleting. Manual review required.")
-                    return False
-
-                # Anything the deletion would take along (trophies, lists, challenges, comments...) is somebody's. None of it is moved.
-                kept_for = [
-                    relation.related_model._meta.label for relation in Profile._meta.related_objects
-                    if relation.on_delete is CASCADE
-                    and relation.related_model._base_manager.filter(**{relation.field.name: duplicate}).exists()
-                ]
-                if kept_for:
-                    logger.warning(
-                        f"Duplicate profile {duplicate_profile_id} still has {', '.join(kept_for)}. "
-                        f"Not deleting to prevent data loss. Manual review required."
-                    )
-                    return False
-
-                # Safe to delete: nothing hangs on it
-                username = duplicate.psn_username
-                duplicate.delete()
-                logger.info(
-                    f"Successfully deleted duplicate profile {duplicate_profile_id} ({username}) "
-                    f"which was merged into profile {merged_into_profile_id}"
+            if held:
+                logger.warning(
+                    f"Profile {duplicate_profile_id} is a duplicate of profile {merged_into_profile_id} and was left as it is. "
+                    f"Manual review required. It has: {', '.join(held)}."
                 )
-                return True
+            else:
+                logger.info(f"Deleted empty duplicate profile {duplicate_profile_id} of profile {merged_into_profile_id}.")
+            return not held
 
         except Profile.DoesNotExist:
             logger.info(f"Duplicate profile {duplicate_profile_id} already deleted")
             return True
         except Exception as e:
-            logger.error(f"Error deleting duplicate profile {duplicate_profile_id}: {e}")
+            # Not the message: the database's own can quote the row.
+            logger.error(f"Duplicate profile {duplicate_profile_id} was not deleted and nothing changed ({type(e).__name__}).")
             return False
 
     @classmethod

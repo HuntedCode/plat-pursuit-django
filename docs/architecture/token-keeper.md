@@ -269,8 +269,9 @@ Until 2026-10 the token refresh rebuilt each client with the proxy passed positi
 
 `PsnApiService.update_profile_from_legacy()` includes automatic duplicate detection. If a profile's PSN `account_id` matches an existing profile in the database, the system:
 1. Saves what PSN said on the existing profile and continues the sync there
-2. Moves the website and Discord link, as they are now, if the existing profile lacks them
-3. Deletes the duplicate if nothing is left on it, and otherwise logs that a person should look (see the gotchas in [sync-architecture.md](sync-architecture.md))
+2. Deletes the other profile if it is only a name, and otherwise leaves it as it is and logs that a person should look (see the gotchas in [sync-architecture.md](sync-architecture.md))
+
+Nothing moves from one profile to the other. The worker logs "Merge detected" in both cases; the line after it says what happened.
 
 This handles PSN username changes where a user might have been tracked under their old username.
 
