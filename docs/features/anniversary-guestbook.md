@@ -24,9 +24,11 @@ Both switches start off. With them off the Journey is the page it was before, fo
 
 **Closed means erased.** Declining, withdrawing and taking down wipe the answer, the PSN ID and when it was signed, and delete every report about it, in the same write. A database constraint refuses a closed row that still has its words. No copy is kept, of abusive answers included. What stays is the entry, the question, the outcome, when that was and the account, which is what counts a member's tries.
 
-**The database erases with the account.** Signatures, previews and reports hang on the account by the database's own `ON DELETE CASCADE`, so older code after a rollback erases them too. If it fails, the whole deletion is undone, the member is told nothing was deleted and can try again, and `Account deletion FAILED` is logged as an error with the account's number and nothing it wrote.
+**The database erases with the account.** Signatures, previews and reports hang on the account by the database's own `ON DELETE CASCADE`, so older code after a rollback erases them too. If it fails, the whole deletion is undone. What the member is then told is under [When deleting an account goes wrong](#when-deleting-an-account-goes-wrong).
 
-**An agreement is no older than the last recovery.** See [Restoring the database](#restoring-the-database).
+**An agreement holds until the next recovery.** Each run of `recover_guestbook` makes a random mark. Every signature carries the mark it was agreed to under, and with any other mark it is hidden on every page, whatever its dates, status and the switches say. Agreeing again gives it the new mark and sends it back to review. It is a mark and not a time because a server's clock can be wrong, and a second restore can bring back an earlier recovery. See [Restoring the database](#restoring-the-database).
+
+**A press is about what was on its page.** The pages that withdraw and report send back a one-way code of everything they showed, with the last recovery in it. It is compared again once nobody else can touch the row. Anything else, such as an open page from before a recovery, changes nothing and shows what is there now. The number in the address is not enough: a restored database gives the same numbers out again. An approval in between does not stop a withdrawal.
 
 **A decision is about what the founder read.** Each row on the list sends back the version it showed and its newest report on the page. Anything that changed since is left alone, and a later report stays open. There is no "select all", on one page or across them.
 
@@ -40,7 +42,8 @@ Both switches start off. With them off the Journey is the page it was before, fo
 | `guestbook/rules.py` | Which entries have a guestbook, whether it is open, when it closes |
 | `guestbook/services.py` | Preview, sign, agree again, withdraw, approve, decline, take down, report |
 | `guestbook/text.py` | What an answer may contain, and how it is counted |
-| `guestbook/migrations/0001_time_capsule.py` | Every table, and the links that erase with the account. All or nothing |
+| `guestbook/migrations/0001_guestbook.py` | Every table, and the links that erase with the account. All or nothing |
+| `guestbook/preflight.py`, `check_guestbook` | Whether a database is ready, before and after the migration. Only looks |
 | `recover_guestbook` | Makes it safe to open again after the database was restored |
 | `guestbook/views.py`, `templates/guestbook/` | The guestbook, a member's own signatures, withdrawing, reporting |
 | `guestbook/admin.py` | The switches and the founder's queue |
@@ -76,7 +79,7 @@ Who can sign: a signed-in member with a linked PSN profile that has synced, a pu
 
 ### Switching on
 
-Django admin, **Guestbook switches** (site owner only). Add the row once, then:
+Django admin, **Guestbook switches** (site owner only). Neither can be switched on while `check_guestbook after` would find anything wrong: the form says what. Switching one or both off always works. Add the row once, then:
 
 | Switch | On | Off |
 |--------|----|----|
@@ -110,6 +113,46 @@ Nothing in the list can be edited, added or deleted. Reports never hide anything
 
 To stop one member from signing at all, apply the **All user-submitted content** restriction on their staff page. It hides nothing already published.
 
+### When deleting an account goes wrong
+
+The guestbook erases with the account, so this is part of its promise. It works the same with both switches off. An error alone does not say whether the account is gone: the connection can be lost after the database has finished. So the database is asked (`SettingsView._delete_account`).
+
+| The account | The member | The log, always with the account's number, never with what it wrote |
+|-------------|------------|--------------------------------------------------------------------|
+| Still there | Stays signed in. "Nothing has been deleted", and can try again | `Account deletion FAILED and was undone` |
+| Gone, and something after it failed | Sees the goodbye page and is signed out. Nothing suggests trying again | `Account deletion DONE, but ...` |
+| Nobody can tell | Is told that, and how to find out: still signed in means it was not deleted | `Account deletion UNCERTAIN` |
+
+If the session cannot be ended, the browser is told to forget it. What may stay in the sessions table names an account that does not exist, and signs nobody in.
+
+After `UNCERTAIN`, look for the account's number in the admin and answer the member if they write.
+
+### Before the first deploy
+
+`showmigrations` is not enough. It lists what the code knows, so it says nothing of an earlier draft's records, and nothing of tables, functions or triggers that are there without one. Two checks look at the records and the objects themselves. Both only read, and both stop on anything they do not recognise.
+
+**1. Before merging**, on every lasting database (the live one, and any staging copy). The command below is not deployed yet, so ask the database itself, in `python manage.py dbshell`. Both answers must be **0 rows**:
+
+```sql
+-- what is installed
+SELECT app, name, applied FROM django_migrations WHERE app = 'guestbook';
+SELECT 'table, index or sequence' AS kind, oid::regclass::text AS name FROM pg_class WHERE relname LIKE 'guestbook%'
+UNION ALL SELECT 'function', oid::regprocedure::text FROM pg_proc WHERE proname LIKE 'guestbook%'
+UNION ALL SELECT 'trigger', tgname || ' on ' || tgrelid::regclass::text FROM pg_trigger WHERE tgname LIKE 'guestbook%';
+```
+
+Any row: stop, and see [If an earlier draft was ever installed](#if-an-earlier-draft-was-ever-installed). The migration refuses such a database by itself as well, and changes nothing.
+
+**2. After `migrate`, before the site serves the new version:**
+
+```
+python manage.py check_guestbook after
+```
+
+It passes only if there is exactly one record, `0001_guestbook`, with exactly its tables and columns, its rules by name and no others, no trigger or function of an earlier draft, and the four links that erase with the account: defined as they should be, checked against the rows, and switched on. Otherwise it says what is wrong and ends with an error, so `migrate && check_guestbook after` stops a deploy. If the deploy cannot be stopped there, leave both switches off until it says READY. They refuse to go on without it.
+
+`python manage.py check_guestbook before` does the first check once the code is there. It also passes on a database where the guestbook is already whole, for a second deploy after a rollback.
+
 ### Turning it off, and rolling back
 
 | To undo | Do this |
@@ -117,9 +160,14 @@ To stop one member from signing at all, apply the **All user-submitted content**
 | One signature | Take it down |
 | Everything public, now | Switch **Showing** off |
 | New signatures, now | Switch **Accepting** off |
-| The code | Switch both off, then revert and deploy. **Leave the tables in place** |
+| The code | Switch both off. Wait a minute, so that presses on their way in are done. Then revert and deploy. **Leave the tables in place** |
 
-**While older code runs** nothing is shown, and members have no page to withdraw on. The privacy policy still promises it, so do it for them on request, as soon as it is asked. Find the account by the address they write from, then, in `python manage.py dbshell`:
+**Switching off is the better way back.** Members can still see and withdraw what they signed, signed in as themselves. Revert the code only if the code itself is the trouble.
+
+**While older code runs** nothing is shown or taken, a page that was left open gets "not found" and stores nothing, and members have no page to withdraw on. Two ways are left:
+
+- **Deleting the account** erases everything, under any version of the code. The member does it signed in, on Settings.
+- **By hand, on request.** The privacy policy still promises it, so do it as soon as it is asked. An email address can be faked, so make sure first: answer to the address **on the account**, never to another one, and go on only when a reply comes back from there. Ask which entry. Then, in `python manage.py dbshell`:
 
 ```sql
 BEGIN;
@@ -130,33 +178,38 @@ UPDATE guestbook_signature SET status = 'withdrawn', text = '', shown_as = '', s
 COMMIT;
 ```
 
-Deleting an account erases everything by itself, under any version of the code. Older code also lets an answered question be changed. Its answers are then hidden, and that entry cannot be signed, until the old words are put back. So when the guestbook is deployed again, look at **Hidden** in the list first and put back any question it shows. Then switch it on.
+The `UPDATE` must say 1. Anything else: type `ROLLBACK;` in place of `COMMIT;` and look again.
+
+Older code also lets an answered question be changed. Its answers are then hidden, and that entry cannot be signed, until the old words are put back. So when the guestbook is deployed again, run `check_guestbook before`, look at **Hidden** in the list and put back any question it shows. Then switch it on.
 
 ### Restoring the database
 
-A backup can hold words that were since erased, previews that were since used, and switches that were on. Nothing can tell that a restore happened, so these steps come **before the site uses the restored database**:
+A backup can hold words that were since erased, previews that were since used, sessions that were since ended, and switches that were on. Nothing can tell that a restore happened, so these steps come **before the site uses the restored database**:
 
-1. Keep the site off the restored database (a restore on Render makes a new one, and the site keeps its old address until it is changed).
+1. **Stop the site**, and everything else that writes: a withdrawal made on the old database after step 2 would be lost. Keep the site off the restored one (a restore on Render makes a new one, and the site keeps its old address until it is changed).
 2. If the old database can still be read, save what was closed since. On the old one:
 
    ```
    psql "<old database>" -At -F ' ' -o closed.txt -c "SELECT user_id, position, attempt, status FROM guestbook_signature WHERE status NOT IN ('pending', 'approved')"
    ```
 
-3. Against the restored one: `python manage.py recover_guestbook --closed closed.txt`. Without the old database, leave `--closed` out. It switches both off, makes every earlier preview and agreement void, erases what the list says was closed, and hides the rest. It says how many, and names any account that could sign again although it was taken down: restrict those on their staff pages.
-4. Accounts deleted since the backup are back as well. Delete those again (the same comparison, on `users_customuser`). Their signatures go with them. Reports dealt with since are open again, with what they said: deal with them once more.
-5. Delete `closed.txt`. Open the site. Check that an entry shows no signatures, that **Hidden** in the list holds the number the command gave, and that both switches are off.
-6. Switch on when ready. Each writer finds their signature with **Look at it again**: same words, name and date. Once they agree it waits for review like a new one.
+3. Against the restored one: `python manage.py check_guestbook after`. A restore can leave the links that erase with the account switched off, and this finds it. Go on only when it says READY. If the backup is from before the guestbook was installed, run `check_guestbook before` and `migrate` first.
+4. `python manage.py recover_guestbook --closed closed.txt`. Without the old database, leave `--closed` out. It switches both off, makes every earlier preview, agreement and open page void, erases what the list says was closed, hides the rest, and signs **everybody** out of the site. It then asks the rule that shows signatures how many would be public with **Showing** on, and undoes itself unless the answer is 0. It also names any account that could sign again although it was taken down: restrict those on their staff pages.
+5. Accounts deleted since the backup are back as well. Delete those again (the same comparison, on `users_customuser`). Their signatures go with them. Reports dealt with since are open again, with what they said: deal with them once more.
+6. Delete `closed.txt`. Run `check_guestbook after` once more: it must say READY, both switches off, and **Would be public with Showing on: 0**. Open the site, and check that an entry shows no signatures and that **Hidden** in the list holds as many as **Signatures waiting or approved** in that last check. That can be fewer than step 4 said, because step 5 erased some.
+7. Switch on when ready. Each writer finds their signature with **Look at it again**: same words, name and date. Once they agree it waits for review like a new one. A member who is barred from posting cannot, and theirs stays hidden.
 
-Redis does not need to be cleared: nothing here trusts it. Running the command again does no harm, except that whoever agreed in between has to agree again. **Use `--closed` only before the site is open again:** after that it can erase a new signature in the place of an old one.
+Redis does not need to be cleared: nothing here trusts it. Running the command again does no harm, except that whoever agreed in between has to agree again, and everybody has to sign in again. **Use `--closed` only before the site is open again:** after that it can erase a new signature in the place of an old one. After every later restore, run it again.
+
+A browser that kept a page from before cannot do anything with it. Its press leads to signing in, and then to what is there now.
 
 **Could the site notice a restore by itself?** Partly, and it is not built. A restore on Render comes up as a new database with another address, so the address saved beside the switches could be compared with the one in use. But a restore into the same address is missed, and moving the database for other reasons hides every signature. It could only ever be a second net under the steps above.
 
 ### If an earlier draft was ever installed
 
-Drafts of this app had migrations `0001_initial`, `0002_watch_identity` and `0003_erase_with_account`. They were never released. To know for certain, run `python manage.py showmigrations guestbook` on each lasting database **before the first deploy**: it must list nothing as applied except, later, `0001_time_capsule`.
+Drafts of this app had migrations `0001_initial`, `0002_watch_identity`, `0003_erase_with_account` and, later, `0001_time_capsule`. They were never released. [Before the first deploy](#before-the-first-deploy) says how to know for certain. `0001_guestbook` is the only one that belongs.
 
-If a draft was installed, the new migration stops with "An earlier draft of the guestbook is installed here" and changes nothing. Go back to the draft's own code, run `python manage.py migrate guestbook zero`, return to the new code, and run `migrate`. The first step deletes the draft's signatures: look at them first.
+If one was installed, the new migration stops with "An earlier draft of the guestbook is installed here" and changes nothing. Go back to the draft's own code, run `python manage.py migrate guestbook zero`, return to the new code, and look again: both answers must be 0 rows. The first step deletes the draft's signatures: look at them first. If something is still left, such as a record without tables, find out where it came from before removing it by hand.
 
 ## Retention
 
@@ -190,11 +243,13 @@ Every guestbook page, and every part htmx loads, answers with `X-Robots-Tag: noi
 - **The links to accounts are not Django's.** The fields say `DO_NOTHING` and `db_constraint=False`, and migration 0001 adds the real ones. A new table that holds anything of a member needs its own.
 - **The guestbook sits inside the Journey's htmx stage.** `_place.html` sets the target, swap and address bar again. Without that, a press in the guestbook is taken for a new chapter.
 - **The text box has no `maxlength`, on purpose.** Browsers cut a long paste without saying so.
+- **Changing what a page that withdraws or reports says?** Anything in it that can change meanwhile belongs in `services.to_withdraw` or `to_report`, as the closed deadline does.
+- **Changing the migration, a table or a link?** `guestbook/preflight.py` has to say the same. Its tests break each one on purpose.
 - **Changing what the preview promises?** Raise `services.CONSENT_VERSION`. Previews already open expire, and each row keeps the version it agreed to.
 - **The pages are `private, no-store`.** A kept copy would outlive a withdrawal.
 
 ## Related Docs
 
 - [Anniversary Hub](anniversary.md): release rules and the finale's day
-- [Management Commands](../guides/management-commands.md): `recover_guestbook`
+- [Management Commands](../guides/management-commands.md): `check_guestbook`, `recover_guestbook`
 - [Sync Architecture](../architecture/sync-architecture.md): where a PSN ID and its privacy come from

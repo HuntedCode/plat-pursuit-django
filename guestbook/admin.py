@@ -22,10 +22,12 @@ from django.utils.html import format_html, format_html_join
 
 from anniversary.models import AnniversaryEntry
 
-from . import rules, services
+from . import preflight, rules, services
 from .models import GuestbookSettings, Signature, SignatureReport
 
 STALE = 'The switches have been saved since you opened this page, so this press saved nothing. Open it again and look first.'
+NOT_READY = ('This press saved nothing. The guestbook\'s tables are not as they should be, so nothing can be switched on. Switching off alone '
+             'still works. Run check_guestbook.')
 #: How many of a signature's open reports the list shows. Any others take their place once these are dealt with.
 REPORTS_SHOWN = 10
 
@@ -41,7 +43,7 @@ class SwitchesForm(forms.ModelForm):
     @staticmethod
     def _saved(rows):
         saved = rows.first()
-        return saved.updated_at.isoformat() if saved else ''
+        return f'{saved.updated_at.isoformat()}/{saved.recovery}' if saved else ''
 
     def clean(self):
         cleaned = super().clean()
@@ -49,6 +51,11 @@ class SwitchesForm(forms.ModelForm):
         GuestbookSettings.hold()
         if cleaned.get('seen', '') != self._saved(GuestbookSettings.objects):
             raise ValidationError(STALE)
+        saved = GuestbookSettings.load()
+        # Only for a switch that goes on. One that is on already must never be in the way of switching the other off.
+        switched_on = any(cleaned.get(name) and not getattr(saved, name) for name in ('accepting', 'showing'))
+        if switched_on and (problems := preflight.after()):
+            raise ValidationError(f'{NOT_READY} {" ".join(problems)}')
         return cleaned
 
 
@@ -138,7 +145,7 @@ class SignatureAdmin(admin.ModelAdmin):
     def get_queryset(self, request):
         """`is_current`: would it show, once approved? Answering today's question, and agreed to since the last recovery."""
         asked = AnniversaryEntry.objects.filter(position=OuterRef('position'), prompt=OuterRef('question')).exclude(prompt='')
-        agreed = Signature.objects.filter(pk=OuterRef('pk')).agreed_since(GuestbookSettings.load().recovered_at)
+        agreed = Signature.objects.filter(pk=OuterRef('pk')).agreed_since(GuestbookSettings.load().recovery)
         # Counted by itself: joined in, it would have the two checks above run again for every report.
         reports = SignatureReport.objects.filter(signature=OuterRef('pk'), handled_at=None).order_by().values(
             'signature').annotate(n=Count('pk')).values('n')

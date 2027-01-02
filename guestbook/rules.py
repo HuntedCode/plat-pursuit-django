@@ -63,7 +63,7 @@ class Guestbook:
     entry: AnniversaryEntry
     is_open: bool                  # can be signed
     showing: bool                  # approved signatures are public
-    recovered_at: datetime | None  # what was agreed to before this is hidden
+    recovery: str                  # the mark of the last one. What was agreed to under any other is hidden
 
     @property
     def position(self):
@@ -83,11 +83,11 @@ class Guestbook:
 
     @property
     def signatures(self):
-        return Signature.objects.public_on(self.entry, self.recovered_at) if self.showing else Signature.objects.none()
+        return Signature.objects.public_on(self.entry, self.recovery) if self.showing else Signature.objects.none()
 
 
 def _guestbook(switches, entry):
-    return Guestbook(entry=entry, showing=switches.showing, recovered_at=switches.recovered_at, is_open=switches.accepting and not has_closed())
+    return Guestbook(entry=entry, showing=switches.showing, recovery=switches.recovery, is_open=switches.accepting and not has_closed())
 
 
 def every():
@@ -103,6 +103,13 @@ def find(position):
     """The guestbook for `position`, or None: locked, unwritten, no question, campaign off and both switches off are all the
     same answer."""
     return every().get(position)
+
+
+def publishable():
+    """How many signatures would be public with Showing on, once their entries are out. By the rule that shows them, not by what the last
+    recovery meant to do. After one it is 0 until the first is approved again."""
+    recovery = GuestbookSettings.load().recovery
+    return sum(Signature.objects.public_on(entry, recovery).count() for entry in AnniversaryEntry.objects.exclude(prompt=''))
 
 
 class Unsure(Exception):

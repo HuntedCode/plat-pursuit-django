@@ -18,7 +18,7 @@ from guestbook.text import TextRefused, clean
 from tests.anniversary_campaign import AFTER, EASTERN, SECOND, change, release
 from tests.engine.test_anniversary import at, chapter
 from tests.factories import UserFactory
-from tests.guestbook_helpers import address, approve, decline, hand_in, make_guestbook, member, on_the_list, placeholder_deadline, press, question, set_switches, signature_by, take_down  # noqa: F401 -- a fixture
+from tests.guestbook_helpers import address, approve, decline, hand_in, make_guestbook, member, on_the_list, placeholder_deadline, press, press_report, press_withdraw, question, recover, set_switches, signature_by, take_down, withdraw  # noqa: F401 -- a fixture
 from trophies.models import BannedWord, Profile
 
 pytestmark = pytest.mark.django_db
@@ -242,7 +242,7 @@ def test_a_restricted_member_cannot_sign_but_can_withdraw():
         client = _client(user.profile)
         assert 'currently restricted' in client.get(address(4)).content.decode()
         assert 'currently restricted' in press(client, 4, 'preview', text='Hello.').content.decode()
-        assert client.post(_withdraw_url(signature)).status_code == 302
+        assert press_withdraw(client, signature).status_code == 302
     assert not Signature.objects.live().exists()
 
 
@@ -488,7 +488,7 @@ def test_older_signatures_come_a_page_at_a_time(client):
 
 def _close(signature, how):
     if how == 'withdrawn':
-        assert services.withdraw(signature.user, signature.pk)
+        assert withdraw(signature.user, signature.pk)
     else:
         assert {'declined': decline, 'removed': take_down}[how](signature.pk)
 
@@ -570,7 +570,7 @@ def test_an_answer_never_appears_under_another_question():
         assert Client().get(_report_url(signature)).status_code == 404
         client = _client(signature.user.profile)
         assert 'nothing to show again' in press(client, 3, 'again').content.decode()
-        client.post(_withdraw_url(signature))
+        press_withdraw(client, signature)
         assert 'cannot be signed right now' in press(client, 3, 'preview', text='The new answer.').content.decode()
         change(3, prompt=question(3))
         hand_in(client, 3, 'The new answer.')
@@ -623,10 +623,10 @@ def test_withdrawing_always_works(meanwhile, approved):
     with at(AFTER):
         assert _withdraw_url(signature) in client.get(MINE).content.decode()
         assert 'Take it back.' in client.get(_withdraw_url(signature)).content.decode()
-        page = client.post(_withdraw_url(signature), follow=True).content.decode()
+        page = press_withdraw(client, signature, follow=True).content.decode()
         assert 'Your answer has been erased.' in page and 'Take it back.' not in page
         assert client.get(_withdraw_url(signature)).status_code == 404
-        assert 'already closed' in client.post(_withdraw_url(signature), follow=True).content.decode()
+        assert 'nothing there to withdraw any more' in press_withdraw(client, signature, follow=True).content.decode()
     assert Signature.objects.get().status == 'withdrawn'
 
 
@@ -636,9 +636,9 @@ def test_nobody_else_can_withdraw_or_see_it_there():
     other = _client(member('Placeholder-Two'))
     with at(ALL_OUT):
         assert other.get(_withdraw_url(signature)).status_code == 404
-        other.post(_withdraw_url(signature))
+        press_withdraw(other, signature)
         assert signature.text not in other.get(MINE).content.decode()
-        assert Client().post(_withdraw_url(signature)).status_code == 302
+        assert press_withdraw(Client(), signature).status_code == 302
     assert Signature.objects.get().is_live
 
 
@@ -667,10 +667,10 @@ def test_a_report_reaches_the_queue_once_per_member():
     client = _client(member('Placeholder-Two'))
     with at(ALL_OUT):
         assert signature.text in client.get(_report_url(signature)).content.decode()
-        assert 'Choose a reason' in client.post(_report_url(signature), {'details': 'Kept.'}).content.decode()
-        assert 'That is 301 characters' in client.post(_report_url(signature), {'reason': 'spam', 'details': 'x' * 301}).content.decode()
-        assert 'We will look at it' in client.post(_report_url(signature), {'reason': 'abuse', 'details': ' Look. '}).content.decode()
-        assert 'already reported' in client.post(_report_url(signature), {'reason': 'spam'}).content.decode()
+        assert 'Choose a reason' in press_report(client, signature, details='Kept.').content.decode()
+        assert 'That is 301 characters' in press_report(client, signature, reason='spam', details='x' * 301).content.decode()
+        assert 'We will look at it' in press_report(client, signature, reason='abuse', details=' Look. ').content.decode()
+        assert 'already reported' in press_report(client, signature, reason='spam').content.decode()
     assert SignatureReport.objects.values_list('reason', 'details', 'handled_at').get() == ('abuse', 'Look.', None)
     assert signature.text in _public(), 'the founder decides, not the number of reports'
 
@@ -679,7 +679,7 @@ def test_a_report_needs_an_account_and_says_what_to_do_without_one():
     make_guestbook()
     signature = _signed()
     with at(ALL_OUT):
-        for page in (Client().get(_report_url(signature)), Client().post(_report_url(signature), {'reason': 'spam'})):
+        for page in (Client().get(_report_url(signature)), press_report(Client(), signature, reason='spam')):
             assert 'support@platpursuit.com' in page.content.decode()
     assert not SignatureReport.objects.exists()
 
@@ -689,7 +689,7 @@ def test_reporting_still_works_after_signing_has_closed():
         make_guestbook()
     signature = _signed()
     with at(ALL_OUT + WEEK * 3):
-        _client(member('Placeholder-Two')).post(_report_url(signature), {'reason': 'spam'})
+        press_report(_client(member('Placeholder-Two')), signature, reason='spam')
     assert SignatureReport.objects.count() == 1
     take_down(signature.pk)
     assert signature.text not in _public(now=ALL_OUT + WEEK * 3) and not SignatureReport.objects.exists()
@@ -701,7 +701,7 @@ def test_a_member_barred_from_reporting_is_told_so():
     signature, who = _signed(), member('Placeholder-Two')
     apply_restriction(who.user, 'reports', UserFactory(is_staff=True), 'Placeholder reason')
     with at(ALL_OUT):
-        assert 'restricted from sending reports' in _client(who).post(_report_url(signature), {'reason': 'spam'}).content.decode()
+        assert 'restricted from sending reports' in press_report(_client(who), signature, reason='spam').content.decode()
     assert not SignatureReport.objects.exists()
 
 
@@ -718,12 +718,12 @@ def test_a_report_that_loses_to_a_take_down_is_refused():
     signature, who = _signed(), member('Placeholder-Two')
     take_down(signature.pk)
     with pytest.raises(services.Refused, match='not public any more'):
-        services.report(who.user, signature, 'spam', '')
+        services.report(who.user, signature.pk, '', 'spam', '')
     assert not SignatureReport.objects.exists()
 
 
 @pytest.mark.parametrize('there,words,link', [
-    (lambda s: GuestbookSettings.objects.update(recovered_at=ALL_OUT), 'It stays hidden until you agree to it again.', True),
+    (lambda s: recover(), 'It stays hidden until you agree to it again.', True),
     (lambda s: change(3, prompt='Another?'), 'its question is not there right now', False),
     (lambda s: None, 'Approved.', False),
 ], ids=['restored', 'question gone', 'nothing'])
@@ -760,7 +760,7 @@ def test_the_queue_opens_on_what_is_waiting(owner):
     for show, text in (('public', 'Done already.'), ('all', 'Waiting here.')):
         with at(ALL_OUT):
             assert text in owner.get(QUEUE, {'show': show}).content.decode()
-    GuestbookSettings.objects.update(recovered_at=ALL_OUT)
+    recover()
     assert 'Waiting here.' not in owner.get(QUEUE).content.decode()
     hidden = owner.get(QUEUE, {'show': 'hidden'}).content.decode()
     assert 'Waiting here.' in hidden and 'the member has to agree again' in hidden
@@ -802,7 +802,7 @@ def test_an_old_page_or_a_second_press_changes_nothing_and_says_so(owner, action
     make_guestbook()
     gone, waiting = _signed(approved=False), _signed(member('Placeholder-Two'), approved=False)
     both = {'action': action, 'confirmed': 'yes', **on_the_list(owner.get(QUEUE + show), gone, waiting)}
-    services.withdraw(gone.user, gone.pk)
+    withdraw(gone.user, gone.pk)
     assert f'Left alone: {1 if action in ("approve", "decline") else 2}.' in owner.post(QUEUE + show, both, follow=True).content.decode()
     gone.refresh_from_db()
     assert gone.status == 'withdrawn'
@@ -811,7 +811,7 @@ def test_an_old_page_or_a_second_press_changes_nothing_and_says_so(owner, action
 def test_nothing_is_asked_about_when_nothing_is_left_to_erase(owner):
     make_guestbook()
     signature = _signed(approved=False)
-    services.withdraw(signature.user, signature.pk)
+    withdraw(signature.user, signature.pk)
     page = owner.post(QUEUE, {'action': 'decline', '_selected_action': [signature.pk]}, follow=True).content.decode()
     assert 'Left alone: 1.' in page and 'Yes, erase them' not in page
 

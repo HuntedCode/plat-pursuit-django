@@ -139,10 +139,10 @@ class MySignaturesView(_Mine):
     def get(self, request):
         questions = dict(AnniversaryEntry.objects.values_list('position', 'prompt'))
         books = rules.every()
-        recovered_at = GuestbookSettings.load().recovered_at
+        recovery = GuestbookSettings.load().recovery
 
         def row(signature):
-            hidden = services.why_hidden(signature, questions.get(signature.position), recovered_at) if signature.is_live else ''
+            hidden = services.why_hidden(signature, questions.get(signature.position), recovery) if signature.is_live else ''
             book = books.get(signature.position) if hidden == 'held' else None
             return {'signature': signature, 'hidden': hidden, 'address': book.address if book else ''}
         return render(request, 'guestbook/mine.html', {'rows': [row(signature) for signature in _newest_of_each(request.user)]})
@@ -156,14 +156,20 @@ class WithdrawView(_Mine):
         return signature
 
     def get(self, request, pk):
+        signature = self._signature(pk)
         return render(request, 'guestbook/withdraw.html', {
-            'signature': self._signature(pk), 'has_closed': rules.has_closed(), 'last_day': rules.last_day()})
+            'signature': signature, 'seen': services.to_withdraw(signature), 'has_closed': rules.has_closed(), 'last_day': rules.last_day()})
 
     def post(self, request, pk):
-        if services.withdraw(request.user, pk):
+        try:
+            done = services.withdraw(request.user, pk, request.POST.get('seen', ''))
+        except services.LookAgain:
+            messages.warning(request, 'This page was out of date, so nothing was withdrawn. This is what is there now.')
+            return redirect('guestbook_withdraw', pk)
+        if done:
             messages.success(request, 'Withdrawn. Your answer has been erased.')
         else:
-            messages.info(request, 'That one was already closed.')
+            messages.info(request, 'There is nothing there to withdraw any more. Your signatures are as shown here.')
         return redirect('guestbook_mine')
 
 
@@ -178,7 +184,8 @@ class ReportView(_Page):
 
     def _page(self, request, book, signature, **extra):
         return render(request, 'guestbook/report.html', {
-            'book': book, 'signature': signature, 'reasons': SignatureReport.Reason.choices, 'limit': DETAILS_MAX, **extra})
+            'book': book, 'signature': signature, 'reasons': SignatureReport.Reason.choices, 'limit': DETAILS_MAX,
+            'seen': services.to_report(signature), **extra})
 
     def get(self, request, pk):
         return self._page(request, *self._find(pk))
@@ -189,15 +196,19 @@ class ReportView(_Page):
         if not request.user.is_authenticated:
             return self._page(request, book, signature)
         reason, details = request.POST.get('reason'), request.POST.get('details', '').replace('\x00', '').strip()
+        seen = request.POST.get('seen', '')      # goes back as it came: a slip in the form must not make an old page a current one
         if reason not in SignatureReport.Reason.values:
-            return self._page(request, book, signature, error='Choose a reason.', details=details)
+            return self._page(request, book, signature, seen=seen, error='Choose a reason.', details=details)
         if len(details) > DETAILS_MAX:
-            return self._page(request, book, signature, details=details, chosen=reason,
+            return self._page(request, book, signature, seen=seen, details=details, chosen=reason,
                               error=f'That is {len(details)} characters. The most is {DETAILS_MAX}.')
         try:
-            is_new = services.report(request.user, signature, reason, details)
+            is_new = services.report(request.user, pk, seen, reason, details)
         except services.Refused as refused:
             return self._page(request, book, signature, error=str(refused))
+        except services.LookAgain:
+            return self._page(request, *self._find(pk), details=details, chosen=reason,
+                              error='This page was out of date, so nothing was sent. Check that this is the one you mean, then send it.')
         return self._page(request, book, signature, sent='Thank you. We will look at it.' if is_new
                           else 'You have already reported this one. If there is more to say, write to support@platpursuit.com.')
 

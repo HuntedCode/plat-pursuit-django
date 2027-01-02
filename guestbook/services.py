@@ -13,9 +13,13 @@ to change an entry.
 
 A DECISION IS ABOUT WHAT THE FOUNDER READ. Each one names the version it was made on, and does nothing to any other.
 
+A PRESS IS ABOUT WHAT WAS ON ITS PAGE. Withdrawing and reporting send back a code of the signature they showed (`as_shown`). A number is not enough:
+a restored database gives the same numbers out again.
+
 CLOSED MEANS ERASED. Declining, taking down and withdrawing all wipe the answer, the PSN ID and when it was signed in the same write, and delete
 what was reported about it. What stays is the entry, its question, the outcome, when that was and the account, which is what "one more try" has to count.
 """
+import json
 from dataclasses import dataclass, fields, replace
 from datetime import date
 from uuid import uuid4
@@ -24,7 +28,7 @@ from django.contrib.auth import get_user_model
 from django.core import signing
 from django.db import connection, transaction
 from django.utils import timezone
-from django.utils.crypto import salted_hmac
+from django.utils.crypto import constant_time_compare, salted_hmac
 
 from anniversary.campaign import EASTERN
 from anniversary.models import AnniversaryEntry
@@ -61,7 +65,7 @@ class Preview:
     signed_on: str                # the day, as 2027-01-04
     attempt: int
     who: str                      # the PSN account behind the name, as a code that only tells whether it is still the same one
-    recovered: str                # the last recovery, when this was made
+    recovery: str                 # the mark of the last recovery, when this was made
     again: int | None             # the signature being agreed to again, when that is what this is
     serial: str                   # no two previews share one
     token: str = ''
@@ -135,7 +139,7 @@ def _may_sign(tries):
     return (len(tries) < ATTEMPTS and not any(s.is_live or s.status == Signature.Status.REMOVED for s in tries))
 
 
-def why_hidden(signature, question, recovered_at):
+def why_hidden(signature, question, recovery):
     """Why a live signature would not show, other than waiting for review or a switch.
 
     | Answer     | Meaning                                                    | What they can do      |
@@ -145,28 +149,24 @@ def why_hidden(signature, question, recovered_at):
     """
     if signature.question != question:
         return 'question'
-    return 'held' if recovered_at and signature.consented_at <= recovered_at else ''
+    return 'held' if signature.recovery != recovery else ''
 
 
 def standing(user, book):
     tries = _tries(user, book.position)
     latest = next((s for s in tries if s.is_live), tries[-1] if tries else None)
     return Standing(signature=latest, may_sign=_may_sign(tries),
-                    hidden=why_hidden(latest, book.entry.prompt, book.recovered_at) if latest and latest.is_live else '')
+                    hidden=why_hidden(latest, book.entry.prompt, book.recovery) if latest and latest.is_live else '')
 
 
 # ── Preview, then agree ───────────────────────────────────────────────────────────────────────────────────────
-
-def _recovered(book):
-    return book.recovered_at.isoformat() if book.recovered_at else ''
-
 
 def _seal(user, book, **seen):
     """The preview, and from here on the only one of this entry that can be agreed to."""
     serial = uuid4()
     OpenPreview.objects.bulk_create([OpenPreview(user=user, position=book.position, serial=serial)], update_conflicts=True,
                                     unique_fields=['user', 'position'], update_fields=['serial'])
-    seen = Preview(position=book.position, question=book.entry.prompt, recovered=_recovered(book), serial=serial.hex, **seen)
+    seen = Preview(position=book.position, question=book.entry.prompt, recovery=book.recovery, serial=serial.hex, **seen)
     sealed = [getattr(seen, name) for name in _SEALED]
     return replace(seen, token=signing.dumps([user.pk, *sealed, CONSENT_VERSION], salt=_SALT))
 
@@ -262,25 +262,25 @@ def _sign(user, book, seen, is_newest):
         raise Refused('That preview belongs to an earlier answer. You can write a new one.')
     if not is_newest:
         raise TextRefused('That preview is out of date. Preview your answer again to sign it.')
-    if ((seen.shown_as, seen.who, seen.question, seen.signed_on, seen.recovered)
-            != (public_name(profile), _who(profile), book.entry.prompt, _today(), _recovered(book))):
+    if ((seen.shown_as, seen.who, seen.question, seen.signed_on, seen.recovery)
+            != (public_name(profile), _who(profile), book.entry.prompt, _today(), book.recovery)):
         raise LookAgain
     clean(seen.text)      # the word list may have changed since
     return Signature.objects.create(user=user, position=seen.position, attempt=seen.attempt, text=seen.text, shown_as=seen.shown_as,
-                                    question=seen.question, signed_on=seen.day, consent_version=CONSENT_VERSION, consented_at=timezone.now())
+                                    question=seen.question, signed_on=seen.day, consent_version=CONSENT_VERSION, consented_at=timezone.now(), recovery=seen.recovery)
 
 
 def _agree_again(user, book, seen, is_newest):
     """It waits for review again: the backup may be older than the founder's last word on it."""
     _may_post(user)
     signature = _held(seen.again, *Signature.LIVE, user=user, position=book.position)
-    if signature is None or why_hidden(signature, book.entry.prompt, book.recovered_at) != 'held':
+    if signature is None or why_hidden(signature, book.entry.prompt, book.recovery) != 'held':
         raise Refused('There is nothing to show again.')
-    if not is_newest or seen.recovered != _recovered(book):
+    if not is_newest or seen.recovery != book.recovery:
         raise LookAgain
     signature.status, signature.decided_at = Signature.Status.PENDING, None
-    signature.consent_version, signature.consented_at = CONSENT_VERSION, timezone.now()
-    signature.save(update_fields=['status', 'decided_at', 'consent_version', 'consented_at'])
+    signature.consent_version, signature.consented_at, signature.recovery = CONSENT_VERSION, timezone.now(), seen.recovery
+    signature.save(update_fields=['status', 'decided_at', 'consent_version', 'consented_at', 'recovery'])
     return signature
 
 
@@ -297,13 +297,35 @@ def _held(pk, *statuses, **owner):
     return Signature.objects.select_for_update().filter(pk=pk, status__in=statuses, **owner).first()
 
 
+def as_shown(signature, *said):
+    """A code of everything a page about `signature` showed, of what else it `said`, and of the last recovery. Any other signature gives
+    another one, with the same number or not, and so does this one after a recovery. Being approved meanwhile changes nothing."""
+    return salted_hmac('guestbook.as_shown', json.dumps([
+        signature.pk, signature.user_id, signature.position, signature.attempt, signature.question, signature.text, signature.shown_as,
+        str(signature.signed_on), str(signature.consented_at), signature.recovery, GuestbookSettings.load().recovery, *said,
+    ]), algorithm='sha256').hexdigest()
+
+
+def to_withdraw(signature):
+    """What the page that asks sends back. It says whether the member can sign again, so the deadline passing makes it an old one."""
+    return as_shown(signature, 'withdraw', rules.has_closed())
+
+
+def to_report(signature):
+    return as_shown(signature, 'report')
+
+
 @transaction.atomic
-def withdraw(user, pk):
-    """Always allowed: after closing, while switched off, and with the campaign down. True if there was something to erase."""
+def withdraw(user, pk, seen):
+    """Always allowed: after closing, while switched off, and with the campaign down. True if there was something to erase. Raises `LookAgain`,
+    with nothing erased, if `seen` is not the `to_withdraw` of this very signature as it is now that nobody else can touch it."""
     signature = _held(pk, *Signature.LIVE, user=user)
-    if signature:
-        close(signature, Signature.Status.WITHDRAWN)
-    return bool(signature)
+    if signature is None:
+        return False
+    if not constant_time_compare(seen, to_withdraw(signature)):
+        raise LookAgain
+    close(signature, Signature.Status.WITHDRAWN)
+    return True
 
 
 # ── The founder's decisions. `version` is the `Signature.version` of what they read. Each says whether it did anything, so a
@@ -319,7 +341,7 @@ def approve(pk, version):
     """Only what is still waiting, agreed to since the last recovery, answering a question still asked."""
     signature = _as_read(pk, version, Signature.Status.PENDING)
     entry = signature and AnniversaryEntry.objects.filter(position=signature.position).first()
-    if not entry or why_hidden(signature, entry.prompt, GuestbookSettings.load().recovered_at):
+    if not entry or why_hidden(signature, entry.prompt, GuestbookSettings.load().recovery):
         return False
     signature.status, signature.decided_at = Signature.Status.APPROVED, timezone.now()
     signature.save(update_fields=['status', 'decided_at'])
@@ -360,13 +382,16 @@ def find_public(pk):
     return (book, signature) if signature else None
 
 
-def report(user, signature, reason, details):
-    """False if this member has already reported it."""
+def report(user, pk, seen, reason, details):
+    """False if this member has already reported it. Raises `LookAgain` if `seen` is not the `to_report` of what has this number now."""
     if restriction_service.live_for(user=user).filter(scope__in=restriction_service.SCOPE_COVERS['reports']).exists():
         raise Refused('Your account is currently restricted from sending reports.')
     with transaction.atomic():
         _hold_account(user)
-        if _held(signature.pk, Signature.Status.APPROVED) is None:
+        signature = _held(pk, Signature.Status.APPROVED)
+        if signature is None:
             raise Refused('That answer is not public any more.')
+        if not constant_time_compare(seen, to_report(signature)):
+            raise LookAgain
         # While the signature is held, so a take-down or a dismissal at the same moment either deals with this report or is seen here.
         return SignatureReport.objects.get_or_create(signature=signature, reporter=user, defaults={'reason': reason, 'details': details})[1]

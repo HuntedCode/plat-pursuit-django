@@ -5,9 +5,11 @@
 {% block content %}
 <div class="anv">
     <section class="anv-surface">
+        {% include 'partials/_messages.html' %}
         <header class="gbk-top"><h1 class="anv-title">Withdraw your signature?</h1></header>
         <form class="gbk" method="post">
             {% csrf_token %}
+            <input type="hidden" name="seen" value="{{ seen }}" autocomplete="off">
             <p class="gbk-question">{{ signature.question }}</p>
             {% include 'guestbook/_signature.html' with text=signature.text shown_as=signature.shown_as on=signature.signed_on only %}
             <p class="gbk-say">It is erased from the site straight away. This cannot be undone. Our backups may keep a copy until they are replaced.{% if has_closed %} Signing has closed, so you cannot sign this one again.{% elif signature.attempt == 1 %} You can sign this one once more until signing closes at the end of {{ last_day }}, Eastern time. After that you cannot.{% else %} You cannot sign this one again.{% endif %}</p>

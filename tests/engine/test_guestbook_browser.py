@@ -4,15 +4,14 @@ import datetime as dt
 from urllib.parse import parse_qs
 
 import pytest
-from django.utils import timezone
 
 from anniversary.models import OPENING, AnniversaryEntry
 from guestbook import services
-from guestbook.models import GuestbookSettings, Signature
+from guestbook.models import Signature
 from tests.anniversary_campaign import release
 from tests.engine.test_anniversary_browser import HUB, ORIGIN, _choose, _heading, _settled, outside_the_loop
 from tests.engine.test_anniversary_browser import campaign, open_page, pytestmark, site  # noqa: F401 -- fixtures, and the browser skip
-from tests.guestbook_helpers import address, approve, member, placeholder_deadline, question, set_switches, signature_by  # noqa: F401 -- a fixture
+from tests.guestbook_helpers import address, approve, member, placeholder_deadline, question, recover, set_switches, signature_by  # noqa: F401 -- a fixture
 from trophies.models import Profile
 
 #: A long question, and an answer as long as one may be, in words and without a break.
@@ -265,7 +264,7 @@ def test_a_signature_held_after_a_recovery_can_be_agreed_to_again(book, posting,
     with outside_the_loop():
         approve(services.agree(book.user, services.preview(book.user, services.rules.find(3), 'Mine.')).pk)
         was = str(Signature.objects.get().signed_on)
-        GuestbookSettings.objects.update(recovered_at=timezone.now())
+        recover()
         Profile.objects.get(pk=book.pk).unlink_user()
     posting.now += dt.timedelta(minutes=1)
     page = open_page(f'{HUB}3/', width=375)

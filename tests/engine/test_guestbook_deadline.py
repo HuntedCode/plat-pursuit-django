@@ -9,12 +9,12 @@ from django.test import Client
 from anniversary.campaign import Campaign
 from anniversary.models import OPENING, PLATINUM, AnniversaryEntry
 from guestbook import rules, services
-from guestbook.models import GuestbookSettings, Signature
+from guestbook.models import Signature
 from tests import concurrency
 from tests.anniversary_campaign import EASTERN, SECOND, change, release
 from tests.engine.test_anniversary import at, chapter
 from tests.factories import UserFactory
-from tests.guestbook_helpers import address, approve, decline, hand_in, make_guestbook, member, press, set_switches, take_down
+from tests.guestbook_helpers import address, approve, decline, hand_in, make_guestbook, member, press, press_withdraw, recover, set_switches, take_down
 from users.models import CustomUser
 
 CLOSED = dt.datetime(2027, 2, 1, tzinfo=EASTERN)
@@ -135,7 +135,7 @@ def test_a_second_try_ends_with_the_day_too_and_withdrawing_says_so(january, how
     with at(CLOSED):
         assert 'Signing has closed, so you cannot sign this one again.' in client.get(url).content.decode()
         if how == 'withdrawn':
-            assert client.post(url).status_code == 302
+            assert press_withdraw(client, signature).status_code == 302
         else:
             assert decline(signature.pk)
         assert _closed(client, 3) and 'You can write one more' not in client.get(address(3)).content.decode()
@@ -159,10 +159,10 @@ def test_what_was_signed_in_time_goes_on_as_before(january):
         assert all(approve(s.pk) for s in (first, second, third))
         page = _client(UserFactory()).get(address(3)).content.decode()
         assert page.count('<time datetime="2027-01-31">January 31, 2027</time>') == 3 and 'In time, placeholder-one.' in page
-        assert services.report(other.user, first, 'spam', '') is True
+        assert services.report(other.user, first.pk, services.to_report(first), 'spam', '') is True
         assert take_down(second.pk)
         who.unlink_user()
-        assert _client(CustomUser.objects.get(pk=first.user_id), CLOSED + DAY * 30).post(f'{MINE}{first.pk}/withdraw/').status_code == 302
+        assert press_withdraw(_client(CustomUser.objects.get(pk=first.user_id), CLOSED + DAY * 30), first).status_code == 302
         CustomUser.objects.get(pk=third.user_id).delete()
         assert Client().get(chapter(3)).status_code == 200
     assert set(Signature.objects.values_list('status', flat=True)) == {'withdrawn', 'removed'}
@@ -173,7 +173,7 @@ def test_agreeing_again_after_a_recovery_is_not_signing(january):
     who = member()
     with at(LAST):
         hand_in(_client(who), 3)
-    GuestbookSettings.objects.update(recovered_at=CLOSED + DAY)
+    recover()
     with at(CLOSED + DAY * 2):
         client = _client(who, CLOSED + DAY * 2)
         seen = press(client, 3, 'again').context['preview']

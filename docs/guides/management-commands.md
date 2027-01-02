@@ -68,7 +68,8 @@ PlatPursuit has custom management commands in 9 Django apps: `trophies` (most of
 
 | Command | Purpose | Key Arguments | Example |
 |---------|---------|---------------|---------|
-| `recover_guestbook` | After the database was restored from a backup, before the site is opened: switches the [guestbook](../features/anniversary-guestbook.md#restoring-the-database) off, makes every earlier preview and agreement void, and hides each signature until its writer agrees again. Not needed after a code rollback. Safe to run again. | `--closed FILE` (what the lost database says was withdrawn, declined or taken down, to erase again) | `python manage.py recover_guestbook --closed closed.txt` |
+| `check_guestbook` | Only looks. `before`: may the [guestbook](../features/anniversary-guestbook.md#before-the-first-deploy)'s migration run, or is there anything of an earlier draft? `after`: is everything there, and do the four links that erase with an account work? Ends with an error unless the answer is clear, so it can stop a deploy. | `before` or `after` | `python manage.py migrate && python manage.py check_guestbook after` |
+| `recover_guestbook` | After the database was restored from a backup, before the site is opened: switches the [guestbook](../features/anniversary-guestbook.md#restoring-the-database) off, makes every earlier preview, agreement and open page void, hides each signature until its writer agrees again, and signs everybody out of the site. Not needed after a code rollback. Safe to run again. | `--closed FILE` (what the lost database says was withdrawn, declined or taken down, to erase again) | `python manage.py recover_guestbook --closed closed.txt` |
 
 ### core
 

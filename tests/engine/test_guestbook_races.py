@@ -15,8 +15,9 @@ from tests import concurrency
 from tests.anniversary_campaign import release
 from tests.engine.test_anniversary import _admin_url, _form_data, at, chapter
 from tests.factories import UserFactory
-from tests.guestbook_helpers import approve, decline, hand_in, make_guestbook, member, on_the_list, placeholder_deadline, press, question, read_now, set_switches, take_down  # noqa: F401 -- a fixture
+from tests.guestbook_helpers import approve, decline, hand_in, make_guestbook, member, on_the_list, placeholder_deadline, press, question, read_now, set_switches, take_down, withdraw  # noqa: F401 -- a fixture
 from trophies.models import Profile
+from users.views import SettingsView
 
 pytestmark = pytest.mark.django_db(transaction=True, serialized_rollback=True)
 
@@ -119,11 +120,11 @@ def _save(profile, **fields):
 def test_a_decision_and_a_withdrawal_at_once_end_with_the_words_erased(who, first, second):
     signature = services.agree(who.user, services.preview(who.user, rules.find(3), 'Placeholder answer.'))
 
-    def withdraw(pk):
-        return services.withdraw(who.user, pk)
+    def take_back(pk):
+        return withdraw(who.user, pk)
     with transaction.atomic():
-        assert (first or withdraw)(signature.pk) is True
-        other = concurrency.start(lambda: (second or withdraw)(signature.pk), 'other')
+        assert (first or take_back)(signature.pk) is True
+        other = concurrency.start(lambda: (second or take_back)(signature.pk), 'other')
         other.wait_until_blocked()
     assert other.finish() is (first is approve), 'only an approval leaves something to withdraw'
     signature.refresh_from_db()
@@ -134,7 +135,7 @@ def test_a_decision_and_a_withdrawal_at_once_end_with_the_words_erased(who, firs
 
 def _report(signature, reporter, details='My own words.'):
     try:
-        return services.report(reporter, signature, 'spam', details)
+        return services.report(reporter, signature.pk, services.to_report(signature), 'spam', details)
     except services.Refused:
         return 'Refused'
 
@@ -249,7 +250,7 @@ def test_a_late_copy_of_a_press_arriving_during_a_withdrawal_does_not_sign_again
         except services.Refused as refused:
             return str(refused)
     with transaction.atomic():
-        assert services.withdraw(who.user, signature.pk)
+        assert withdraw(who.user, signature.pk)
         assert 'cannot sign this one again' in concurrency.start(late, 'during').finish()
     assert 'earlier answer' in late()
     assert [s.status for s in Signature.objects.all()] == ['withdrawn']
@@ -296,7 +297,60 @@ def test_nothing_signed_around_a_recovery_slips_past_it(who, press_first):
     assert other.finish() == (None if press_first else 'Refused')
     set_switches()
     assert Signature.objects.count() == int(press_first)
-    assert not Signature.objects.agreed_since(GuestbookSettings.load().recovered_at).exists()
+    assert not Signature.objects.agreed_since(GuestbookSettings.load().recovery).exists()
+
+
+@pytest.mark.parametrize('withdrawal_first', [True, False])
+def test_a_withdrawal_around_a_recovery_counts_only_if_it_was_first(who, withdrawal_first):
+    """Its page was opened before. Pressed first, it is done. Waiting behind the recovery, it finds that the page no longer counts."""
+    signature = _approved(who.user)
+    seen = services.to_withdraw(signature)
+
+    def press():
+        try:
+            return services.withdraw(who.user, signature.pk, seen)
+        except services.LookAgain:
+            return 'LookAgain'
+
+    def recover():
+        call_command('recover_guestbook')
+    with transaction.atomic():
+        (press if withdrawal_first else recover)()
+        other = concurrency.start(recover if withdrawal_first else press, 'second')
+        other.wait_until_blocked()
+    assert other.finish() == (None if withdrawal_first else 'LookAgain')
+    assert Signature.objects.get().is_live is not withdrawal_first
+
+
+def test_a_withdrawal_waiting_while_it_is_agreed_to_again_has_to_look_again(who):
+    """In another tab. The one on the page was hidden, and this one is on its way to being public."""
+    signature = _approved(who.user)
+    call_command('recover_guestbook')
+    set_switches()
+    signature.refresh_from_db()
+    seen, again = services.to_withdraw(signature), services.preview_again(who.user, rules.find(3))
+
+    def press():
+        try:
+            return services.withdraw(who.user, signature.pk, seen)
+        except services.LookAgain:
+            return 'LookAgain'
+    with transaction.atomic():
+        assert services.agree(who.user, again).status == 'pending'
+        other = concurrency.start(press, 'withdrawal')
+        other.wait_until_blocked()
+    assert other.finish() == 'LookAgain' and Signature.objects.get().is_live
+    assert withdraw(who.user, signature.pk)
+
+
+def test_two_presses_of_the_same_withdrawal_close_it_once(who):
+    signature = _approved(who.user)
+    seen = services.to_withdraw(signature)
+    with transaction.atomic():
+        assert services.withdraw(who.user, signature.pk, seen) is True
+        other = concurrency.start(lambda: services.withdraw(who.user, signature.pk, seen), 'second press')
+        other.wait_until_blocked()
+    assert other.finish() is False
 
 
 # ── Locked tables ──
@@ -378,7 +432,7 @@ def test_an_old_copy_of_the_switches_cannot_undo_a_recovery(who):
     early, held = GuestbookSettings.load(), _approved(who.user)
     call_command('recover_guestbook')
     early.save()
-    assert GuestbookSettings.load().recovered_at and not Signature.objects.agreed_since(GuestbookSettings.load().recovered_at).filter(pk=held.pk).exists()
+    assert GuestbookSettings.load().recovered_at and not Signature.objects.agreed_since(GuestbookSettings.load().recovery).filter(pk=held.pk).exists()
 
 
 # ── The migration ──
@@ -506,11 +560,12 @@ def test_a_deletion_the_database_refuses_at_the_very_end_leaves_the_member_signe
     with connection.cursor() as cursor:
         cursor.execute("CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$; "
                        'CREATE CONSTRAINT TRIGGER refuse AFTER DELETE ON users_customuser DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse()')
-        try:
-            assert leave().url == reverse('settings')
-            page = client.get(reverse('settings'))
-            assert page.context['user'] == who.user and 'nothing has been deleted' in page.content.decode()
-        finally:
+    try:
+        assert leave().url == reverse('settings')
+        page = client.get(reverse('settings'))
+        assert page.context['user'] == who.user and 'nothing has been deleted' in page.content.decode()
+    finally:
+        with connection.cursor() as cursor:      # another one: the view may have closed the connection to be sure of its answer
             cursor.execute('DROP TRIGGER refuse ON users_customuser; DROP FUNCTION refuse()')
     assert leave().url == reverse('account_deleted') and not type(who.user).objects.filter(pk=who.user.pk).exists()
 
@@ -523,3 +578,31 @@ def test_deleting_an_account_twice_at_once_is_no_error(who):
         other = concurrency.start(second, 'second press')
         other.wait_until_blocked()
     assert other.finish().status_code == 302 and not Signature.objects.exists()
+
+
+def _waiting_for_us():      # from the locks: inside a transaction `pg_stat_activity` stays as it was first read
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT count(*) FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))')
+        return cursor.fetchone()[0]
+
+
+@pytest.mark.parametrize('committed', [True, False])
+def test_asking_whether_an_account_is_gone_waits_for_a_deletion_that_is_still_finishing(who, committed):
+    """A connection can be lost while the database is still at it. Looking without waiting would call it undone."""
+    pk = who.user_id
+    with transaction.atomic():
+        who.user.delete()
+        asking = concurrency.start(lambda: SettingsView._is_gone(pk), 'asking')
+        deadline = time.monotonic() + 4
+        while not _waiting_for_us():      # not `wait_until_blocked`: it opens a connection of its own, as it would after losing one
+            assert time.monotonic() < deadline, 'it did not wait'
+            time.sleep(0.02)
+        transaction.set_rollback(not committed)
+    assert asking.finish() is committed
+
+
+def test_asking_whether_an_account_is_gone_gives_up_and_says_it_does_not_know(who):
+    pk = who.user_id
+    with transaction.atomic():
+        who.user.delete()
+        assert concurrency.start(lambda: SettingsView._is_gone(pk), 'asking').finish() is None

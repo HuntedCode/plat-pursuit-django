@@ -8,12 +8,12 @@ from django.test.utils import CaptureQueriesContext
 from anniversary.models import PLATINUM, AnniversaryEntry
 from guestbook import rules, services
 from guestbook.admin import REPORTS_SHOWN, SignatureAdmin
-from guestbook.models import GuestbookSettings, Signature, SignatureReport
+from guestbook.models import Signature, SignatureReport
 from tests.anniversary_campaign import change, release
 from tests.engine.test_anniversary import _admin_url, _form_data, at
 from tests.engine.test_guestbook import ALL_OUT, QUEUE, WEEK, _public, _signed, owner  # noqa: F401 -- `owner` is a fixture
 from tests.factories import UserFactory
-from tests.guestbook_helpers import decline, make_guestbook, member, on_the_list, placeholder_deadline, question, set_switches, signature_by  # noqa: F401 -- a fixture
+from tests.guestbook_helpers import decline, make_guestbook, member, on_the_list, placeholder_deadline, question, recover, set_switches, signature_by, withdraw  # noqa: F401 -- a fixture
 
 pytestmark = pytest.mark.django_db
 
@@ -64,7 +64,7 @@ def test_a_page_from_before_it_was_agreed_to_again_decides_nothing(owner, action
     make_guestbook()
     signature = _signed(approved=False)
     old_page = owner.get(QUEUE)
-    GuestbookSettings.objects.update(recovered_at=ALL_OUT)
+    recover()
     with at(ALL_OUT + WEEK):
         services.agree(signature.user, services.preview_again(signature.user, rules.find(3)))
     assert 'Left alone: 1.' in _press(owner, action, on_the_list(old_page, signature))
@@ -76,7 +76,7 @@ def test_the_page_that_asks_first_passes_on_what_was_read(owner):
     make_guestbook()
     signature, moved = _signed(approved=False), _signed(member('Placeholder-Two'), text='Moved on.', approved=False)
     sent = on_the_list(owner.get(QUEUE), signature, moved)
-    services.withdraw(moved.user, moved.pk)
+    withdraw(moved.user, moved.pk)
     asked = owner.post(QUEUE, {'action': 'decline', **sent})
     assert signature.text in asked.content.decode() and 'Moved on.' not in asked.content.decode()
     assert 'Not on this page: 1.' in asked.content.decode()
@@ -170,7 +170,7 @@ def test_hidden_rows_do_not_cost_a_query_each(owner):
         with at(ALL_OUT), CaptureQueriesContext(connection) as queries:
             assert owner.get(QUEUE, {'show': 'hidden'}).content.decode().count('Hidden: ') >= 1
         return len(queries)
-    GuestbookSettings.objects.update(recovered_at=ALL_OUT)
+    recover()
     signature_by(member('Placeholder-00'))
     cost()      # the first look also loads what the site keeps
     one = cost()

@@ -10,8 +10,9 @@ THE DATABASE ERASES WITH THE ACCOUNT. The links to accounts are the database's o
 fields below say `DO_NOTHING` and `db_constraint=False`: Django is to leave it alone. So any way of deleting an account
 erases its signatures, previews and reports with it or fails whole, older code after a rollback included.
 
-AN AGREEMENT IS NO OLDER THAN THE LAST RECOVERY. A restored backup can bring back what was withdrawn since, and nobody can tell which.
-`GuestbookSettings.recovered_at` is the boundary: whatever was agreed to before it is hidden until its writer agrees again.
+AN AGREEMENT HOLDS UNTIL THE NEXT RECOVERY. A restored backup can bring back what was withdrawn since, and nobody can tell which. So every
+recovery has a mark of its own (`GuestbookSettings.recovery`), an agreement carries the mark it was made under, and with any other mark it is
+hidden until its writer agrees again. A mark and not a time: clocks can be wrong, and a second restore can bring back an earlier recovery.
 
 THE ENTRY IS A POSITION, NOT A LINK. An opening deleted and entered again must not take its signatures with it.
 """
@@ -38,10 +39,13 @@ class GuestbookSettings(models.Model):
     showing = models.BooleanField(
         'showing signatures', default=False,
         help_text='Approved signatures are public on their entries. Off: none are, whatever was approved.')
+    recovery = models.CharField(
+        max_length=32, default='', blank=True, editable=False,
+        help_text='A random mark, new with every run of recover_guestbook. Signatures agreed to under any other are hidden.')
     recovered_at = models.DateTimeField(
         'last recovered', null=True, blank=True, editable=False,
-        help_text='Set by recover_guestbook after the database was restored. Signatures agreed to before this are hidden until '
-                  'their writers agree again.')
+        help_text='When recover_guestbook last ran, after the database was restored. What was there is hidden until its writers '
+                  'agree again. Nothing depends on this time.')
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -64,12 +68,20 @@ class GuestbookSettings(models.Model):
 
     @transaction.atomic
     def save(self, *args, **kwargs):
-        """The last recovery is never lost to this copy, which may be older than the saved row."""
+        """Saves the switches. The last recovery stays as it is in the row, whatever this copy says: only `recover` changes it."""
         self.hold()
         self.pk = 1
-        kept = type(self).objects.filter(pk=1).values_list('recovered_at', flat=True).first()
-        self.recovered_at = max(filter(None, (kept, self.recovered_at)), default=None)
+        for name, kept in (type(self).objects.filter(pk=1).values('recovery', 'recovered_at').first() or {}).items():
+            setattr(self, name, kept)
         super().save(*args, **kwargs)
+
+    @classmethod
+    @transaction.atomic
+    def recover(cls):
+        """Both switches off, and every agreement up to now no longer counts."""
+        cls.hold()
+        cls(accepting=False, showing=False).save()
+        cls.objects.update(recovery=uuid.uuid4().hex, recovered_at=timezone.now())
 
 
 def _of_account(**options):
@@ -100,11 +112,12 @@ class SignatureQuerySet(models.QuerySet):
         """Written for the question `entry` asks now. An answer is never shown under a question it did not answer."""
         return self.filter(position=entry.position, question=entry.prompt).exclude(question='')
 
-    def agreed_since(self, recovered_at):
-        return self.filter(consented_at__gt=recovered_at) if recovered_at else self
+    def agreed_since(self, recovery):
+        """Agreed to after the recovery with this mark, or ever, if there was none."""
+        return self.filter(recovery=recovery)
 
-    def public_on(self, entry, recovered_at):
-        return self.filter(status=Signature.Status.APPROVED).answering(entry).agreed_since(recovered_at)
+    def public_on(self, entry, recovery):
+        return self.filter(status=Signature.Status.APPROVED).answering(entry).agreed_since(recovery)
 
 
 class Signature(models.Model):
@@ -130,6 +143,7 @@ class Signature(models.Model):
     consent_version = models.PositiveSmallIntegerField(help_text='Which wording of the agreement was accepted.')
     consented_at = models.DateTimeField('agreed', null=True, blank=True, help_text='The last time. Later than the day signed only after a recovery. '
                                                                                    'Erased with the answer.')
+    recovery = models.CharField(max_length=32, default='', blank=True, editable=False, help_text='The mark of the last recovery when it was agreed to.')
     decided_at = models.DateTimeField('closed or approved', null=True, blank=True)
 
     objects = SignatureQuerySet.as_manager()
@@ -160,7 +174,7 @@ class Signature(models.Model):
     @property
     def version(self):
         """Changes with every decision and every new agreement. What the founder's decision was made on (`services.approve` and the rest)."""
-        return f'{self.status}/{self.consented_at.timestamp() if self.consented_at else ""}'
+        return f'{self.status}/{self.consented_at.timestamp() if self.consented_at else ""}/{self.recovery}'
 
 
 class SignatureReport(models.Model):

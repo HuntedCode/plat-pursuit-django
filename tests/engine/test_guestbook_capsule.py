@@ -20,7 +20,7 @@ from tests.engine.test_anniversary import OPENING_URL, _admin_url, at, chapter
 from tests.engine.test_guestbook import (ALL_OUT, MINE, WEEK, _client, _private, _public, _relink, _rename, _report_url, _signed, _signed_in, _unlink,
                                          _withdraw_url, owner)  # noqa: F401 -- `owner` is a fixture
 from tests.factories import ProfileFactory, UserFactory
-from tests.guestbook_helpers import address, approve, decline, hand_in, make_guestbook, member, placeholder_deadline, press, question, set_switches, take_down  # noqa: F401 -- a fixture
+from tests.guestbook_helpers import address, approve, decline, hand_in, make_guestbook, member, placeholder_deadline, press, press_withdraw, question, set_switches, take_down, withdraw  # noqa: F401 -- a fixture
 from trophies.models import Profile
 from trophies.services.psn_api_service import PsnApiService
 
@@ -62,7 +62,7 @@ def test_what_happens_to_the_psn_profile_later_changes_nothing(what, approved):
     client = _signed_in(user)
     with at(ALL_OUT):
         assert 'How it was.' in client.get(address(3)).content.decode() and 'How it was.' in client.get(MINE).content.decode()
-        client.post(_withdraw_url(signature))
+        press_withdraw(client, signature)
     assert Signature.objects.get().status == 'withdrawn'
 
 
@@ -73,7 +73,7 @@ def test_nothing_in_the_row_leads_to_the_psn_account():
         seen = press(_client(who), 3, 'preview', text='Hello.').context['preview']
     signature = _signed(who)
     assert {f.name for f in Signature._meta.get_fields()} == {
-        'id', 'reports', 'position', 'user', 'attempt', 'text', 'shown_as', 'signed_on', 'question', 'status', 'consent_version', 'consented_at', 'decided_at'}
+        'id', 'reports', 'position', 'user', 'attempt', 'text', 'shown_as', 'signed_on', 'question', 'status', 'consent_version', 'consented_at', 'recovery', 'decided_at'}
     for kept in (Signature.objects.values().get(), seen, services.signing.loads(seen.token, salt=services._SALT)):
         assert who.account_id not in str(kept)
     page = _public()
@@ -173,13 +173,13 @@ def test_a_late_copy_of_an_old_press_does_not_sign_again(how):
         seen = press(client, 3, 'preview', text='I took this back.').context['preview']
         press(client, 3, 'agree', token=seen.token, agreed='yes')
         first = Signature.objects.get()
-        assert services.withdraw(who.user, first.pk) if how == 'withdrawn' else decline(first.pk)
+        assert withdraw(who.user, first.pk) if how == 'withdrawn' else decline(first.pk)
         late = press(client, 3, 'agree', token=seen.token, agreed='yes')
         assert 'I took this back.' not in late.content.decode() and 'You can write a new one.' in late.content.decode()
         assert list(Signature.objects.values_list('status', flat=True)) == [how], 'the second try is still theirs'
         assert hand_in(client, 3, 'My second try.').status_code == 302
         press(client, 3, 'agree', token=seen.token, agreed='yes')
-        assert client.post(_withdraw_url(first)).status_code == 302
+        assert press_withdraw(client, first).status_code == 302
     assert Signature.objects.live().get().text == 'My second try.'
 
 
@@ -300,11 +300,10 @@ def test_a_held_signature_can_be_withdrawn_and_what_is_signed_since_is_not_held(
     held = _signed()
     _recover(capsys)
     set_switches()
-    after = ALL_OUT + WEEK - dt.timedelta(seconds=1)
-    GuestbookSettings.objects.update(recovered_at=after - dt.timedelta(seconds=1))
+    after = ALL_OUT + WEEK - dt.timedelta(seconds=1)      # the clock stood wrong: earlier than the recovery
     _signed(member('Placeholder-Two'), text='Since then.', now=after)
     assert 'Since then.' in _public(now=after)
-    assert services.withdraw(held.user, held.pk)
+    assert withdraw(held.user, held.pk)
     with pytest.raises(services.Refused, match='nothing to show again'), at(after):
         services.preview_again(held.user, rules.find(3))
 
@@ -320,7 +319,7 @@ def test_a_late_copy_of_agreeing_again_changes_nothing(capsys, then):
         seen = press(client, 3, 'again').context['preview']
         press(client, 3, 'agree', token=seen.token, agreed='yes')
         approve(signature.pk)
-        {'withdrawn': lambda: services.withdraw(signature.user, signature.pk), 'taken down': lambda: take_down(signature.pk), 'nothing': lambda: None}[then]()
+        {'withdrawn': lambda: withdraw(signature.user, signature.pk), 'taken down': lambda: take_down(signature.pk), 'nothing': lambda: None}[then]()
         before = Signature.objects.values().get()
         press(client, 3, 'agree', token=seen.token, agreed='yes')
     assert Signature.objects.values().get() == before

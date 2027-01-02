@@ -11,13 +11,16 @@ from django.conf import settings
 from django.db import migrations, models
 
 
-#: An earlier draft of this app had other migrations under other names. Where one was ever applied, stop before anything is touched: see
+#: Earlier drafts of this app had migrations under other names, and were never released. Where one was ever applied, stop before anything is
+#: touched: a record, a table, a function or a trigger is enough. `check_guestbook before` says the same and lists what it found. See
 #: "If an earlier draft was ever installed" in docs/features/anniversary-guestbook.md.
 REFUSE_A_DRAFT = """
 SET LOCAL lock_timeout = '5s';
 DO $$ BEGIN
-    IF to_regclass('guestbook_signature') IS NOT NULL OR to_regclass('guestbook_guestbooksettings') IS NOT NULL
-       OR to_regproc('guestbook_identity_changed') IS NOT NULL OR to_regproc('guestbook_account_deleted') IS NOT NULL THEN
+    IF EXISTS (SELECT 1 FROM django_migrations WHERE app = 'guestbook')
+       OR EXISTS (SELECT 1 FROM pg_class WHERE relname LIKE 'guestbook%')
+       OR EXISTS (SELECT 1 FROM pg_proc WHERE proname LIKE 'guestbook%')
+       OR EXISTS (SELECT 1 FROM pg_trigger WHERE tgname LIKE 'guestbook%') THEN
         RAISE EXCEPTION 'An earlier draft of the guestbook is installed here. Nothing was changed. See docs/features/anniversary-guestbook.md.';
     END IF;
 END $$;
@@ -83,11 +86,21 @@ class Migration(migrations.Migration):
                     ),
                 ),
                 (
+                    "recovery",
+                    models.CharField(
+                        blank=True,
+                        default="",
+                        editable=False,
+                        help_text="A random mark, new with every run of recover_guestbook. Signatures agreed to under any other are hidden.",
+                        max_length=32,
+                    ),
+                ),
+                (
                     "recovered_at",
                     models.DateTimeField(
                         blank=True,
                         editable=False,
-                        help_text="Set by recover_guestbook after the database was restored. Signatures agreed to before this are hidden until their writers agree again.",
+                        help_text="When recover_guestbook last ran, after the database was restored. What was there is hidden until its writers agree again. Nothing depends on this time.",
                         null=True,
                         verbose_name="last recovered",
                     ),
@@ -200,6 +213,16 @@ class Migration(migrations.Migration):
                         help_text="The last time. Later than the day signed only after a recovery. Erased with the answer.",
                         null=True,
                         verbose_name="agreed",
+                    ),
+                ),
+                (
+                    "recovery",
+                    models.CharField(
+                        blank=True,
+                        default="",
+                        editable=False,
+                        help_text="The mark of the last recovery when it was agreed to.",
+                        max_length=32,
                     ),
                 ),
                 (

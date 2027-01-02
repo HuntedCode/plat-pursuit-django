@@ -80,6 +80,27 @@ def approve(pk):
     return services.approve(pk, read_now(pk))
 
 
+def recover(**switches):
+    """As after `recover_guestbook` and switching on again: nothing agreed to before this counts any more."""
+    GuestbookSettings.recover()
+    return set_switches(**switches)
+
+
+def withdraw(user, pk):
+    """Confirmed on a page opened this moment."""
+    return services.withdraw(user, pk, services.to_withdraw(Signature.objects.get(pk=pk)))
+
+
+def press_withdraw(client, signature, **options):
+    return client.post(f'/anniversary/2027/guestbook/mine/{signature.pk}/withdraw/',
+                       {'seen': services.to_withdraw(Signature.objects.get(pk=signature.pk))}, **options)
+
+
+def press_report(client, signature, **data):
+    return client.post(f'/anniversary/2027/guestbook/report/{signature.pk}/',
+                       {'seen': services.to_report(Signature.objects.get(pk=signature.pk)), **data})
+
+
 def decline(pk):
     return services.decline(pk, read_now(pk))
 

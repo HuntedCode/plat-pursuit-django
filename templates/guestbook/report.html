@@ -18,6 +18,7 @@
             {% else %}
             <form class="gbk-form" method="post">
                 {% csrf_token %}
+                <input type="hidden" name="seen" value="{{ seen }}" autocomplete="off">
                 <fieldset class="gbk-reasons"{% if error %} aria-describedby="report-error"{% endif %}>
                     <legend class="pp-field__label">What is wrong with it?</legend>
                     {% for value, label in reasons %}
