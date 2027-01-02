@@ -116,8 +116,8 @@ def test_deletion_is_atomic(client):
     report = BlurbReport.objects.create(rating=rating, reporter=reporter, reason='spam')
 
     with patch.object(CustomUser, 'delete', side_effect=RuntimeError('mid-flow failure')):
-        with pytest.raises(RuntimeError):
-            _delete(client)
+        response = _delete(client)
+    assert response.url == URL and 'nothing has been deleted' in client.get(URL).content.decode()
 
     rating.refresh_from_db()
     report.refresh_from_db()

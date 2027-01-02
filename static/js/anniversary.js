@@ -24,8 +24,8 @@
         if (isSelection(event)) { selecting = true; }
     });
 
-    document.body.addEventListener('htmx:afterSettle', () => {
-        if (!selecting) { return; }
+    document.body.addEventListener('htmx:afterSettle', (event) => {
+        if (!selecting || event.target.closest('[data-guestbook]')) { return; }      // the guestbook loads inside the stage by itself
         selecting = false;
         const heading = document.querySelector('[data-anniversary-heading]');
         if (!heading) { return; }

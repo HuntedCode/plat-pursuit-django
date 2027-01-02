@@ -1,0 +1,33 @@
+{% extends 'base.html' %}
+{% block title %}Your guestbook signatures{% endblock %}
+{% block robots %}noindex, nofollow{% endblock %}
+
+{% block content %}
+<div class="anv">
+    <section class="anv-surface">
+        {% include 'partials/_messages.html' %}
+        <header class="gbk-top"><h1 class="anv-title">Your guestbook signatures</h1></header>
+        <div class="gbk">
+            {% if rows %}
+            <ul class="gbk-rows" role="list">
+                {% for row in rows %}{% with signature=row.signature %}
+                <li class="gbk-row gbk-row--mine">
+                    <p class="gbk-question">{{ signature.question }}</p>
+                    {% if signature.is_live %}
+                    {% include 'guestbook/_signature.html' with text=signature.text shown_as=signature.shown_as on=signature.signed_on only %}
+                    <p class="gbk-say">{{ signature.get_status_display }}.{% if row.hidden == 'held' %} Hidden, because the site was restored from a backup. It stays hidden until you agree to it again.{% elif row.hidden == 'question' %} Hidden, because its question is not there right now.{% endif %}</p>
+                    {% if row.address %}<a class="anv-link" href="{{ row.address }}">Look at it again<span class="sr-only">: the answer to {{ signature.question }}</span></a>{% endif %}
+                    <a class="anv-link" href="{% url 'guestbook_withdraw' signature.pk %}">Withdraw<span class="sr-only"> the answer to: {{ signature.question }}</span></a>
+                    {% else %}
+                    <p class="gbk-say">{{ signature.get_status_display }}. The answer has been erased.</p>
+                    {% endif %}
+                </li>
+                {% endwith %}{% endfor %}
+            </ul>
+            {% else %}
+            <p class="gbk-say">You have not signed the anniversary guestbook.</p>
+            {% endif %}
+        </div>
+    </section>
+</div>
+{% endblock %}

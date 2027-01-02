@@ -1,0 +1,18 @@
+{% extends 'base.html' %}
+{% load static %}
+{% comment %} One entry's guestbook as a page of its own: for readers without JavaScript, and for links to older signatures. {% endcomment %}
+{% block title %}Guestbook: {{ book.entry.title }}{% endblock %}
+{% block robots %}noindex, follow{% endblock %}
+
+{% block content %}
+<div class="anv">
+    <section class="anv-surface">
+        <header class="gbk-top">
+            <a class="anv-link" href="{{ book.entry.get_absolute_url }}"><span aria-hidden="true">&larr;</span>&nbsp;Back</a>
+            <h1 class="anv-title">{{ book.entry.title }}</h1>
+        </header>
+        <section class="gbk" aria-label="Guestbook" data-guestbook hx-target="this" hx-swap="innerHTML">{% include 'guestbook/_guestbook.html' %}</section>
+    </section>
+</div>
+<script src="{% static 'js/guestbook.js' %}" defer></script>
+{% endblock %}

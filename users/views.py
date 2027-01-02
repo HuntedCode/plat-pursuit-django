@@ -1,5 +1,6 @@
 # users/views.py
 import json
+import traceback
 import pytz
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
@@ -8,13 +9,14 @@ from allauth.account.views import ConfirmEmailView, EmailVerificationSentView, S
 from django.conf import settings
 from django.core import signing
 from django.core.cache import cache
-from django.db import transaction
+from django.db import Error as DatabaseFault, connection, transaction
 from django.db.models import Case, Count, IntegerField, Q, Value, When
 from django.db.models.functions import Lower
 from django.utils import timezone
 from django.contrib import messages
 from django.contrib.auth import logout, update_session_auth_hash
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.models import AnonymousUser
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.auth.views import LogoutView, redirect_to_login
 from django.http import HttpResponse, HttpResponseRedirect
@@ -145,6 +147,7 @@ class SettingsView(LoginRequiredMixin, View):
         return render(request, self.template_name, self._context(request, password_form))
 
     def _context(self, request, password_form=None):
+        from guestbook import rules as guestbook
         from users.services.marks import worn_level_dict
         from trophies.models import UserConceptRating
         profile = getattr(request.user, 'profile', None)
@@ -171,6 +174,8 @@ class SettingsView(LoginRequiredMixin, View):
             'deletion_blocked': deletion_blocked,
             'deletion_grace_until': membership.grace_until if membership.state == 'grace' else None,
             'has_blurbs': has_blurbs,
+            # The one way to withdraw that is always there, whatever the guestbook's switches say.
+            'has_signatures': guestbook.has_signatures(request.user),
         }
 
     @staticmethod
@@ -306,16 +311,14 @@ class SettingsView(LoginRequiredMixin, View):
         - Game lists are DELETED outright (names, descriptions and notes are prose, and the
           profile survives to be re-linked, so leaving them hands a stranger who later
           verifies that PSN handle the previous owner's private lists).
+        - Guestbook signatures, and reports sent about others, are ERASED as the account's row goes, by the database
+          itself (`guestbook/migrations/0001_guestbook.py`).
         - The user row and everything personal cascade away (allauth emails, tenure periods).
 
         Guards: cancel-first membership check re-verified server-side (the template hides the
         form when blocked, but templates are not access control), password re-entry behind the
         same throttle shape as the password action, CSRF via the normal form path.
         """
-        from core.models import EmailLog
-        from gamelists.models import GameList
-        from trophies.models import BlurbReport, UserConceptRating
-
         # Staff first, before anything destructive: moderation history PROTECTs its moderator
         # FK ("never delete moderator history"), so a staff self-delete would 500 mid-flow.
         # Staff offboarding is a by-hand process anyway.
@@ -346,11 +349,67 @@ class SettingsView(LoginRequiredMixin, View):
             return redirect('settings')
         cache.delete(throttle_key)
 
-        user = request.user
-        profile = getattr(user, 'profile', None)
+        user_pk = request.user.pk
+        try:
+            self._erase(request.user, getattr(request.user, 'profile', None))
+        except Exception as error:
+            # An error does not say whether the deletion happened. The connection can be lost after the database
+            # has committed, and work queued for after the commit can fail. So the database is asked, and
+            # only an account that is still there is called undone.
+            gone = self._is_gone(user_pk)
+            if gone is None:
+                self._log_deletion('UNCERTAIN: nobody could say whether it was done', user_pk, error)
+                messages.error(request, 'Something went wrong, and we could not confirm whether your account was deleted. Wait a '
+                                        'minute, then open this page again. If you are still signed in, it was not deleted and you can '
+                                        'try again. If you are asked to sign in and cannot, it was. Not sure? Write to '
+                                        'support@platpursuit.com.')
+                return redirect('settings')
+            if not gone:
+                self._log_deletion('FAILED and was undone', user_pk, error)
+                messages.error(request, 'Something went wrong, so nothing has been deleted and your account is as it was. Please try '
+                                        'again in a few minutes. If it keeps happening, write to support@platpursuit.com.')
+                return redirect('settings')
+            self._log_deletion('DONE, but something after it failed', user_pk, error)
+        # From here on it is final. Nothing that goes wrong may say otherwise, or offer another try.
+        try:
+            logout(request)
+        except Exception as error:
+            self._log_deletion('DONE, but its session could not be ended', user_pk, error)
+            # An empty session makes the browser forget its cookie, without asking the database for anything. What may
+            # stay behind there names an account that does not exist, and signs nobody in.
+            request.session, request.user = type(request.session)(), AnonymousUser()
+        return redirect('account_deleted')
+
+    @staticmethod
+    def _log_deletion(outcome, user_pk, error):
+        """The kind of error and the lines of code it came through. Never its message: the database's own can quote the row it stopped at."""
+        logger.error('Account deletion %s: user %s (%s)\n%s', outcome, user_pk, type(error).__name__,
+                     ''.join(traceback.format_tb(error.__traceback__)))
+
+    @staticmethod
+    def _is_gone(user_pk):
+        """Whether the account is there no more. None if the database cannot say. Asks for the row and not just about it, so that a
+        deletion that is still finishing on a connection we lost is waited for, for a moment."""
+        try:
+            if not connection.in_atomic_block:
+                connection.close_if_unusable_or_obsolete()      # a lost one, so that asking opens another
+            with transaction.atomic(), connection.cursor() as cursor:
+                cursor.execute("SET LOCAL lock_timeout = '5s'")
+                return not list(CustomUser.objects.select_for_update(no_key=True).filter(pk=user_pk).values_list('pk'))
+        except DatabaseFault:
+            return None
+
+    @staticmethod
+    def _erase(user, profile):
+        """Everything deletion does, or nothing."""
+        from core.models import EmailLog
+        from gamelists.models import GameList
+        from trophies.models import BlurbReport, UserConceptRating
+
         # One transaction for every irreversible step: a failure anywhere rolls the whole
-        # thing back rather than leaving a half-destroyed, logged-out account. The logout is
-        # inside on purpose -- the session flush is a DB write and belongs to the same fate.
+        # thing back rather than leaving a half-destroyed account. Signing out waits until it
+        # has committed (`_delete_account`): some of the database's own checks only run then, and a
+        # deletion that was undone must leave the member signed in, to try again.
         with transaction.atomic():
             if profile is not None:
                 # Dismissed with the same bookkeeping the admin's own dismiss action writes
@@ -383,11 +442,11 @@ class SettingsView(LoginRequiredMixin, View):
 
             logger.info("Account deletion: user %s (profile %s)", user.pk,
                         profile.pk if profile else None)
-            # Log out BEFORE the delete so the session stops referencing a row that is
-            # about to go; the goodbye page renders anonymously.
-            logout(request)
-            user.delete()
-        return redirect('account_deleted')
+            # A copy is deleted, so that `request.user` is still somebody if this fails. There is none
+            # left when this press waited for another one that did the same.
+            account = CustomUser.objects.filter(pk=user.pk).first()
+            if account is not None:
+                account.delete()
 
 
 @login_required

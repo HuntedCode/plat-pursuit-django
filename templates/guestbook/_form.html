@@ -1,0 +1,13 @@
+<form class="gbk-form" method="post" action="{{ book.address }}" hx-post="{{ book.address }}">
+    {% csrf_token %}
+    <div class="pp-field">
+        <label class="pp-field__label" for="guestbook-text">Your answer</label>
+        <textarea class="pp-input gbk-box" id="guestbook-text" name="text" rows="3" dir="auto" data-guestbook-text data-limit="{{ limit }}" aria-describedby="guestbook-hint{% if error %} guestbook-error{% endif %}"{% if error %} aria-invalid="true"{% endif %}{% if editing %} data-guestbook-focus{% endif %}>{{ typed }}</textarea>
+        {% if error %}<div class="pp-field__errors" id="guestbook-error"><p class="pp-field__error">{{ error }}</p></div>{% endif %}
+        <p class="pp-field__hint gbk-hint"><span id="guestbook-hint">Up to {{ limit }} characters. We read every answer before it is shown.</span> <span class="gbk-count" data-guestbook-count aria-hidden="true"></span><span class="sr-only" role="status" data-guestbook-over></span></p>
+    </div>
+    <div class="gbk-actions">
+        <button class="pp-cta" type="submit" name="step" value="preview">Preview</button>
+        <span class="gbk-until">Open through {{ book.last_day }}, Eastern time</span>
+    </div>
+</form>

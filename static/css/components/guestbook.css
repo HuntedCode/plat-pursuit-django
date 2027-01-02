@@ -1,0 +1,51 @@
+/* ============================================================================
+ * GUESTBOOK -- under a chapter of the anniversary's Journey, and its own pages (guestbook/).
+ *
+ * It sits on the anniversary's one surface (`.anv-surface`) in the same column as the words, ruled off rather than boxed, and
+ * quieter than the chapter. Quotes keep their shape from 320px: a 160-character answer with no spaces in it still wraps.
+ * ========================================================================== */
+.gbk { max-width: 66ch; margin: 34px auto 0; padding-top: 22px; border-top: 1px solid var(--pp-divider); scroll-margin-top: 96px; }
+.gbk-top + .gbk { margin-top: 14px; }
+.gbk-top { max-width: 66ch; margin-inline: auto; }
+.gbk-top .anv-title { font-size: clamp(1.45rem, 3.4vw, 2.2rem); }
+.gbk-title { font-family: var(--pp-font-display); font-size: 1.25rem; font-weight: 800; color: var(--pp-text); }
+.gbk-question { margin-top: 4px; font-size: 16px; line-height: 1.5; color: var(--pp-text-dim); overflow-wrap: anywhere; }
+.gbk-check { font-size: 15px; font-weight: 700; color: var(--pp-text); }
+.gbk-say { margin-top: 12px; font-size: 15px; line-height: 1.5; color: var(--pp-text-dim); }
+.gbk-say a { color: var(--pp-primary); text-decoration: underline; text-underline-offset: 3px; }
+.gbk-notice { margin-top: 14px; padding: 10px 14px; border-left: 2px solid var(--pp-primary); font-size: 15px; line-height: 1.5; color: var(--pp-text); background: color-mix(in oklab, var(--pp-primary) 8%, transparent); }
+.gbk:focus, .gbk :is(h3, p, li):focus { outline: none; }
+.gbk :is(a, button, h3, p, li):focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+
+/* ---- One signature: the answer, then who signed it. ---- */
+.gbk-sig { margin: 12px 0 0; padding-left: 14px; border-left: 2px solid var(--pp-border); }
+.gbk-sig blockquote { font-size: 17px; line-height: 1.5; color: var(--pp-text); overflow-wrap: anywhere; }
+.gbk-sig figcaption { margin-top: 4px; font-size: 14px; font-weight: 600; color: var(--pp-text-dim); overflow-wrap: anywhere; }
+
+.gbk-rows { margin: 22px 0 0; padding: 0; list-style: none; }
+.gbk-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 0 12px; padding-block: 12px; border-top: 1px solid var(--pp-divider); }
+.gbk-row .gbk-sig { margin-top: 0; }
+.gbk-row--mine { grid-template-columns: minmax(0, 1fr); justify-items: start; }
+.gbk-row--mine .gbk-sig { margin-top: 8px; }
+.gbk-report { display: inline-flex; align-items: center; justify-content: flex-end; min-width: 44px; min-height: 44px; font-size: 13px; color: var(--pp-text-mute); }
+.gbk-report:hover { color: var(--pp-text); text-decoration: underline; text-underline-offset: 3px; }
+.gbk-more { display: flex; justify-content: center; padding-top: 14px; border-top: 1px solid var(--pp-divider); }
+
+/* ---- Writing one ---- */
+.gbk-form, .gbk-yours { margin-top: 18px; }
+.gbk-box { min-height: 92px; resize: vertical; }
+.gbk-hint { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 14px; color: var(--pp-text-dim); }
+.gbk-count { font-variant-numeric: tabular-nums; }
+.gbk-count.is-over { font-weight: 700; color: var(--pp-error); }
+.gbk-terms { margin: 16px 0 6px; padding-left: 1.1em; list-style: disc; font-size: 14px; line-height: 1.5; color: var(--pp-text-dim); }
+.gbk-terms li + li { margin-top: 5px; }
+.gbk-agree { min-height: 44px; font-size: 15px; color: var(--pp-text); }
+.gbk-agree span { min-width: 0; overflow-wrap: anywhere; }
+.gbk-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; margin-top: 14px; }
+.gbk-actions .pp-cta, .gbk-more .pp-cta { min-height: 44px; }
+.gbk-until { font-size: 14px; color: var(--pp-text-dim); }
+.gbk-form.htmx-request { opacity: 0.6; }
+
+.gbk-reasons { margin: 0 0 16px; padding: 0; border: 0; }
+.gbk-reason { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 15px; color: var(--pp-text); cursor: pointer; }
+.gbk-reason input { width: 18px; height: 18px; accent-color: var(--pp-primary); }

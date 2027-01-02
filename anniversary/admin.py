@@ -29,6 +29,8 @@ from django.utils import dateformat, timezone
 from django.utils.html import format_html
 from django.views.decorators.http import require_POST
 
+from guestbook.rules import Unsure, settled_question
+
 from .campaign import EASTERN, PREVIEW, Campaign, eastern
 from .models import (CHAPTERS, DEFAULT_INTRO, DEFAULT_TITLE, FINAL_CHAPTER, OPENING, PLATINUM, POSITION_COUNT,
                      AnniversaryEntry, hold_campaign)
@@ -73,6 +75,15 @@ class EntryForm(forms.ModelForm):
         cleaned = super().clean()
         if self.instance.pk and _is_stale(self.instance.pk, self.cleaned_data.get('seen')):
             raise ValidationError(STALE)
+        if self.instance.pk and 'prompt' in cleaned and cleaned['prompt'] != self.instance.prompt:
+            try:
+                settled = settled_question(self.instance.position)
+            except Unsure:
+                self.add_error('prompt', 'The guestbook could not say whether this question has been answered, so it cannot be changed right now. '
+                                         'Put the old words back to save everything else, or try again in a minute.')
+            else:
+                if settled not in (None, cleaned['prompt']):
+                    self.add_error('prompt', f'This question has been answered in the guestbook, so it stays as it was: {settled}')
         return cleaned
 
 

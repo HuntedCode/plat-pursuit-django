@@ -1,0 +1,32 @@
+{% comment %} The guestbook itself: the question, the member's own part, then the approved signatures. Rendered in page.html, and alone
+for htmx. `data-guestbook-focus` is where the keyboard goes after a press; a first load has none, so it moves nothing. {% endcomment %}
+<h2 class="gbk-title">Guestbook</h2>
+<p class="gbk-question">{{ book.entry.prompt }}</p>
+{% if notice %}<p class="gbk-notice" role="alert" tabindex="-1" data-guestbook-focus>{{ notice }}</p>{% endif %}
+
+{% if preview %}
+    {% include 'guestbook/_preview.html' %}
+{% elif not user.is_authenticated %}
+    {% if book.is_open %}
+    <p class="gbk-say"><a href="{% url 'account_login' %}?next={{ book.entry.get_absolute_url|urlencode }}">Sign in</a> to add your answer. Open through {{ book.last_day }}, Eastern time.</p>
+    {% endif %}
+{% elif standing.is_live %}
+    {% include 'guestbook/_yours.html' %}
+{% elif book.is_open and standing.may_sign %}
+    {% if standing.signature %}
+    <p class="gbk-say">{% if standing.signature.status == 'declined' %}Your last answer was not approved, and has been erased.{% else %}You withdrew your last answer.{% endif %} You can write one more.</p>
+    {% endif %}
+    {% if why_not %}
+    <p class="gbk-say">{{ why_not.1 }}{% if why_not.0 == 'unlinked' %} <a href="{% url 'link_psn' %}">Link PSN account</a>.{% endif %} Open through {{ book.last_day }}, Eastern time.</p>
+    {% else %}
+    {% include 'guestbook/_form.html' %}
+    {% endif %}
+{% elif standing.signature %}
+    <p class="gbk-say">{% if standing.signature.status == 'declined' %}Your answer was not approved, and has been erased.{% elif standing.signature.status == 'removed' %}Your answer was taken down, and has been erased.{% else %}You withdrew your answer.{% endif %}</p>
+{% endif %}
+
+{% if rows %}
+<ul class="gbk-rows" role="list" aria-label="Signatures">{% include 'guestbook/_rows.html' %}</ul>
+{% endif %}
+{% if not book.is_open and not preview %}<p class="gbk-say">{% if book.has_closed %}Signing has closed.{% else %}Signing is not open right now.{% endif %}</p>{% endif %}
+{% if user.is_authenticated and standing.signature %}<p class="gbk-say"><a href="{% url 'guestbook_mine' %}">All your signatures</a></p>{% endif %}
