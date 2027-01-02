@@ -234,7 +234,7 @@ def _track_profile_premium_transition(sender, instance, **kwargs):
 
 
 @receiver(post_save, sender=Profile, dispatch_uid="propagate_country_to_standings")
-def _propagate_country_to_standings(sender, instance, created, **kwargs):
+def _propagate_country_to_standings(sender, instance, created, update_fields=None, **kwargs):
     """Keep the denormalized `country_code` on the standing stores in step with the profile.
 
     The recompute seams (badge_xp.recompute_standing, contract_service.recompute_career_standing) already
@@ -250,17 +250,23 @@ def _propagate_country_to_standings(sender, instance, created, **kwargs):
     EVERY store carrying a denormalized `country_code` has to be in this list. One left out does not error
     -- it just keeps ranking that hunter in the country they left, on one board out of several, which is
     the kind of thing only a reader who moved would ever notice.
+
+    Only what this save WROTE is passed on. Sync jobs save a few fields from a copy they read before waiting for PSN, and the link in
+    that copy may be older than the member's own change since. The column would keep the newer link while every board took the old one.
     """
     if created:
         return
 
+    def written(field):
+        return update_fields is None or field in update_fields
+
     changed = {}
     old_country = getattr(instance, '_old_country_code', None)
-    if old_country is not None and (old_country or '') != (instance.country_code or ''):
+    if written('country_code') and old_country is not None and (old_country or '') != (instance.country_code or ''):
         changed['country_code'] = instance.country_code or ''
 
     old_linked = getattr(instance, '_old_is_linked', None)
-    if old_linked is not None and bool(old_linked) != bool(instance.is_linked):
+    if written('is_linked') and old_linked is not None and bool(old_linked) != bool(instance.is_linked):
         changed['is_linked'] = bool(instance.is_linked)
 
     if not changed:
