@@ -88,6 +88,15 @@ def test_the_page_that_asks_first_passes_on_what_was_read(owner):
     assert 'Left alone: 1.' in _press(owner, 'decline', {'_selected_action': [signature.pk]}), 'and nothing at all without it'
 
 
+def test_the_page_that_asks_first_leaves_out_one_that_changed_and_still_waits(owner):
+    make_guestbook()
+    signature, changed = _signed(approved=False), _signed(member('Placeholder-Two'), text='Agreed to again.', approved=False)
+    sent = on_the_list(owner.get(QUEUE), signature, changed)
+    Signature.objects.filter(pk=changed.pk).update(consented_at=ALL_OUT + WEEK)
+    asked = owner.post(QUEUE, {'action': 'decline', **sent}).content.decode()
+    assert signature.text in asked and 'Agreed to again.' not in asked and 'Not on this page: 1.' in asked
+
+
 def test_a_report_that_came_in_since_stays_open(owner):
     make_guestbook()
     signature = _signed()
