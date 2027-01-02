@@ -6,11 +6,11 @@ import pytest
 
 from anniversary.models import OPENING, AnniversaryEntry
 from guestbook import services
-from guestbook.models import Signature
+from guestbook.models import IdentityVersion, Signature
 from tests.anniversary_campaign import release
 from tests.engine.test_anniversary_browser import HUB, ORIGIN, _choose, _heading, _settled, outside_the_loop
 from tests.engine.test_anniversary_browser import campaign, open_page, pytestmark, site  # noqa: F401 -- fixtures, and the browser skip
-from tests.guestbook_helpers import address, member, question, set_switches
+from tests.guestbook_helpers import address, approve, member, question, set_switches
 
 #: A long question, and an answer as long as one may be, in words and without a break.
 LONG_QUESTION = ('Placeholder question words that go on and on ' * 3)[:117] + '?'
@@ -56,8 +56,9 @@ def book(campaign, posting):
 def _approved(text, name='Placeholder-Two', n=3):
     with outside_the_loop():
         who = member(name)
+        IdentityVersion.objects.create(profile=who)
         Signature.objects.create(user=who.user, profile=who, position=n, attempt=1, text=text, shown_as=name, status='approved', consent_version=1,
-                                 question=AnniversaryEntry.objects.get(position=n).prompt, consented_at=release(7))
+                                 psn_account=who.account_id, identity_version=0, question=AnniversaryEntry.objects.get(position=n).prompt, consented_at=release(7))
 
 
 def _reach(page):
@@ -263,7 +264,7 @@ def test_every_kind_of_page_has_room_for_it(book, open_page, n):
 def test_hidden_signatures_can_be_shown_again(book, open_page):
     with outside_the_loop():
         made = services.agree(book.user, services.preview(book.user, services.rules.find(3), 'Mine.'))
-        services.approve(made.pk)
+        approve(made.pk)
         book.refresh_from_db()
         book.display_psn_username = 'Placeholder-New'
         book.save(update_fields=['display_psn_username'])

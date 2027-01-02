@@ -309,7 +309,8 @@ class SettingsView(LoginRequiredMixin, View):
         - Game lists are DELETED outright (names, descriptions and notes are prose, and the
           profile survives to be re-linked, so leaving them hands a stranger who later
           verifies that PSN handle the previous owner's private lists).
-        - Guestbook signatures are ERASED, as the account's row goes (`guestbook/signals.py`).
+        - Guestbook signatures are ERASED, as the account's row goes, by the database itself
+          (`guestbook/migrations/0003_erase_with_account.py`).
         - The user row and everything personal cascade away (allauth emails, tenure periods).
 
         Guards: cancel-first membership check re-verified server-side (the template hides the

@@ -2,15 +2,25 @@
 
 TAKING TURNS. Signing and agreeing again hold the member's PSN profile row, which is also what a sync, an unlink and an
 account deletion write to. So a second press waits for the first, and an identity that changes at the same moment is either
-seen before the signature is written or finds it already there and hides it (`signals.py`). The campaign's own lock is never
+seen before the signature is written or counted after it, which hides it (`models.IdentityVersion`). The campaign's own lock is never
 taken: a busy guestbook must not make the founder wait to change an entry.
 
-CLOSED MEANS ERASED. Declining, taking down and withdrawing all wipe the answer and the PSN ID in the same write. What stays
-is the entry, the outcome, the times and the account, which is what "one more try" has to count.
+AN AGREEMENT IS GOOD ONCE, FOR WHAT WAS ON THE SCREEN. The sealed preview names the try, the identity and its version, and only the newest
+preview of an entry counts. So an old press arriving late can never undo a withdrawal, use up the second try, or sign for
+somebody whose name, link or privacy changed meanwhile, even if it changed back.
+
+A DECISION IS ABOUT WHAT THE FOUNDER READ. Each one names the version it was made on, and does nothing to any other.
+
+CLOSED MEANS ERASED. Declining, taking down and withdrawing all wipe the answer, the PSN ID, the PSN account number and the link to the profile
+in the same write, and what reporters wrote about it. What stays is the entry, the outcome, the times and the account,
+which is what "one more try" has to count.
 """
 from dataclasses import dataclass
+from uuid import uuid4
 
+from django.contrib.auth import get_user_model
 from django.core import signing
+from django.core.cache import cache
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
@@ -19,14 +29,16 @@ from trophies.models import Profile
 from users.services import restriction_service
 
 from . import rules
-from .models import ATTEMPTS, Signature, SignatureReport
-from .text import TextRefused, clean  # noqa: F401 -- raised through `preview`, and caught by the view
+from .models import ATTEMPTS, IdentityVersion, Signature, SignatureReport
+from .text import TextRefused, clean
 
 #: Raise this when the wording in `_preview.html` changes what somebody is agreeing to.
-CONSENT_VERSION = 1
+CONSENT_VERSION = 2
 
 _SALT = 'guestbook.preview'
 _PREVIEW_LASTS = 6 * 60 * 60
+#: Which preview of an entry is a member's newest. Lost early, they are asked to look again; never the other way round.
+_NEWEST = 'guestbook:preview:{}:{}'
 
 
 class Refused(Exception):
@@ -44,8 +56,11 @@ class Preview:
     text: str
     shown_as: str
     question: str
-    token: str
-    again: int | None = None      # the signature being shown again, when that is what this is
+    attempt: int
+    identity: list[int]           # the PSN profile, and its version
+    again: int | None             # the signature being shown again, when that is what this is
+    serial: str                   # no two previews share one
+    token: str = ''
 
 
 # ── Who may sign ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -60,7 +75,7 @@ def why_not(profile):
         return 'unlinked', 'Link your PSN account to sign.'
     if not profile.psn_history_public:
         return 'private', 'Your PSN trophy history is private, so your PSN ID is not shown here. Make it public, sync, then sign.'
-    if not public_name(profile):
+    if not (public_name(profile) and profile.account_id):
         return 'unsynced', 'Your PSN profile has not finished syncing. Try again when it has.'
     if restriction_service.is_restricted_from(profile, 'all_ugc'):
         return 'restricted', 'Your account is currently restricted from posting.'
@@ -72,22 +87,34 @@ def _check(profile):
         raise Refused(reason[1])
 
 
+def _identity(profile):
+    return [profile.pk, IdentityVersion.of(profile)]
+
+
 # ── Where a member stands ─────────────────────────────────────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
 class Standing:
     """A member's own signature on one entry, and what they can do about it."""
     signature: Signature | None      # the live one, or the last one that closed
-    hidden: str                      # '', 'name' (agree again) or 'question' (withdraw and answer the new one)
+    hidden: str                      # `why_hidden`
     may_sign: bool                   # as far as their own history goes; the guestbook may still be closed
 
     @property
     def is_live(self):
         return bool(self.signature and self.signature.is_live)
 
+    @property
+    def may_agree_again(self):
+        return self.hidden in AGREE_AGAIN
+
+
+#: The reasons that agreeing again puts right.
+AGREE_AGAIN = ('name', 'held')
+
 
 def _tries(user, position):
-    return list(Signature.objects.filter(user=user, position=position).order_by('attempt'))
+    return list(Signature.objects.filter(user=user, position=position).with_theirs().order_by('attempt'))
 
 
 def _may_sign(tries):
@@ -95,25 +122,45 @@ def _may_sign(tries):
     return (len(tries) < ATTEMPTS and not any(s.is_live or s.status == Signature.Status.REMOVED for s in tries))
 
 
-def why_hidden(signature, question):
-    """Why a live signature would not show, other than waiting for review or a switch."""
+def why_hidden(signature, question, profile):
+    """Why a live signature (from `with_theirs`) would not show, other than waiting for review or a switch. `profile` is what its
+    writer has linked now.
+
+    | Answer     | Meaning                                             | What they can do                           |
+    |------------|-----------------------------------------------------|--------------------------------------------|
+    | `question` | The question is another one now                     | Withdraw, and answer that                  |
+    | `account`  | Their PSN account is not the one it was signed with | Link that one again, or withdraw           |
+    | `held`     | The site recovered from a fault (`recover_guestbook`) | Agree again                              |
+    | `name`     | The PSN ID, link or privacy changed                 | Agree again, once linked and public        |
+    """
     if signature.question != question:
         return 'question'
-    return '' if Signature.objects.filter(pk=signature.pk).under_their_name().exists() else 'name'
+    if signature.is_theirs:
+        return ''
+    if profile and profile.account_id != signature.psn_account:
+        return 'account'
+    return 'held' if signature.identity_version is None else 'name'
 
 
-def standing(user, entry):
+def standing(user, entry, profile):
     tries = _tries(user, entry.position)
     latest = next((s for s in tries if s.is_live), tries[-1] if tries else None)
     return Standing(signature=latest, may_sign=_may_sign(tries),
-                    hidden=why_hidden(latest, entry.prompt) if latest and latest.is_live else '')
+                    hidden=why_hidden(latest, entry.prompt, profile) if latest and latest.is_live else '')
 
 
 # ── Preview, then agree ───────────────────────────────────────────────────────────────────────────────────────
 
-def _seal(user, position, text, name, question, again):
-    return Preview(position=position, text=text, shown_as=name, question=question, again=again,
-                   token=signing.dumps([user.pk, position, text, name, question, again, CONSENT_VERSION], salt=_SALT))
+def _newest(user, position):
+    return _NEWEST.format(user.pk, position)
+
+
+def _seal(user, profile, book, text, attempt, again=None):
+    """The preview, and from here on the only one of this entry that can be agreed to."""
+    serial = uuid4().hex
+    sealed = [user.pk, book.position, text, public_name(profile), book.entry.prompt, attempt, _identity(profile), again, serial]
+    cache.set(_newest(user, book.position), serial, _PREVIEW_LASTS)
+    return Preview(*sealed[1:], token=signing.dumps([*sealed, CONSENT_VERSION], salt=_SALT))
 
 
 def preview(user, book, raw):
@@ -122,30 +169,35 @@ def preview(user, book, raw):
     _check(profile)
     if not book.is_open:
         raise Refused('Signing is closed.')
-    if not _may_sign(_tries(user, book.position)):
+    tries = _tries(user, book.position)
+    if not _may_sign(tries):
         raise Refused('You have already signed this one.')
-    return _seal(user, book.position, clean(raw), public_name(profile), book.entry.prompt, None)
+    return _seal(user, profile, book, clean(raw), len(tries) + 1)
 
 
 def preview_again(user, book):
     """The same answer under the PSN ID the member has now. Needs no open guestbook: no new words come with it."""
     profile = Profile.objects.filter(user=user).first()
     _check(profile)
-    now = standing(user, book.entry)
-    if now.hidden != 'name':
+    now = standing(user, book.entry, profile)
+    if not now.may_agree_again:
         raise Refused('There is nothing to show again.')
-    return _seal(user, book.position, now.signature.text, public_name(profile), now.signature.question, now.signature.pk)
+    return _seal(user, profile, book, now.signature.text, now.signature.attempt, now.signature.pk)
 
 
 def reopen(user, position, token):
     """The preview behind `token`, or None: another member's, another entry's, altered, old, or the wording has moved on."""
     try:
-        owner, where, text, name, question, again, version = signing.loads(token or '', salt=_SALT, max_age=_PREVIEW_LASTS)
+        owner, *seen, version = signing.loads(token or '', salt=_SALT, max_age=_PREVIEW_LASTS)
+        seen = Preview(*seen, token=token)
     except (signing.BadSignature, ValueError, TypeError):
         return None
-    if (owner, where, version) != (user.pk, position, CONSENT_VERSION):
-        return None
-    return Preview(position=position, text=text, shown_as=name, question=question, token=token, again=again)
+    return seen if (owner, seen.position, version) == (user.pk, position, CONSENT_VERSION) else None
+
+
+def put_back(user, position):
+    """The member went back to change the words, so the preview they left is not to be signed."""
+    cache.delete(_newest(user, position))
 
 
 @transaction.atomic
@@ -157,51 +209,76 @@ def agree(user, seen):
     book = rules.find(seen.position)
     if book is None:
         raise Refused('This is not available right now.')
-    if (seen.shown_as, seen.question) != (public_name(profile), book.entry.prompt):
-        raise LookAgain
     if seen.again:
-        return _show_again(user, profile, book, seen)
+        signature = _show_again(user, profile, book, seen)
+    else:
+        signature = _sign(user, profile, book, seen)
+    cache.delete(_newest(user, seen.position))
+    return signature
+
+
+def _sign(user, profile, book, seen):
     if not book.is_open:
         raise Refused('Signing is closed.')
-    clean(seen.text)      # the word list may have changed since
     tries = _tries(user, book.position)
     if not _may_sign(tries):
         raise Refused('You have already signed this one.')
-    return _write(user, profile, book.position, seen, attempt=len(tries) + 1)
+    if seen.attempt != len(tries) + 1:
+        raise Refused('That preview was for an answer that is closed now. You can write a new one.')
+    _must_be_newest(user, seen)
+    _must_be_as_shown(profile, book, seen)
+    clean(seen.text)      # the word list may have changed since
+    return Signature.objects.create(user=user, profile=profile, position=seen.position, attempt=seen.attempt, text=seen.text,
+                                    shown_as=seen.shown_as, question=seen.question, **_agreed(profile, seen))
 
 
-def _write(user, profile, position, preview, attempt, **fields):
-    return Signature.objects.create(
-        user=user, profile=profile, position=position, attempt=attempt, text=preview.text, shown_as=preview.shown_as,
-        question=preview.question, consent_version=CONSENT_VERSION, consented_at=timezone.now(), **fields)
+def _must_be_newest(user, seen):
+    if cache.get(_newest(user, seen.position)) != seen.serial:
+        raise TextRefused('That preview is out of date. Preview your answer again to sign it.')
 
 
-def _show_again(user, profile, book, preview):
-    """Same PSN ID and profile: carry on as it was. A different one has never been screened, so it is a new row waiting for
-    review, and a page the founder opened earlier cannot approve it unseen."""
-    old = Signature.objects.select_for_update().live().filter(pk=preview.again, user=user, position=book.position).first()
-    if old is None or old.text != preview.text or old.question != preview.question:
+def _must_be_as_shown(profile, book, seen):
+    if (seen.identity, seen.shown_as, seen.question) != (_identity(profile), public_name(profile), book.entry.prompt):
         raise LookAgain
-    if (old.shown_as, old.profile_id) == (preview.shown_as, profile.pk):
-        old.lapsed_at, old.consented_at, old.consent_version = None, timezone.now(), CONSENT_VERSION
-        old.save(update_fields=['lapsed_at', 'consented_at', 'consent_version'])
-        return old
-    reports = list(old.reports.all())
-    old.delete()
-    new = _write(user, profile, old.position, preview, old.attempt, created_at=old.created_at)
-    for report in reports:      # what was said about the words still stands
-        report.signature = new
-    SignatureReport.objects.bulk_create(reports)
-    return new
+
+
+def _agreed(profile, seen):
+    """The fields that record an agreement made now."""
+    IdentityVersion.objects.get_or_create(profile=profile)      # so that there is always a count to compare with
+    return {'psn_account': profile.account_id, 'identity_version': seen.identity[1], 'consent_version': CONSENT_VERSION,
+            'consented_at': timezone.now()}
+
+
+def _show_again(user, profile, book, seen):
+    """Same PSN ID and profile: carry on as it was. Otherwise it waits for review: the founder has never read it under the new name.
+    So does one that was held, which may come from a backup older than the founder's last word on it. A page the founder opened earlier shows
+    another version, so it can approve neither."""
+    signature = Signature.objects.select_for_update().live().filter(pk=seen.again, user=user, position=book.position).first()
+    now = signature and standing(user, book.entry, profile)
+    if not now or not now.may_agree_again:      # withdrawn, decided, shown already, or another PSN account
+        raise Refused('There is nothing to show again.')
+    if cache.get(_newest(user, seen.position)) != seen.serial:
+        raise LookAgain
+    _must_be_as_shown(profile, book, seen)
+    if now.hidden == 'held' or (signature.shown_as, signature.profile_id) != (seen.shown_as, profile.pk):
+        signature.status, signature.decided_at = Signature.Status.PENDING, None
+    signature.shown_as, signature.profile = seen.shown_as, profile
+    for name, value in _agreed(profile, seen).items():
+        setattr(signature, name, value)
+    signature.save()
+    return signature
 
 
 # ── Closing one ───────────────────────────────────────────────────────────────────────────────────────────────
 
 def _close(signature, status):
     now = timezone.now()
-    signature.status, signature.decided_at, signature.text, signature.shown_as, signature.lapsed_at = status, now, '', '', None
-    signature.save(update_fields=['status', 'decided_at', 'text', 'shown_as', 'lapsed_at'])
+    signature.status, signature.decided_at = status, now
+    signature.text = signature.shown_as = signature.psn_account = ''
+    signature.profile = signature.identity_version = None
+    signature.save(update_fields=['status', 'decided_at', 'text', 'shown_as', 'psn_account', 'profile', 'identity_version'])
     signature.reports.filter(handled_at=None).update(handled_at=now)
+    signature.reports.update(reporter=None, details='')      # what they wrote may quote the answer
 
 
 def _held(pk, *statuses, **owner):
@@ -217,14 +294,20 @@ def withdraw(user, pk):
     return bool(signature)
 
 
-# ── The founder's decisions. Each says whether it did anything, so a second press or an old page does no harm. ─────
+# ── The founder's decisions. `version` is the `Signature.version` of what they read. Each says whether it did anything, so a
+# second press or an old page does no harm. ─────
+
+def _as_read(pk, version, *statuses):
+    signature = _held(pk, *statuses)
+    return signature if signature and signature.version == version else None
+
 
 @transaction.atomic
-def approve(pk):
+def approve(pk, version):
     """Only what is still waiting, under a name still agreed to, answering a question still asked."""
-    signature = _held(pk, Signature.Status.PENDING)
+    signature = _as_read(pk, version, Signature.Status.PENDING)
     entry = signature and AnniversaryEntry.objects.filter(position=signature.position).first()
-    if not entry or why_hidden(signature, entry.prompt):
+    if not entry or not Signature.objects.filter(pk=pk).answering(entry).under_their_name().exists():
         return False
     signature.status, signature.decided_at = Signature.Status.APPROVED, timezone.now()
     signature.save(update_fields=['status', 'decided_at'])
@@ -232,23 +315,27 @@ def approve(pk):
 
 
 @transaction.atomic
-def decline(pk):
-    signature = _held(pk, Signature.Status.PENDING)
+def decline(pk, version):
+    signature = _as_read(pk, version, Signature.Status.PENDING)
     if signature:
         _close(signature, Signature.Status.DECLINED)
     return bool(signature)
 
 
 @transaction.atomic
-def take_down(pk):
-    signature = _held(pk, Signature.Status.APPROVED)
+def take_down(pk, version):
+    signature = _as_read(pk, version, Signature.Status.APPROVED)
     if signature:
         _close(signature, Signature.Status.REMOVED)
     return bool(signature)
 
 
-def dismiss_reports(pk):
-    return bool(SignatureReport.objects.filter(signature_id=pk, handled_at=None).update(handled_at=timezone.now()))
+@transaction.atomic
+def dismiss_reports(pk, version, last_read):
+    """Those up to `last_read`, the newest one the founder saw. One that came in since stays open: a report takes its number
+    while it holds the signature, so they are numbered in the order they arrive."""
+    signature = _as_read(pk, version, *Signature.LIVE)
+    return bool(signature and signature.reports.filter(handled_at=None, pk__lte=last_read).update(handled_at=timezone.now(), details=''))
 
 
 # ── Reports ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -267,7 +354,10 @@ def report(user, signature, reason, details):
         raise Refused('Your account is currently restricted from sending reports.')
     try:
         with transaction.atomic():
-            # Held, so that a take-down at the same moment either deals with this report or is seen here.
+            # Both held, the account first, as a deletion of it does (it then erases the member's own signatures). A take-down or
+            # a deletion at the same moment either deals with this report or is seen here.
+            if not get_user_model().objects.select_for_update(no_key=True).filter(pk=user.pk).values_list('pk').first():
+                raise Refused('That account has been deleted.')
             if _held(signature.pk, Signature.Status.APPROVED) is None:
                 raise Refused('That answer is not public any more.')
             SignatureReport.objects.create(signature=signature, reporter=user, reason=reason, details=details)

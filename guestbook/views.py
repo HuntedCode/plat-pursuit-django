@@ -72,6 +72,7 @@ class GuestbookView(_Page):
                 return self._show(book, preview=services.preview_again(request.user, book))
             seen = services.reopen(request.user, position, request.POST.get('token'))
             if step == 'edit':
+                services.put_back(request.user, position)
                 return self._show(book, typed=seen.text if seen else '', editing=True)
             if step == 'agree':
                 return self._agree(book, seen)
@@ -116,7 +117,7 @@ class GuestbookView(_Page):
         profile = Profile.objects.filter(user=user).first() if user.is_authenticated else None
         context = {'book': book, 'limit': TEXT_MAX, 'older_than': older_than, **self._rows(book, older_than), **extra}
         if user.is_authenticated:
-            context |= {'standing': services.standing(user, book.entry), 'why_not': services.why_not(profile)}
+            context |= {'standing': services.standing(user, book.entry, profile), 'why_not': services.why_not(profile)}
         template = 'guestbook/_guestbook.html' if self.request.htmx else 'guestbook/page.html'
         return render(self.request, template, context)
 
@@ -136,14 +137,14 @@ class MySignaturesView(_Mine):
 
     def get(self, request):
         questions = dict(AnniversaryEntry.objects.values_list('position', 'prompt'))
-        return render(request, 'guestbook/mine.html', {
-            'rows': [self._row(signature, questions.get(signature.position)) for signature in _newest_of_each(request.user)]})
+        books = rules.every()
+        profile = Profile.objects.filter(user=request.user).first()
 
-    @staticmethod
-    def _row(signature, question):
-        hidden = services.why_hidden(signature, question) if signature.is_live else ''
-        book = rules.find(signature.position) if hidden == 'name' else None
-        return {'signature': signature, 'hidden': hidden, 'address': book.address if book else ''}
+        def row(signature):
+            hidden = services.why_hidden(signature, questions.get(signature.position), profile) if signature.is_live else ''
+            book = books.get(signature.position) if hidden in services.AGREE_AGAIN else None
+            return {'signature': signature, 'hidden': hidden, 'address': book.address if book else ''}
+        return render(request, 'guestbook/mine.html', {'rows': [row(signature) for signature in _newest_of_each(request.user)]})
 
 
 class WithdrawView(_Mine):
@@ -196,7 +197,7 @@ class ReportView(_Page):
         except services.Refused as refused:
             return self._page(request, book, signature, error=str(refused))
         return self._page(request, book, signature, sent='Thank you. We will look at it.' if is_new
-                          else 'You have already reported this one. We will look at it.')
+                          else 'You have already reported this one. If there is more to say, write to support@platpursuit.com.')
 
 
 def _never_used():
@@ -205,4 +206,4 @@ def _never_used():
 
 
 def _newest_of_each(user):
-    return list(Signature.objects.filter(user=user).order_by('position', '-attempt').distinct('position'))
+    return list(Signature.objects.filter(user=user).with_theirs().order_by('position', '-attempt').distinct('position'))

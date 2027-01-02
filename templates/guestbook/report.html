@@ -27,7 +27,7 @@
                 <div class="pp-field">
                     <label class="pp-field__label" for="report-details">Anything else? (optional)</label>
                     <textarea class="pp-input gbk-box" id="report-details" name="details" rows="3" dir="auto" aria-describedby="report-hint">{{ details }}</textarea>
-                    <p class="pp-field__hint" id="report-hint">Up to {{ limit }} characters. Only the site owner sees this.</p>
+                    <p class="pp-field__hint" id="report-hint">Up to {{ limit }} characters. Only the site owner sees this. It is erased once the report is dealt with.</p>
                 </div>
                 {% if error %}<div class="pp-field__errors" id="report-error" role="alert"><p class="pp-field__error">{{ error }}</p></div>{% endif %}
                 <div class="gbk-actions"><button class="pp-cta" type="submit">Send report</button></div>

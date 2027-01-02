@@ -1,6 +1,9 @@
 """Making and signing a placeholder guestbook, for the guestbook tests. Nothing here is, or may become, campaign content."""
+import re
+
 from anniversary.models import AnniversaryEntry
-from guestbook.models import GuestbookSettings
+from guestbook import services
+from guestbook.models import GuestbookSettings, Signature
 from tests.anniversary_campaign import make_campaign
 from tests.factories import ProfileFactory
 
@@ -30,7 +33,7 @@ def make_guestbook(**switches):
 
 
 def member(name='Placeholder-One', **fields):
-    return ProfileFactory(display_psn_username=name, psn_username=name.lower(), **fields)
+    return ProfileFactory(**{'display_psn_username': name, 'psn_username': name.lower(), 'account_id': f'psn-{name.removeprefix("Placeholder-")}', **fields})
 
 
 def press(client, n, step, **data):
@@ -41,3 +44,26 @@ def hand_in(client, n, text='Placeholder answer.'):
     """Preview, tick, sign: the whole way a member goes."""
     seen = press(client, n, 'preview', text=text).context['preview']
     return press(client, n, 'agree', token=seen.token, agreed='yes')
+
+
+def on_the_list(page, *signatures):
+    """What ticking `signatures` on this page of the founder's list sends: each with the version its row showed."""
+    shown = dict(re.findall(r'name="(reviewed-\d+)" value="([^"]*)"', page.content.decode()))
+    return {'_selected_action': [s.pk for s in signatures]} | {name: shown[name] for s in signatures if (name := f'reviewed-{s.pk}') in shown}
+
+
+def read_now(pk):
+    """The version somebody reading the signature at this moment sees."""
+    return Signature.objects.get(pk=pk).version
+
+
+def approve(pk):
+    return services.approve(pk, read_now(pk))
+
+
+def decline(pk):
+    return services.decline(pk, read_now(pk))
+
+
+def take_down(pk):
+    return services.take_down(pk, read_now(pk))

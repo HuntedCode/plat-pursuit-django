@@ -6,7 +6,6 @@ from unittest.mock import patch
 import pytest
 from django.core import signing
 from django.core.cache import cache
-from django.core.management import call_command
 from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.test import Client
 from django.test.utils import CaptureQueriesContext
@@ -14,12 +13,12 @@ from django.urls import reverse
 
 from anniversary.models import OPENING, PLATINUM, AnniversaryEntry
 from guestbook import rules, services
-from guestbook.models import GuestbookSettings, Signature, SignatureReport
+from guestbook.models import GuestbookSettings, IdentityVersion, Signature, SignatureReport
 from guestbook.text import TextRefused, clean
 from tests.anniversary_campaign import AFTER, EASTERN, SECOND, change, release
 from tests.engine.test_anniversary import at, chapter
 from tests.factories import UserFactory
-from tests.guestbook_helpers import address, hand_in, make_guestbook, member, press, question, set_switches
+from tests.guestbook_helpers import address, approve, decline, hand_in, make_guestbook, member, on_the_list, press, question, set_switches, take_down
 from trophies.models import BannedWord, Profile
 
 pytestmark = pytest.mark.django_db
@@ -48,7 +47,7 @@ def _signed(profile=None, n=3, text='Placeholder answer.', approved=True, now=AL
         assert hand_in(_client(profile), n, text).status_code == 302
         signature = Signature.objects.live().get(user=profile.user, position=n)
         if approved:
-            assert services.approve(signature.pk)
+            assert approve(signature.pk)
     signature.refresh_from_db()
     return signature
 
@@ -209,7 +208,7 @@ def test_signing_changes_nothing_about_the_trophies():
 
 @pytest.mark.parametrize('profile,words', [
     ({'is_linked': False}, 'Link your PSN account'), ({'psn_history_public': False}, 'trophy history is private'),
-    ({'display_psn_username': None}, 'has not finished syncing'),
+    ({'display_psn_username': None}, 'has not finished syncing'), ({'account_id': None}, 'has not finished syncing'),
 ])
 def test_only_a_linked_public_psn_id_can_sign(profile, words):
     make_guestbook()
@@ -343,7 +342,7 @@ def test_the_preview_shows_exactly_what_will_be_public_and_stores_nothing():
         assert 'archive' in body and 'anyone can read it' in body and question(3) in body
         assert not Signature.objects.exists()
         press(client, 3, 'agree', token=page.context['preview'].token, agreed='yes')
-        services.approve(Signature.objects.get().pk)
+        approve(Signature.objects.get().pk)
     assert drawn in _public()
 
 
@@ -374,7 +373,7 @@ def test_a_preview_belongs_to_one_member_one_entry_and_one_wording(monkeypatch):
         made_up = signing.dumps([1, 3, 'Hello.', 'Somebody', question(3), None, 1])
         for who, n, sent in ((other, 3, token), (client, 4, token), (client, 3, token[:-2] + 'xx'), (client, 3, made_up), (client, 3, '')):
             assert 'That preview has expired' in press(who, n, 'agree', token=sent, agreed='yes').content.decode()
-        monkeypatch.setattr(services, 'CONSENT_VERSION', 2)
+        monkeypatch.setattr(services, 'CONSENT_VERSION', services.CONSENT_VERSION + 1)
         assert 'That preview has expired' in press(client, 3, 'agree', token=token, agreed='yes').content.decode()
         monkeypatch.undo()
     with at(ALL_OUT):
@@ -470,8 +469,9 @@ def test_older_signatures_come_a_page_at_a_time(client):
     with at(ALL_OUT):
         for n in range(14):
             other = member(f'Placeholder-{n:02}')
+            IdentityVersion.objects.create(profile=other)
             Signature.objects.create(user=other.user, profile=other, position=3, attempt=1, text=f'Answer number {n:02}.', shown_as=other.display_psn_username,
-                                     question=question(3), status='approved', consent_version=1, consented_at=ALL_OUT)
+                                     psn_account=other.account_id, identity_version=0, question=question(3), status='approved', consent_version=1, consented_at=ALL_OUT)
         first = client.get(address(3))
         assert [s.text for s in first.context['rows']] == [f'Answer number {n:02}.' for n in range(13, 1, -1)]
         last = first.context['rows'][-1].pk
@@ -492,7 +492,7 @@ def _close(signature, how):
     if how == 'withdrawn':
         assert services.withdraw(signature.user, signature.pk)
     else:
-        assert {'declined': services.decline, 'removed': services.take_down}[how](signature.pk)
+        assert {'declined': decline, 'removed': take_down}[how](signature.pk)
 
 
 @pytest.mark.parametrize('how', ['declined', 'withdrawn'])
@@ -518,7 +518,7 @@ def test_one_more_try_after_a_decline_or_a_withdrawal_and_no_third(how):
 def test_no_second_try_after_a_take_down():
     make_guestbook()
     signature = _signed()
-    services.take_down(signature.pk)
+    take_down(signature.pk)
     client = _client(signature.user.profile)
     page = _public(client=client)
     assert 'Your answer was taken down' in page and 'name="text"' not in page
@@ -542,19 +542,19 @@ def test_closing_erases_the_words_and_the_name(how):
     signature = _signed(text='Erase me.', approved=how == 'removed')
     _close(signature, how)
     signature.refresh_from_db()
-    assert (signature.text, signature.shown_as, signature.status) == ('', '', how) and signature.decided_at
+    assert (signature.text, signature.shown_as, signature.psn_account, signature.profile, signature.status) == ('', '', '', None, how) and signature.decided_at
     with at(ALL_OUT):
         client = _client(signature.user.profile)
         assert 'Erase me.' not in client.get(address(3)).content.decode() + client.get(MINE).content.decode()
 
 
-@pytest.mark.parametrize('wrong', [{'status': 'declined'}, {'status': 'pending', 'text': ''}, {'attempt': 3}, {'attempt': 0}, {'position': 9}, {'attempt': 2}],
-                         ids=['closed with words', 'open without', 'third try', 'no try', 'no such entry', 'two at once'])
+@pytest.mark.parametrize('wrong', [{'status': 'declined'}, {'status': 'pending', 'text': ''}, {'psn_account': ''}, {'attempt': 3}, {'attempt': 0}, {'position': 9}, {'attempt': 2}],
+                         ids=['closed with words', 'open without', 'nobody in particular', 'third try', 'no try', 'no such entry', 'two at once'])
 def test_the_database_keeps_the_promises_too(wrong):
     make_guestbook()
     made = _signed()
     fields = {'user': made.user, 'profile': made.profile, 'position': 3 if wrong == {'attempt': 2} else 5, 'attempt': 1, 'text': 'Words.', 'shown_as': 'Name',
-              'question': 'Q?', 'consent_version': 1, 'consented_at': ALL_OUT}
+              'psn_account': 'psn-1', 'question': 'Q?', 'consent_version': 1, 'consented_at': ALL_OUT}
     with pytest.raises(IntegrityError), transaction.atomic():
         Signature.objects.create(**(fields | wrong))
 
@@ -657,7 +657,7 @@ def test_an_answer_never_appears_under_another_question():
         assert 'nothing to show again' in press(client, 3, 'again').content.decode()
         client.post(_withdraw_url(signature))
         hand_in(client, 3, 'The new answer.')
-        services.approve(Signature.objects.live().get().pk)
+        approve(Signature.objects.live().get().pk)
     assert 'The new answer.' in _public()
     change(3, prompt=question(3))
     assert 'The new answer.' not in _public() and 'The old answer.' not in _public()
@@ -667,7 +667,7 @@ def test_a_waiting_answer_to_an_old_question_cannot_be_approved():
     make_guestbook()
     signature = _signed(approved=False)
     change(3, prompt='A different question?')
-    assert services.approve(signature.pk) is False
+    assert approve(signature.pk) is False
     signature.refresh_from_db()
     assert signature.status == 'pending'
 
@@ -733,11 +733,11 @@ def test_a_new_name_is_never_put_on_an_old_signature():
         assert seen.shown_as == 'Placeholder-New'
         press(client, 3, 'agree', token=seen.token, agreed='yes')
     new = Signature.objects.get()
-    assert (new.shown_as, new.status, new.text, new.attempt) == ('Placeholder-New', 'pending', 'Who said this?', 1)
-    assert new.pk != signature.pk and services.approve(signature.pk) is False, 'a page opened before the change could approve it unseen'
-    assert new.reports.get().details == 'Look at this.'
+    assert (new.pk, new.shown_as, new.status, new.text, new.attempt) == (signature.pk, 'Placeholder-New', 'pending', 'Who said this?', 1)
+    assert services.approve(signature.pk, signature.version) is False, 'a page opened before the change could approve it unseen'
+    assert new.reports.get().details == 'Look at this.' and not new.decided_at
     assert 'Who said this?' not in _public()
-    services.approve(new.pk)
+    approve(new.pk)
     assert 'Who said this?' in _public() and 'Placeholder-New' in _public()
 
 
@@ -746,19 +746,21 @@ def test_a_change_while_waiting_stops_the_approval():
     signature = _signed(approved=False)
     _private(signature.profile)
     _private(signature.profile, False)
-    assert services.approve(signature.pk) is False
+    assert approve(signature.pk) is False
 
 
-def test_a_change_nobody_was_told_about_hides_it_all_the_same():
-    """`QuerySet.update()` sends no signal, so only the check on reading stands here."""
+def test_reading_checks_every_part_of_who_it_is_by_itself():
+    """With the count put back after each change, so that only the comparison with the profile stands."""
     make_guestbook()
     signature = _signed(text='Checked on reading.')
-    for fields in ({'display_psn_username': 'Other'}, {'psn_history_public': False}, {'is_linked': False}, {'user': None}):
+    for fields in ({'display_psn_username': 'Other'}, {'psn_history_public': False}, {'is_linked': False}, {'user': None}, {'account_id': 'psn-Other'}):
         before = Profile.objects.filter(pk=signature.profile_id).values(*fields).get()
         Profile.objects.filter(pk=signature.profile_id).update(**fields)
+        IdentityVersion.objects.update(number=signature.identity_version)
         assert 'Checked on reading.' not in _public(), fields
         Profile.objects.filter(pk=signature.profile_id).update(**before)
-    assert 'Checked on reading.' in _public()
+        IdentityVersion.objects.update(number=signature.identity_version)
+        assert 'Checked on reading.' in _public()
 
 
 def test_whoever_links_the_psn_id_next_gets_neither_the_words_nor_the_blame():
@@ -773,47 +775,6 @@ def test_whoever_links_the_psn_id_next_gets_neither_the_words_nor_the_blame():
         assert client.get(_withdraw_url(signature)).status_code == 404
         assert 'From before.' not in client.get(MINE).content.decode()
         assert hand_in(client, 3, 'From after.').status_code == 302
-
-
-def test_an_ordinary_profile_save_costs_nothing_and_a_sync_costs_one_update():
-    make_guestbook()
-    profile = _signed().profile
-    profile.refresh_from_db()
-    with CaptureQueriesContext(connection) as queries:
-        profile.save(update_fields=['total_trophies'])
-        profile.set_history_public_flag(True)      # after nearly every PSN call
-    assert not [q for q in queries if 'guestbook' in q['sql']]
-    with CaptureQueriesContext(connection) as queries:
-        _rename(profile, 'Placeholder-One')      # a sync that changed nothing
-    assert len([q for q in queries if 'guestbook' in q['sql']]) == 1
-    assert Signature.objects.get().lapsed_at is None
-
-
-@pytest.mark.parametrize('save', [
-    lambda p: p.set_history_public_flag(True), lambda p: p.save(update_fields=['psn_history_public', 'last_synced', 'psn_username']),
-    lambda p: p.save(update_fields=['is_linked'])], ids=['history', 'history and more', 'link flag'])
-def test_a_sync_that_read_the_profile_before_the_member_linked_hides_nothing(save):
-    """A first sync keeps one copy of the profile for its whole walk, and the member can link and sign meanwhile."""
-    make_guestbook()
-    who = member()
-    user = who.user
-    _unlink(who)
-    old_copy = Profile.objects.get(pk=who.pk)
-    _relink(who, user)
-    old_copy.is_linked = True      # the one field a copy saving `is_linked` would be right about
-    signature = _signed(Profile.objects.get(pk=who.pk), text='Signed during the first sync.')
-    save(old_copy)
-    signature.refresh_from_db()
-    assert signature.lapsed_at is None and 'Signed during the first sync.' in _public()
-
-
-def test_a_mark_that_cannot_be_made_does_not_break_the_sync(caplog):
-    make_guestbook()
-    signature = _signed(text='Sync first.')
-    with patch('guestbook.signals.Signature.objects.live', side_effect=DatabaseError('gone')):
-        _rename(signature.profile, 'Placeholder-New')
-    assert Profile.objects.get(pk=signature.profile_id).display_psn_username == 'Placeholder-New'
-    assert 'could not be marked' in caplog.text and 'Sync first.' not in _public()
 
 
 def test_agreeing_again_works_after_signing_has_closed_and_brings_no_new_words():
@@ -880,18 +841,6 @@ def test_deleting_the_account_erases_its_signatures_and_unsigns_its_reports():
     assert SignatureReport.objects.values_list('reporter', 'details', 'reason').get() == (None, '', 'spam')
 
 
-def test_signatures_left_by_older_code_are_never_shown_and_can_be_erased(capsys):
-    """After a rollback, the older code deletes accounts without knowing about these rows."""
-    make_guestbook()
-    signature, kept = _signed(text='Left behind.'), _signed(member('Placeholder-Two'), text='Still here.')
-    with connection.cursor() as cursor:
-        cursor.execute('UPDATE trophies_profile SET user_id = NULL WHERE user_id = %s', [signature.user_id])
-    Signature.objects.filter(pk=signature.pk).update(user_id=10 ** 9)
-    assert 'Left behind.' not in _public() and 'Still here.' in _public()
-    call_command('erase_orphaned_signatures')
-    assert 'Erased 1 signature left' in capsys.readouterr().out and list(Signature.objects.all()) == [kept]
-
-
 def test_the_tables_hold_no_database_link_to_accounts_or_profiles():
     """One would take a lock on a busy table when created, and stop older code from deleting an account."""
     with connection.cursor() as cursor:
@@ -931,7 +880,7 @@ def test_reporting_still_works_after_signing_has_closed():
     with at(ALL_OUT + WEEK * 3):
         _client(member('Placeholder-Two')).post(_report_url(signature), {'reason': 'spam'})
     assert SignatureReport.objects.count() == 1
-    services.take_down(signature.pk)
+    take_down(signature.pk)
     assert signature.text not in _public(now=ALL_OUT + WEEK * 3) and SignatureReport.objects.get().handled_at
 
 
@@ -956,7 +905,7 @@ def test_presses_are_limited(settings):
 def test_a_report_that_loses_to_a_take_down_is_refused():
     make_guestbook()
     signature, who = _signed(), member('Placeholder-Two')
-    services.take_down(signature.pk)
+    take_down(signature.pk)
     with pytest.raises(services.Refused, match='not public any more'):
         services.report(who.user, signature, 'spam', '')
     assert not SignatureReport.objects.exists()
@@ -988,7 +937,9 @@ def owner():
 
 
 def _decide(client, action, *signatures, **extra):
-    return client.post(f'{QUEUE}?show=all', {'action': action, '_selected_action': [s.pk for s in signatures], **extra}, follow=True)
+    """Read the whole list, tick these, press."""
+    everything = f'{QUEUE}?show=all'
+    return client.post(everything, {'action': action, **on_the_list(client.get(everything), *signatures), **extra}, follow=True)
 
 
 def test_the_queue_opens_on_what_is_waiting(owner):
@@ -997,7 +948,8 @@ def test_the_queue_opens_on_what_is_waiting(owner):
     page = owner.get(QUEUE).content.decode()
     assert 'Waiting here.' in page and question(3) in page and 'Placeholder-One' in page and 'Done already.' not in page
     for show, text in (('public', 'Done already.'), ('all', 'Waiting here.')):
-        assert text in owner.get(QUEUE, {'show': show}).content.decode()
+        with at(ALL_OUT):
+            assert text in owner.get(QUEUE, {'show': show}).content.decode()
     _private(waiting.profile)
     assert 'Waiting here.' not in owner.get(QUEUE).content.decode()
     hidden = owner.get(QUEUE, {'show': 'hidden'}).content.decode()
@@ -1039,8 +991,8 @@ def test_an_old_page_or_a_second_press_changes_nothing_and_says_so(owner, action
     """The list the founder usually decides from no longer has the signature on it, so the admin never passes it on."""
     make_guestbook()
     gone, waiting = _signed(approved=False), _signed(member('Placeholder-Two'), approved=False)
+    both = {'action': action, 'confirmed': 'yes', **on_the_list(owner.get(QUEUE + show), gone, waiting)}
     services.withdraw(gone.user, gone.pk)
-    both = {'action': action, '_selected_action': [gone.pk, waiting.pk], 'confirmed': 'yes'}
     assert f'Left alone: {1 if action in ("approve", "decline") else 2}.' in owner.post(QUEUE + show, both, follow=True).content.decode()
     gone.refresh_from_db()
     assert gone.status == 'withdrawn'

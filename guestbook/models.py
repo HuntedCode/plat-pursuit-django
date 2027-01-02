@@ -1,18 +1,24 @@
 """The anniversary guestbook: one short answer per member per released entry, screened by the founder before it is public.
 
-WHAT WAS AGREED TO NEVER CHANGES IN PLACE. A row holds the exact text, PSN ID and question the member saw in the preview.
-There is no editing, and a new PSN ID makes a new row (`services.agree`), so approving a row by its id can only ever
-approve what the founder was looking at.
+THE WORDS NEVER CHANGE. A row holds the exact text, PSN ID and question the member saw in the preview, and there is no editing. Only
+agreeing again under a new PSN ID changes the name on it, which sends it back to review and gives it another `version`, so a
+decision can only ever be about what the founder was looking at.
 
-NO DATABASE LINK TO ACCOUNTS OR PROFILES. The links below are Django's alone (`db_constraint=False`), for two reasons:
-creating the table takes no lock on two of the busiest tables on the site, and if this code is ever rolled back, older code
-that has not heard of these rows can still delete an account. `signals.py` does the erasing instead.
+WHO SAID IT IS DECIDED BY PSN'S OWN ACCOUNT NUMBER, which a member cannot change, and not by the name or our profile row: a
+name can be given up and taken by somebody else. If the number differs the signature is hidden, whatever else matches.
+
+THE DATABASE KEEPS WATCH, NOT THIS CODE. Two triggers (migrations 0002 and 0003) count every change to who a profile is, and
+erase with the account. So the count is saved with the change or neither is, and older code after a rollback, a bulk update
+and a hand-written query are all seen. `watch.py` checks that they are there.
+
+NO DATABASE LINK TO ACCOUNTS OR PROFILES. The links below are Django's alone (`db_constraint=False`), so older code that has
+not heard of these rows can still delete an account.
 
 THE ENTRY IS A POSITION, NOT A LINK. An opening deleted and entered again must not take its signatures with it.
 """
 from django.conf import settings
 from django.core.validators import MaxValueValidator
-from django.db import models
+from django.db import connection, models, transaction
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
@@ -48,11 +54,37 @@ class GuestbookSettings(models.Model):
     def load(cls):
         return cls.objects.first() or cls()
 
+    @classmethod
+    def hold(cls):
+        """Nobody else can save the switches until this transaction ends. The table and not the row: the first save has no row
+        to lock yet. Readers never wait."""
+        with connection.cursor() as cursor:
+            cursor.execute(f'LOCK TABLE {connection.ops.quote_name(cls._meta.db_table)} IN SHARE ROW EXCLUSIVE MODE')
+
+    @transaction.atomic
     def save(self, *args, **kwargs):
+        """The first time signing opened is kept from the saved row, never from this copy, which may be older."""
+        self.hold()
         self.pk = 1
-        if self.accepting and not self.first_accepted_at:
-            self.first_accepted_at = timezone.now()
+        kept = type(self).objects.filter(pk=1).values_list('first_accepted_at', flat=True).first()
+        self.first_accepted_at = kept or self.first_accepted_at or (timezone.now() if self.accepting else None)
         super().save(*args, **kwargs)
+
+
+class IdentityVersion(models.Model):
+    """How many times who a PSN profile is has changed: its PSN account, PSN ID, link or privacy. Counted by the database itself
+    (migration 0002), so a change that is undone is remembered too. A profile with no row has not changed since the
+    guestbook was added."""
+    profile = models.OneToOneField('trophies.Profile', on_delete=models.DO_NOTHING, db_constraint=False, primary_key=True,
+                                   related_name='+')
+    number = models.PositiveIntegerField(default=0)
+
+    def __str__(self):
+        return f'Profile {self.pk}, version {self.number}'
+
+    @classmethod
+    def of(cls, profile):
+        return cls.objects.filter(pk=profile.pk).values_list('number', flat=True).first() or 0
 
 
 class SignatureQuerySet(models.QuerySet):
@@ -61,21 +93,20 @@ class SignatureQuerySet(models.QuerySet):
         return self.filter(status__in=Signature.LIVE)
 
     @staticmethod
-    def _as_agreed():
-        """The same account, PSN profile and PSN ID that was agreed to, with a public history."""
+    def _theirs():
+        """The same PSN account, PSN ID and account here that were agreed to, with a public history, and no change in between."""
         from trophies.models import Profile
         return Exists(Profile.objects.filter(
             pk=OuterRef('profile_id'), user_id=OuterRef('user_id'), is_linked=True, psn_history_public=True,
-            display_psn_username=OuterRef('shown_as')))
+            display_psn_username=OuterRef('shown_as'), account_id=OuterRef('psn_account')
+        )) & Exists(IdentityVersion.objects.filter(pk=OuterRef('profile_id'), number=OuterRef('identity_version')))
 
     def under_their_name(self):
-        """As agreed to, and no change in between. Asked on every read, so a change the signal never saw hides the signature
-        all the same."""
-        return self.filter(self._as_agreed(), lapsed_at=None)
+        return self.filter(self._theirs())
 
-    def no_longer_theirs(self):
-        """Not as agreed to, and not marked yet."""
-        return self.filter(~self._as_agreed(), lapsed_at=None)
+    def with_theirs(self):
+        """Each with `is_theirs`: would `under_their_name` keep it?"""
+        return self.annotate(is_theirs=self._theirs())
 
     def answering(self, entry):
         """Written for the question `entry` asks now. An answer is never shown under a question it did not answer."""
@@ -97,19 +128,21 @@ class Signature(models.Model):
 
     position = models.PositiveSmallIntegerField('entry', choices=AnniversaryEntry.POSITIONS)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.DO_NOTHING, db_constraint=False, related_name='+')
-    profile = models.ForeignKey('trophies.Profile', on_delete=models.DO_NOTHING, db_constraint=False, related_name='+')
+    profile = models.ForeignKey('trophies.Profile', on_delete=models.DO_NOTHING, db_constraint=False, null=True, blank=True,
+                                related_name='+')
     attempt = models.PositiveSmallIntegerField(validators=[MaxValueValidator(ATTEMPTS)])
 
     text = models.CharField('answer', max_length=TEXT_MAX, blank=True, help_text='Erased when declined, taken down or withdrawn.')
     shown_as = models.CharField('PSN ID', max_length=16, blank=True, help_text='As agreed to. Erased with the answer.')
+    psn_account = models.CharField('PSN account', max_length=20, blank=True, help_text="PSN's own number for the account. Never shown. "
+                                                                                       'Erased with the answer.')
     question = models.CharField(max_length=240, help_text='As it was when answered.')
 
     status = models.CharField(max_length=9, choices=Status.choices, default=Status.PENDING)
     consent_version = models.PositiveSmallIntegerField(help_text='Which wording of the agreement was accepted.')
     consented_at = models.DateTimeField('agreed')
-    lapsed_at = models.DateTimeField(
-        'hidden since', null=True, blank=True,
-        help_text='The PSN ID, link or privacy changed. Hidden until the member agrees again.')
+    identity_version = models.PositiveIntegerField(
+        null=True, blank=True, help_text='The identity agreed to (`IdentityVersion`). Empty: held until the member agrees again.')
     created_at = models.DateTimeField('signed', default=timezone.now)
     decided_at = models.DateTimeField('closed or approved', null=True, blank=True)
 
@@ -124,8 +157,9 @@ class Signature(models.Model):
             models.CheckConstraint(condition=Q(attempt__gte=1, attempt__lte=ATTEMPTS), name='guestbook_attempts_in_range'),
             models.CheckConstraint(condition=Q(position__lte=PLATINUM), name='guestbook_position_in_range'),
             # The promise that closed text is gone, kept by the database rather than by every caller remembering.
-            models.CheckConstraint(condition=Q(status__in=['pending', 'approved']) & ~Q(text='') & ~Q(shown_as='')
-                                   | ~Q(status__in=['pending', 'approved']) & Q(text='', shown_as=''),
+            models.CheckConstraint(condition=Q(status__in=['pending', 'approved'], profile__isnull=False) & ~Q(text='') & ~Q(shown_as='')
+                                   & ~Q(psn_account='')
+                                   | ~Q(status__in=['pending', 'approved']) & Q(text='', shown_as='', psn_account='', profile=None),
                                    name='guestbook_closed_text_is_erased'),
         ]
         indexes = [models.Index(fields=['position', 'status', '-id'], name='guestbook_by_entry')]
@@ -138,9 +172,15 @@ class Signature(models.Model):
     def is_live(self):
         return self.status in self.LIVE
 
+    @property
+    def version(self):
+        """Changes whenever there is something new to look at. What a decision was made on (`services.approve` and the rest)."""
+        return f'{self.status}/{self.identity_version}/{self.consented_at.timestamp()}'
+
 
 class SignatureReport(models.Model):
-    """One member asking the founder to look at one public signature."""
+    """One member asking the founder to look at one public signature. `details` goes once it is dealt with, and `reporter`,
+    which stops a second one from the same member, once the signature is closed."""
     class Reason(models.TextChoices):
         ABUSE = 'abuse', 'Abusive or hateful'
         PRIVATE = 'private', 'Gives away private information'

@@ -1,0 +1,5 @@
+{% extends 'admin/actions.html' %}
+{% comment %} Nothing is ticked without being read: no "Select all N signatures" across pages, and no box for the whole page. That box is
+hidden and not left out, because the admin's own script needs it. {% endcomment %}
+{% block actions-counter %}<style>#action-toggle { display: none; }</style>
+<span class="action-counter" data-actions-icnt="{{ cl.result_list|length }}">{{ selection_note }}</span>{% endblock %}

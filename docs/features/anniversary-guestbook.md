@@ -12,13 +12,26 @@ Both switches start off. With them off the Journey is the page it was before, fo
 
 **An entry without a question has no guestbook.** Leaving **Discussion prompt** blank is how to leave one out.
 
-**What was agreed to never changes in place.** A `Signature` row holds the text, the PSN ID and the question exactly as the member saw them in the preview. The preview comes back sealed (`django.core.signing`), so what is signed is what was shown. A new PSN ID makes a new row that waits for review, so a page the founder opened earlier cannot approve a name they have not seen.
+**The words never change.** A `Signature` row holds the text, the PSN ID and the question exactly as the member saw them in the preview. Agreeing again under a new PSN ID sends it back to review as another `version`, so a page the founder opened earlier cannot approve a name they have not seen.
 
-**Two checks guard the name.** Every read checks that the signature still belongs to the same account, PSN profile and PSN ID, with a public history (`under_their_name`). A signal also marks the signature at the moment any of those change (`lapsed_at`), because a read cannot know that something changed and changed back. The signal judges by the database, not by the profile being saved: sync jobs save one field from copies they may have read before the member linked.
+**An agreement is good once, for what was on the screen.** The preview comes back sealed (`django.core.signing`) with the try it is for and the identity it was made under. Only a member's newest preview of an entry counts (its serial is kept in the cache, never its words). So a late or repeated press cannot undo a withdrawal, use up the second try, or sign after a change of name, link or privacy, even one that was undone.
 
-**Closed means erased.** Declining, withdrawing and taking down wipe the answer and the PSN ID in the same write, and a database constraint refuses a closed row that still has them. What stays is the entry, the question, the outcome, the times and the account, which is what counts a member's tries.
+**PSN's own account number decides who somebody is.** A PSN ID can be given up and taken by somebody else, so every signature keeps the account number it was signed with. Every read checks that number, the account here, the PSN ID, the link and the public history (`under_their_name`). If the number is another one the signature is hidden, and the member cannot agree again until the original PSN account is linked.
 
-**No database link to accounts or profiles.** Creating the tables takes no lock on either, and older code can still delete an account after a rollback. `guestbook/signals.py` erases signatures when an account goes.
+**The database counts every change of identity.** A read cannot know that something changed and changed back. A trigger on `trophies_profile` adds one to `IdentityVersion` whenever the PSN account, PSN ID, link or privacy of a linked profile really changes, in the same transaction. A signature shows only under the version it was agreed to. Because it is the database and not our code:
+
+| Case | What happens |
+|------|--------------|
+| An ordinary sync, which writes the same values back | The trigger does not run |
+| The count cannot be saved | The change is not saved either, so there is never one nobody recorded |
+| A bulk update, or older code after a rollback | Counted all the same |
+| The database itself is restored from a backup | Nobody can know. `recover_guestbook --hold` hides everything until its writer agrees again |
+
+**Closed means erased.** Declining, withdrawing and taking down wipe the answer, the PSN ID, the PSN account number, the link to the profile and everything reporters wrote, in the same write. A database constraint refuses a closed row that still has its own. No copy is kept, of abusive answers included. What stays is the entry, the question, the outcome, the times and the account, which is what counts a member's tries.
+
+**A decision is about what the founder read.** Each row on the list sends back the version it showed and its newest report on the page. Anything that changed since is left alone, and a later report stays open. There is no "select all", on one page or across them.
+
+**No database link to accounts or profiles**, so older code can still delete an account after a rollback. A second trigger, on `users_customuser`, erases the member's signatures and unsigns their reports in the same transaction. If it fails, the account is not deleted and can be tried again.
 
 ## File Map
 
@@ -28,7 +41,9 @@ Both switches start off. With them off the Journey is the page it was before, fo
 | `guestbook/rules.py` | Which entries have a guestbook, whether it is open, when it closes |
 | `guestbook/services.py` | Preview, sign, agree again, withdraw, approve, decline, take down, report |
 | `guestbook/text.py` | What an answer may contain, and how it is counted |
-| `guestbook/signals.py` | Hides after an identity change, erases with the account |
+| `guestbook/migrations/0002`, `0003` | The two triggers: count identity changes, erase with the account |
+| `guestbook/watch.py` | Are both triggers there? |
+| `recover_guestbook` | Makes it safe to switch on again after a rollback or a restored backup |
 | `guestbook/views.py`, `templates/guestbook/` | The guestbook, a member's own signatures, withdrawing, reporting |
 | `guestbook/admin.py` | The switches and the founder's queue |
 | `static/js/guestbook.js`, `static/css/components/guestbook.css` | Count, focus and failure messages; styling |
@@ -50,7 +65,7 @@ Both switches start off. With them off the Journey is the page it was before, fo
 3. They tick the box and press **Sign**. If their PSN ID or the question changed in between, they see a fresh preview first.
 4. It waits for review. Only they and the founder can see it.
 
-Who can sign: a signed-in member with a linked PSN profile, a public trophy history, and no `all_ugc` restriction.
+Who can sign: a signed-in member with a linked PSN profile that has synced, a public trophy history, and no `all_ugc` restriction.
 
 | After | The member can |
 |-------|----------------|
@@ -59,6 +74,8 @@ Who can sign: a signed-in member with a linked PSN profile, a public trophy hist
 | A second decline or withdrawal | Nothing more on that entry |
 | A take-down | Nothing more on that entry |
 | A change of PSN ID, link or privacy | Agree again, even after closing. Same name: it returns as it was. New name: it waits for review |
+| Linking a different PSN account | Link the original one and agree again, or withdraw |
+| Being held after a restored backup | Agree again. It waits for review |
 | A change of the question | Withdraw, then use the one more try for the new question |
 
 ### Switching on
@@ -72,18 +89,26 @@ Django admin, **Guestbook switches** (site owner only). Add the row once, then:
 
 **Signing closes by itself** seven full days, at the same time of day in US Eastern, after the later of two moments: when the last two trophies really opened, and when **Accepting** was first switched on. A pause does not add time. Once the last two have had their day, taking an entry down does not open it again. The switches page shows the time.
 
+**Neither switch turns on** unless both triggers are there.
+
 **Signing first opened** is set by the first save with **Accepting** on, a test included. It matters only if signing first opens after the last two trophies.
+
+### The questions are settled once signing opens
+
+After **Accepting** has been on once, the campaign's form refuses a changed **Discussion prompt** and says how many answers it would hide. Ticking **Change the question** saves it all the same. The old answers are hidden, and come back if the old words are put back exactly.
 
 ### Reviewing
 
-Django admin, **Signatures**. The list opens on what is waiting, longest wait first.
+The founder reads the list twice a day while signing is open, at about 10 AM and 7 PM Eastern. If it cannot be read, switch **Accepting** off until it can. Nothing tells the founder about a new answer or report, and nothing tells a member about a decision: they see it on the entry and on **Your signatures**.
+
+Django admin, **Signatures**. The list opens on what is waiting, longest wait first. **Public now** is exactly what anyone can read at that moment, switches and release included.
 
 | Action | Does |
 |--------|------|
 | **Approve** | Makes it public while **Showing** is on. Refused if the member withdrew, their PSN ID or privacy changed, or the question changed |
 | **Decline and erase** | For one still waiting. Asks first |
-| **Take down and erase** | For one already approved. Asks first, and closes its reports |
-| **Keep, and mark reports as dealt with** | Leaves it up |
+| **Take down and erase** | For one already approved. Asks first. Erases its reports' words too, and closes them, any that came in meanwhile included: what they were about is gone |
+| **Keep, and mark reports as dealt with** | Leaves it up, and erases what the reports shown on the page said |
 
 Nothing in the list can be edited, added or deleted. Reports never hide anything by themselves. The admin's history keeps who decided and when, never the words.
 
@@ -98,10 +123,16 @@ To stop one member from signing at all, apply the **All user-submitted content**
 | New signatures, now | Switch **Accepting** off |
 | The code | Switch both off, then revert and deploy. **Leave the tables in place** |
 
-Older code does not know about signatures. While it runs they are not shown, members cannot withdraw (erase by hand on request), and a deleted account leaves its signatures behind. When the guestbook is back:
+**After older code has run.** It does not know about signatures: they are not shown, and members cannot withdraw (erase by hand on request). The triggers stay in the database and keep working, so changes are still counted and a deleted account still erases its signatures. When the guestbook is back, before switching on:
 
-1. Leave both switches off. Run `python manage.py erase_orphaned_signatures`.
-2. A PSN ID, link or privacy that changed and changed back meanwhile was not marked, so that signature shows again without being agreed to again. One that is still different stays hidden.
+1. Run `python manage.py recover_guestbook`. It switches both off, erases anything a deleted account left, and checks the triggers.
+2. Read what it says. If the database was not keeping watch, it has held every signature and says how to put the triggers back.
+3. Switch on.
+
+**After the database is restored from a backup.** The backup can hold words that were since erased, and switches that were on. Before the site uses the restored database:
+
+1. Run `python manage.py recover_guestbook --hold` on it. Both switches go off and every signature is hidden until its writer agrees to it again. Then it goes back to review.
+2. Erase again, on request, what a member withdrew after the backup was made. Nothing can tell which those are, but none of them is shown.
 3. Switch on.
 
 ## Retention
@@ -111,17 +142,24 @@ Older code does not know about signatures. While it runs they are not shown, mem
 | A preview | Never stored. The sealed copy in the page works for six hours |
 | Waiting and approved signatures | Until withdrawn, declined, taken down, or the account is deleted |
 | The words and PSN ID of a closed one | Erased at once |
-| The record of a closed one | Until the account is deleted |
-| Reports | Until the signature is erased with its account. If the reporter's account goes, their name and words go and the reason stays |
+| The record of a closed one: entry, question, outcome, times, account | Until the account is deleted. It decides whether they can answer again, and shows them what happened |
+| What a reporter wrote | Until the report is dealt with or the signature is closed |
+| Who reported | Until the signature is closed, or the reporter's account goes. It stops a second report from the same member |
+| A report's reason and times | Until the signature is erased with its account |
+| `IdentityVersion` | A count for each profile that changed while linked. Holds nothing about the member |
 
-Database backups keep what they held until they expire.
+Database backups keep what they held until they are replaced. How long that is depends on the hosting plan: confirm it there, and never write a period into the policy that has not been confirmed.
 
 ## Gotchas and Pitfalls
 
 - **Correcting a question hides every answer to it.** Even one letter: an answer is never shown under words it did not answer. Putting the old words back brings them back. Settle the questions before switching on.
 - **Renaming is only seen at the next sync.** Until then the old PSN ID is the one the site knows.
 - **Never write a signature row outside `services.py`.** It holds the member's profile row, which is what a sync, an unlink and an account deletion also write to.
-- **`Profile.objects.update()` sends no signal.** The read-time check still hides what does not match, but a change that is undone the same way is not remembered. Save identity fields with `save()`.
+- **Nothing can tell that a backup was restored.** The steps above are the only protection, so they come before the site uses it.
+- **Lock in this order:** the account, the profile, the signature, its reports in the order of their numbers. The triggers do.
+- **Migrations 0002 and 0003 each take a short lock on a busy table** to create a trigger. They give up after five seconds. If one fails on deploy, nothing has changed: run the deploy again.
+- **Renaming one of the five identity columns on `Profile`, or either table, means replacing the trigger.** `tests/engine/test_guestbook_identity.py` fails until it is.
+- **A sync can undo a link.** The profile step of a full sync saves the link it read at its start. A member who links in those seconds may have to link again, and then agree again.
 - **Take the profile lock with `no_key=True`.** A plain lock would hold up every trophy the sync is saving for that hunter.
 - **The guestbook sits inside the Journey's htmx stage.** `_place.html` sets the target, swap and address bar again. Without that, a press in the guestbook is taken for a new chapter.
 - **The text box has no `maxlength`, on purpose.** Browsers cut a long paste without saying so.
@@ -131,4 +169,4 @@ Database backups keep what they held until they expire.
 ## Related Docs
 
 - [Anniversary Hub](anniversary.md): release rules and the finale's day
-- [Management Commands](../guides/management-commands.md): `erase_orphaned_signatures`
+- [Management Commands](../guides/management-commands.md): `recover_guestbook`

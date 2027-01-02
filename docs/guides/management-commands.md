@@ -68,7 +68,7 @@ PlatPursuit has custom management commands in 9 Django apps: `trophies` (most of
 
 | Command | Purpose | Key Arguments | Example |
 |---------|---------|---------------|---------|
-| `erase_orphaned_signatures` | Erase [guestbook](../features/anniversary-guestbook.md) signatures whose account is gone. Needed only once the guestbook is back after a rollback. Safe to run again. | (none) | `python manage.py erase_orphaned_signatures` |
+| `recover_guestbook` | Make the [guestbook](../features/anniversary-guestbook.md) safe to switch on again after older code ran or a backup was restored: switches it off, erases what deleted accounts left, checks the database triggers. Safe to run again. | `--hold` (after a restore: hide every signature until its writer agrees again) | `python manage.py recover_guestbook --hold` |
 
 ### core
 

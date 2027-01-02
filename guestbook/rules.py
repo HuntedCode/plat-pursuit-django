@@ -72,15 +72,27 @@ def _guestbook(campaign, switches, entry):
                      closes_at=closes if campaign.unlocked == len(campaign.slots) else None)
 
 
+def every():
+    """Every guestbook there is now, by position."""
+    switches = GuestbookSettings.load()
+    if not (switches.accepting or switches.showing):
+        return {}
+    campaign = Campaign.load()
+    return {n: _guestbook(campaign, switches, entry) for n in campaign.entries if (entry := campaign.released(n)) and entry.prompt}
+
+
 def find(position):
     """The guestbook for `position`, or None: locked, unwritten, no question, campaign off and both switches off are all the
     same answer."""
-    switches = GuestbookSettings.load()
-    if not (switches.accepting or switches.showing):
+    return every().get(position)
+
+
+def frozen_answers(entry):
+    """How many live answers the question `entry` asks has, or None while signing has never opened. Once it has, the questions are
+    settled: changing one hides every answer to it (`anniversary/admin.py` asks first)."""
+    if not GuestbookSettings.load().first_accepted_at:
         return None
-    campaign = Campaign.load()
-    entry = campaign.released(position)
-    return _guestbook(campaign, switches, entry) if entry and entry.prompt else None
+    return Signature.objects.live().answering(entry).count()
 
 
 def beside(campaign, entry):

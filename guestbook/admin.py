@@ -1,27 +1,36 @@
 """The founder's desk: the two switches, and the queue. The whole Django admin belongs to the site owner, so this does too.
 
-NOTHING CAN BE TYPED OVER. A signature is approved, declined or taken down; its words and its PSN ID are the member's. Each
-decision goes through `services`, which checks that the row is still what the list showed, so an old page, a second press or
-a member who withdrew meanwhile changes nothing and says so. The admin's own log keeps who decided and when, never the words.
+NOTHING CAN BE TYPED OVER. A signature is approved, declined or taken down; its words and its PSN ID are the member's. The
+admin's own log keeps who decided and when, never the words.
+
+ONLY WHAT WAS READ CAN BE DECIDED. Each row sends back the version it showed (`reviewed`) and the newest report it showed, and `services`
+does nothing to any other version and leaves later reports open. So an old page, a second press or a member who withdrew
+meanwhile changes nothing and says so. Each one is ticked by hand: there is no "select all", and a request for every page at
+once is refused.
 
 DECLINING AND TAKING DOWN ERASE, so both ask first.
 """
 from django import forms
 from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
-from django.db.models import Count, Exists, OuterRef, Q, Subquery
+from django.db.models import Count, Exists, OuterRef, Prefetch, Q, Subquery
 from django.db.models.functions import Coalesce
+from django.http import HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.utils import dateformat, timezone
+from django.utils.html import format_html, format_html_join
 
 from anniversary.campaign import EASTERN, Campaign
 from anniversary.models import AnniversaryEntry
 
-from . import services
+from . import rules, services, watch
 from .models import GuestbookSettings, Signature, SignatureReport
-from .rules import closing_time
 
 STALE = 'The switches have been saved since you opened this page, so this press saved nothing. Open it again and look first.'
+UNWATCHED = ('The database is not keeping track of changed PSN IDs and deleted accounts, so the guestbook cannot be switched on. See '
+             '"Turning it off, and rolling back" in docs/features/anniversary-guestbook.md.')
+#: How many of a signature's open reports the list shows. Any others take their place once these are dealt with.
+REPORTS_SHOWN = 10
 
 
 class SwitchesForm(forms.ModelForm):
@@ -40,8 +49,12 @@ class SwitchesForm(forms.ModelForm):
     def clean(self):
         cleaned = super().clean()
         # Held until this save is done. Only here: opening the page has no transaction to hold anything in.
-        if cleaned.get('seen', '') != self._saved(GuestbookSettings.objects.select_for_update()):
+        GuestbookSettings.hold()
+        if cleaned.get('seen', '') != self._saved(GuestbookSettings.objects):
             raise ValidationError(STALE)
+        turned_on = any(cleaned.get(name) and not getattr(self.instance, name) for name in ('accepting', 'showing'))
+        if turned_on and not watch.is_kept():      # switching one off must always work
+            raise ValidationError(UNWATCHED)
         return cleaned
 
 
@@ -60,7 +73,7 @@ class GuestbookSettingsAdmin(admin.ModelAdmin):
 
     @admin.display(description='Signing closes')
     def closes(self, switches):
-        at = closing_time(Campaign.load(), switches)
+        at = rules.closing_time(Campaign.load(), switches)
         if at is None:
             return 'Seven full days after the last two trophies open, or after signing first opens if that is later.'
         return dateformat.format(timezone.localtime(at, EASTERN), 'M j, Y, g:i A') + ' Eastern, unless the last two open later than planned.'
@@ -85,7 +98,8 @@ class Queue(admin.SimpleListFilter):
         return {
             None: lambda: queryset.filter(status=Signature.Status.PENDING, is_current=True),
             'reported': lambda: queryset.filter(live, open_reports__gt=0),
-            'public': lambda: queryset.filter(status=Signature.Status.APPROVED, is_current=True),
+            'public': lambda: queryset.filter(status=Signature.Status.APPROVED, is_current=True,
+                                              position__in=[n for n, book in rules.every().items() if book.showing]),
             'hidden': lambda: queryset.filter(live, is_current=False),
             'closed': lambda: queryset.exclude(live),
         }.get(self.value(), lambda: queryset)()
@@ -136,8 +150,9 @@ class SignatureAdmin(admin.ModelAdmin):
         reports = SignatureReport.objects.filter(signature=OuterRef('pk'), handled_at=None).order_by().values(
             'signature').annotate(n=Count('pk')).values('n')
         return super().get_queryset(request).annotate(
-            is_current=Exists(asked) & Exists(named),
-            open_reports=Coalesce(Subquery(reports), 0))
+            is_asked=Exists(asked), is_current=Exists(asked) & Exists(named), open_reports=Coalesce(Subquery(reports), 0)
+        ).prefetch_related(Prefetch(
+            'reports', SignatureReport.objects.filter(handled_at=None).order_by('pk')[:REPORTS_SHOWN], to_attr='reports_shown'))
 
     def changelist_view(self, request, extra_context=None):
         if request.method == 'GET':
@@ -156,58 +171,92 @@ class SignatureAdmin(admin.ModelAdmin):
     @admin.display(description='State')
     def state(self, signature):
         if signature.is_live and not signature.is_current:
-            why = 'the question changed' if not AnniversaryEntry.objects.filter(
-                position=signature.position, prompt=signature.question).exists() else 'the member has to agree again'
+            why = 'the member has to agree again' if signature.is_asked else 'the question changed'
             return f'{signature.get_status_display()}. Hidden: {why}'
         return signature.get_status_display()
 
     @admin.display(description='Reports', ordering='open_reports')
     def reported(self, signature):
-        return signature.open_reports or ''
+        """What was said, because marking a report as dealt with erases it, and nobody should do that unread."""
+        more = signature.open_reports - len(signature.reports_shown)
+        return format_html('{}{}', format_html_join('', '<p>{}{}</p>', (
+            (report.get_reason_display(), f': {report.details}' if report.details else '') for report in signature.reports_shown)),
+            f'And {more} more, shown once these are dealt with.' if more > 0 else '')
+
+    def action_checkbox(self, signature):
+        return format_html('{}<input type="hidden" name="{}" value="{}">', super().action_checkbox(signature),
+                           self._reviewed(signature), self._as_shown(signature))
 
     # ── Decisions ──
+
+    @staticmethod
+    def _reviewed(signature):
+        return f'reviewed-{signature.pk}'
+
+    @staticmethod
+    def _as_shown(signature):
+        """What the founder is looking at: the signature's version, and the newest of its reports on the page."""
+        return f'{signature.version}|{max((report.pk for report in signature.reports_shown), default=0)}'
+
+    def _ticked(self, request, queryset):
+        """Each ticked signature that is still on the list, with the version and the newest report its row showed. Everything sent is
+        checked again by `services`."""
+        ticked = {value for value in request.POST.getlist(admin.helpers.ACTION_CHECKBOX_NAME) if value.isdecimal()}
+        for signature in queryset.filter(pk__in=ticked):
+            version, _, last_report = request.POST.get(self._reviewed(signature), '').rpartition('|')
+            yield signature, version, int(last_report) if last_report.isdecimal() else 0
 
     def _decide(self, request, queryset, decide, done, why_not):
         """Each on its own, so one that has moved on does not stop the rest. One that moved on far enough to leave the list
         never reaches `queryset`, so what was ticked is counted too."""
-        rows, did = list(queryset), 0
-        for signature in rows:
-            if decide(signature.pk):
+        did = 0
+        for signature, version, last_report in self._ticked(request, queryset):
+            if decide(signature.pk, version, last_report):
                 did += 1
                 self.log_change(request, signature, f'{done}.')
         if did:
             self.message_user(request, f'{done}: {did}.', messages.SUCCESS)
-        if left := max(len(rows), len(set(request.POST.getlist(admin.helpers.ACTION_CHECKBOX_NAME)))) - did:
-            self.message_user(request, f'Left alone: {left}. {why_not}', messages.WARNING)
+        if left := len(set(request.POST.getlist(admin.helpers.ACTION_CHECKBOX_NAME))) - did:
+            self.message_user(request, f'Left alone: {left}. They changed after you opened the page, or {why_not}', messages.WARNING)
 
     def _ask_first(self, request, queryset, action, title, warning):
-        """The page that lists what is about to be erased. None once it has been confirmed, or if none of
-        them is on the list any more."""
-        if request.POST.get('confirmed') or not queryset.exists():
+        """The page that lists what is about to be erased, each as it was on the list, and says if any is not. None once it has been
+        confirmed, or if none of them is still as it was."""
+        same = [signature for signature, version, _ in self._ticked(request, queryset) if signature.version == version]
+        if request.POST.get('confirmed') or not same:
             return None
+        if left := len(set(request.POST.getlist(admin.helpers.ACTION_CHECKBOX_NAME))) - len(same):
+            self.message_user(request, f'Not on this page: {left}. They changed after you opened the list.', messages.WARNING)
         return TemplateResponse(request, 'admin/guestbook/signature/confirm.html', {
             **self.admin_site.each_context(request), 'title': title, 'warning': warning, 'action': action,
-            'signatures': queryset, 'checkbox': admin.helpers.ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
+            'rows': [(signature, self._reviewed(signature), request.POST[self._reviewed(signature)]) for signature in same],
+            'checkbox': admin.helpers.ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
+
+    def response_action(self, request, queryset):
+        if request.POST.get('select_across', '0') != '0':
+            self.message_user(request, 'Nothing was done. Decide only on signatures you have read: tick each one.', messages.ERROR)
+            return HttpResponseRedirect(request.get_full_path())
+        return super().response_action(request, queryset)
 
     @admin.action(description='Approve', permissions=['view'])
     def approve(self, request, queryset):
-        self._decide(request, queryset, services.approve, 'Approved',
-                     'They were not waiting any more, or something they depend on changed: the PSN ID, its privacy, or the question.')
+        self._decide(request, queryset, lambda pk, version, _: services.approve(pk, version), 'Approved',
+                     'something they depend on did: the PSN ID, its privacy, or the question.')
 
     @admin.action(description='Decline and erase', permissions=['view'])
     def decline(self, request, queryset):
         return self._ask_first(request, queryset, 'decline', 'Decline and erase?',
                                'Only those still waiting are declined. Their words are erased and cannot be brought back. The '
                                'member can write one more if this was their first.') or self._decide(
-            request, queryset, services.decline, 'Declined', 'They were not waiting any more.')
+            request, queryset, lambda pk, version, _: services.decline(pk, version), 'Declined', 'were not waiting for review.')
 
     @admin.action(description='Take down and erase', permissions=['view'])
     def take_down(self, request, queryset):
         return self._ask_first(request, queryset, 'take_down', 'Take down and erase?',
-                               'Only approved ones are taken down. Their words are erased and cannot be brought back, so keep a '
-                               'private copy first if you need one. The member cannot sign that entry again.') or self._decide(
-            request, queryset, services.take_down, 'Taken down', 'They were not approved, or were already closed.')
+                               'Only approved ones are taken down. Their words and all reports about them are erased and cannot be '
+                               'brought back. The member cannot sign that entry again.') or self._decide(
+            request, queryset, lambda pk, version, _: services.take_down(pk, version), 'Taken down', 'were not approved.')
 
     @admin.action(description='Keep, and mark reports as dealt with', permissions=['view'])
     def dismiss_reports(self, request, queryset):
-        self._decide(request, queryset, services.dismiss_reports, 'Reports dealt with', 'They had no open reports.')
+        self._decide(request, queryset, services.dismiss_reports, 'Reports dealt with', 'had no open reports.')

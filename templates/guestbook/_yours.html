@@ -5,7 +5,7 @@
     {% include 'guestbook/_signature.html' with text=mine.text shown_as=mine.shown_as only %}
     <p class="gbk-say">{% include 'guestbook/_state.html' %}</p>
     <div class="gbk-actions">
-        {% if standing.hidden == 'name' and not why_not %}
+        {% if standing.may_agree_again and not why_not %}
         <form method="post" action="{{ book.address }}" hx-post="{{ book.address }}">{% csrf_token %}<button class="pp-cta" type="submit" name="step" value="again">Show it again</button></form>
         {% endif %}
         <a class="anv-link" href="{% url 'guestbook_withdraw' mine.pk %}">Withdraw</a>

@@ -10,7 +10,7 @@
             {% csrf_token %}
             <p class="gbk-question">{{ signature.question }}</p>
             {% include 'guestbook/_signature.html' with text=signature.text shown_as=signature.shown_as only %}
-            <p class="gbk-say">It is taken off the site and erased straight away. This cannot be undone.{% if signature.attempt == 1 %} You can sign this one once more while signing is open.{% else %} You cannot sign this one again.{% endif %}</p>
+            <p class="gbk-say">It is erased from the site straight away. This cannot be undone. Our backups may keep a copy until they are replaced.{% if signature.attempt == 1 %} You can sign this one once more while signing is open.{% else %} You cannot sign this one again.{% endif %}</p>
             <div class="gbk-actions">
                 <button class="pp-cta pp-cta--danger" type="submit">Withdraw</button>
                 <a class="pp-cta pp-cta--ghost" href="{% url 'guestbook_mine' %}">Keep it</a>
