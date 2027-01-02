@@ -85,7 +85,7 @@ Both buttons only fill gaps: neither changes a value already entered, and neithe
 
 - **The Trophy List's title, introduction and cover** are on the opening row, optional, and public from the opening. A blank title or introduction shows standard wording. A cover needs a description. None of them can hold up a release.
 - **Text is plain.** A blank line starts a new paragraph. HTML shows as typed.
-- **Prompt and link are optional.** A link goes to a page on this site (`/badges/`) or an `https` address, and needs a label.
+- **Prompt and link are optional.** The prompt is also the question the [guestbook](anniversary-guestbook.md) asks, so once that is on, rewording it hides every answer to the old words. A link goes to a page on this site (`/badges/`) or an `https` address, and needs a label.
 - **Focal point** (opening only) chooses the part of the opening's picture that stands in for a missing cover: 0 is left or top, 100 is right or bottom.
 - **The homepage card** lives on the opening row and needs a title, a button label and an end time. It starts with the opening's release time.
 - **The end time is a backstop.** If the last two open before it, the card stays for their full day and goes as the hub changes to the Trophy List, whatever the typed time. If they do not, it goes at the typed time and a later finale does not bring it back. Set it after the planned finale. Once the finale is open, bringing the end time forward no longer removes the card, unless it is set to before the finale opened: clear the title instead.
@@ -153,6 +153,7 @@ Migration `0005` does the same for a campaign that was already finished and swit
 
 ## Integration Points
 
+- [Guestbook](anniversary-guestbook.md): under each released entry that has a prompt, while its own switches are on. It reads this campaign and never writes to it
 - [Home Page](home-page.md): the card sits below the hero in all four states
 - [SEO](../reference/seo-meta-tags.md): the hub joins the sitemap when it opens. Every address shares the one neutral preview image
 - [What's New](whats-new.md): `safe_site_path` there also checks this feature's links

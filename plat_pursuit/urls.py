@@ -839,6 +839,7 @@ urlpatterns = [
     path('api/v1/', include('api.urls')),
     path('', include('art_reveal.urls')),
     path('', include('anniversary.urls')),
+    path('', include('guestbook.urls')),
 ]
 
 if settings.DEBUG:

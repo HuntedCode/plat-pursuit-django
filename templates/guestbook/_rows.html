@@ -1,0 +1,9 @@
+{% for signature in rows %}
+<li class="gbk-row"{% if older_than and forloop.first %} tabindex="-1" data-guestbook-focus{% endif %}>
+    {% include 'guestbook/_signature.html' with text=signature.text shown_as=signature.shown_as only %}
+    <a class="gbk-report" href="{% url 'guestbook_report' signature.pk %}">Report<span class="sr-only"> the answer by {{ signature.shown_as }}</span></a>
+</li>
+{% if forloop.last and more %}
+<li class="gbk-more"><a class="pp-cta pp-cta--ghost" href="{{ book.address }}?before={{ signature.pk }}" hx-get="{{ book.address }}?before={{ signature.pk }}" hx-target="closest li" hx-swap="outerHTML">Show more</a></li>
+{% endif %}
+{% endfor %}

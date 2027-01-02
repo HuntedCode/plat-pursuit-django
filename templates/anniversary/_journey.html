@@ -43,6 +43,7 @@ surface; only the Platinum's closing message is set apart. {% endcomment %}
         <div class="anv-prompt">
             {% if entry.prompt %}<p>{{ entry.prompt }}</p>{% endif %}
             {% if entry.link_url %}<a class="pp-cta min-h-11" href="{{ entry.link_url }}">{{ entry.link_label }}</a>{% endif %}
+            {% if guestbook %}<a class="anv-link" href="#guestbook">{% if guestbook.is_open %}Answer in the guestbook{% else %}Read the guestbook{% endif %}&nbsp;<span aria-hidden="true">&darr;</span></a>{% endif %}
         </div>
         {% endif %}
 
@@ -75,4 +76,5 @@ surface; only the Platinum's closing message is set apart. {% endcomment %}
             {% endif %}
         </nav>
     </article>
+    {% if guestbook %}{% include 'guestbook/_place.html' %}{% endif %}
 </section>

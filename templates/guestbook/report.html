@@ -1,0 +1,39 @@
+{% extends 'base.html' %}
+{% block title %}Report a signature{% endblock %}
+{% block robots %}noindex, nofollow{% endblock %}
+
+{% block content %}
+<div class="anv">
+    <section class="anv-surface">
+        <header class="gbk-top">
+            <a class="anv-link" href="{{ book.entry.get_absolute_url }}"><span aria-hidden="true">&larr;</span>&nbsp;Back</a>
+            <h1 class="anv-title">Report a signature</h1>
+        </header>
+        <div class="gbk">
+            {% include 'guestbook/_signature.html' with text=signature.text shown_as=signature.shown_as only %}
+            {% if sent %}
+            <p class="gbk-notice" role="status">{{ sent }}</p>
+            {% elif not user.is_authenticated %}
+            <p class="gbk-say"><a href="{% url 'account_login' %}?next={{ request.path|urlencode }}">Sign in</a> to report this, or write to <a href="mailto:support@platpursuit.com">support@platpursuit.com</a>.</p>
+            {% else %}
+            <form class="gbk-form" method="post">
+                {% csrf_token %}
+                <fieldset class="gbk-reasons"{% if error %} aria-describedby="report-error"{% endif %}>
+                    <legend class="pp-field__label">What is wrong with it?</legend>
+                    {% for value, label in reasons %}
+                    <label class="gbk-reason"><input type="radio" name="reason" value="{{ value }}"{% if value == chosen %} checked{% endif %}><span>{{ label }}</span></label>
+                    {% endfor %}
+                </fieldset>
+                <div class="pp-field">
+                    <label class="pp-field__label" for="report-details">Anything else? (optional)</label>
+                    <textarea class="pp-input gbk-box" id="report-details" name="details" rows="3" dir="auto" aria-describedby="report-hint">{{ details }}</textarea>
+                    <p class="pp-field__hint" id="report-hint">Up to {{ limit }} characters. Only the site owner sees this.</p>
+                </div>
+                {% if error %}<div class="pp-field__errors" id="report-error" role="alert"><p class="pp-field__error">{{ error }}</p></div>{% endif %}
+                <div class="gbk-actions"><button class="pp-cta" type="submit">Send report</button></div>
+            </form>
+            {% endif %}
+        </div>
+    </section>
+</div>
+{% endblock %}

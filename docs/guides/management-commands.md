@@ -1,6 +1,6 @@
 # Management Commands
 
-PlatPursuit has custom management commands in 8 Django apps: `trophies` (most of them), `core`, `notifications`, `users`, `challenges`, `milestones`, `art_reveal` and `fundraiser`. All commands follow the standard Django pattern and are invoked with `python manage.py <command_name>`. Many support `--dry-run` for safe previewing before applying changes.
+PlatPursuit has custom management commands in 9 Django apps: `trophies` (most of them), `core`, `notifications`, `users`, `challenges`, `milestones`, `art_reveal`, `fundraiser` and `guestbook`. All commands follow the standard Django pattern and are invoked with `python manage.py <command_name>`. Many support `--dry-run` for safe previewing before applying changes.
 
 ---
 
@@ -63,6 +63,12 @@ PlatPursuit has custom management commands in 8 Django apps: `trophies` (most of
 | `render_profile_sigs` | Pre-render forum-signature PNG and SVG variants of the profile card image. Used as a one-time backfill and as a periodic refresh after design changes. | `--username`, `--all` | `python manage.py render_profile_sigs --all` |
 | `trigger_concept_health_checks` | Resolve a concept for every concept-less Game inline (no PSN/worker): tries the IGDB anchor, falls back to a PP_ stub so nothing stays null. Same anchor-or-stub recovery (`place_concept_less_game`) that `sync_complete`'s orphan reconcile and the slow path's abort handler run, on demand. Reaches games PSN's title_stats endpoint omits. PP_ stubs are out of scope (use `anchor_concepts` to re-evaluate those). | `--dry-run`, `--profile-id`, `--limit` | `python manage.py trigger_concept_health_checks --dry-run` |
 | `repair_blank_titles` | Fill blank `Game.title_name` from observed PSN names (`PSNTitleObservation`, via `Game.display_list_names`; no PSN calls), rename the `(PS4)` PP_ stubs a blank title produced and regenerate their slugs, then run `anchor_concepts --concept` on each renamed stub. Skips `lock_title` games and `title_lock` stubs. Lists games with no observed name for a hand fix. Re-runnable. | `--dry-run`, `--no-anchor` | `python manage.py repair_blank_titles --dry-run` |
+
+### guestbook
+
+| Command | Purpose | Key Arguments | Example |
+|---------|---------|---------------|---------|
+| `erase_orphaned_signatures` | Erase [guestbook](../features/anniversary-guestbook.md) signatures whose account is gone. Needed only once the guestbook is back after a rollback. Safe to run again. | (none) | `python manage.py erase_orphaned_signatures` |
 
 ### core
 

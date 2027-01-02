@@ -145,6 +145,7 @@ class SettingsView(LoginRequiredMixin, View):
         return render(request, self.template_name, self._context(request, password_form))
 
     def _context(self, request, password_form=None):
+        from guestbook.models import Signature
         from users.services.marks import worn_level_dict
         from trophies.models import UserConceptRating
         profile = getattr(request.user, 'profile', None)
@@ -171,6 +172,8 @@ class SettingsView(LoginRequiredMixin, View):
             'deletion_blocked': deletion_blocked,
             'deletion_grace_until': membership.grace_until if membership.state == 'grace' else None,
             'has_blurbs': has_blurbs,
+            # The one way to withdraw that is always there, whatever the guestbook's switches say.
+            'has_signatures': Signature.objects.live().filter(user=request.user).exists(),
         }
 
     @staticmethod
@@ -306,6 +309,7 @@ class SettingsView(LoginRequiredMixin, View):
         - Game lists are DELETED outright (names, descriptions and notes are prose, and the
           profile survives to be re-linked, so leaving them hands a stranger who later
           verifies that PSN handle the previous owner's private lists).
+        - Guestbook signatures are ERASED, as the account's row goes (`guestbook/signals.py`).
         - The user row and everything personal cascade away (allauth emails, tenure periods).
 
         Guards: cancel-first membership check re-verified server-side (the template hides the

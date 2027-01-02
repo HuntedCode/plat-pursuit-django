@@ -1,0 +1,8 @@
+{% comment %} Where the guestbook goes under a chapter. It loads by itself once the reader gets there, so the chapter never waits for
+it, and without a script the link opens it as a page. Everything the stage hands down to what is inside it (target, address
+bar, swap) is set again here, or a press in the guestbook would be taken for a new chapter. {% endcomment %}
+{% load static %}
+<section id="guestbook" class="gbk" aria-label="Guestbook" tabindex="-1" data-guestbook hx-get="{{ guestbook.address }}" hx-trigger="revealed" hx-target="this" hx-swap="innerHTML" hx-push-url="false" hx-sync="this:replace">
+    <a class="anv-link" href="{{ guestbook.address }}">Open the guestbook&nbsp;<span aria-hidden="true">&rarr;</span></a>
+</section>
+<script src="{% static 'js/guestbook.js' %}" defer></script>

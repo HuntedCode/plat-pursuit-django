@@ -176,6 +176,16 @@
                 </div>
             </form>
 
+            {% if has_signatures %}
+            <div class="stg-row">
+                <div class="stg-row__say">
+                    <span class="stg-row__name">Guestbook signatures</span>
+                    <span class="stg-row__sub">See what you signed, or withdraw it.</span>
+                </div>
+                <a href="{% url 'guestbook_mine' %}" class="pp-cta pp-cta--ghost">Your signatures</a>
+            </div>
+            {% endif %}
+
             <div class="stg-danger">
                 <div class="stg-danger__say">
                     <span class="stg-danger__name">Delete your account</span>
@@ -230,6 +240,7 @@
                 <span class="stg-danger__sub">
                     Permanent. Your PSN profile and ratings stay public.
                     {% if has_blurbs %}Your written quick takes are erased, so <a href="{% url 'export_quick_takes' %}">download a copy</a> first if you want to keep them.{% endif %}
+                    {% if has_signatures %}Your guestbook signatures are erased.{% endif %}
                     {% if deletion_grace_until %}Your remaining membership time (through {{ deletion_grace_until|date:"F j, Y" }}) ends now and cannot be refunded.{% endif %}
                 </span>
             </div>
@@ -291,6 +302,12 @@ is client-side friction; the password is the server-side gate. {% endcomment %}
         Your written quick takes are erased permanently. They will not come back, even if you
         return and relink. <a href="{% url 'export_quick_takes' %}">Download a copy</a> first
         if you want to keep your words.
+    </p>
+    {% endif %}
+    {% if has_signatures %}
+    <p class="sup-modal__lede stg-delete__warn">
+        Your guestbook signatures are erased permanently.
+        <a href="{% url 'guestbook_mine' %}">See them</a> first if you want to keep your words.
     </p>
     {% endif %}
     {% if deletion_grace_until %}

@@ -91,5 +91,5 @@ def test_contact_links_the_public_roadmap(client):
 
 
 @pytest.mark.parametrize('name', ['privacy', 'terms'])
-def test_the_legal_pages_are_dated_october_2026(client, name):
-    assert 'Last updated: October 2026' in client.get(reverse(name)).content.decode()
+def test_the_legal_pages_are_dated(client, name):
+    assert 'Last updated: January 2027' in client.get(reverse(name)).content.decode()
