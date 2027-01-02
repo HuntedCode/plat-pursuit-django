@@ -9,7 +9,8 @@ DECLINING AND TAKING DOWN ERASE, so both ask first.
 from django import forms
 from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
-from django.db.models import Count, Exists, OuterRef, Q
+from django.db.models import Count, Exists, OuterRef, Q, Subquery
+from django.db.models.functions import Coalesce
 from django.template.response import TemplateResponse
 from django.utils import dateformat, timezone
 
@@ -131,9 +132,12 @@ class SignatureAdmin(admin.ModelAdmin):
         """`is_current`: would it show, once approved? Answering today's question, under a name still agreed to."""
         asked = AnniversaryEntry.objects.filter(position=OuterRef('position'), prompt=OuterRef('question')).exclude(prompt='')
         named = Signature.objects.filter(pk=OuterRef('pk')).under_their_name()
+        # Counted by itself: joined in, it would have the two checks above run again for every report.
+        reports = SignatureReport.objects.filter(signature=OuterRef('pk'), handled_at=None).order_by().values(
+            'signature').annotate(n=Count('pk')).values('n')
         return super().get_queryset(request).annotate(
             is_current=Exists(asked) & Exists(named),
-            open_reports=Count('reports', filter=Q(reports__handled_at=None)))
+            open_reports=Coalesce(Subquery(reports), 0))
 
     def changelist_view(self, request, extra_context=None):
         if request.method == 'GET':

@@ -1006,7 +1006,10 @@ def test_the_queue_opens_on_what_is_waiting(owner):
     assert 'the question changed' in owner.get(QUEUE, {'show': 'hidden'}).content.decode()
     SignatureReport.objects.create(signature=done, reason='spam')
     assert '1 signature reported' in owner.get(QUEUE).content.decode()
-    assert 'Done already.' in owner.get(QUEUE, {'show': 'reported'}).content.decode()
+    SignatureReport.objects.create(signature=done, reporter=waiting.user, reason='abuse')
+    SignatureReport.objects.create(signature=done, reporter=UserFactory(), reason='spam', handled_at=AFTER)
+    reported = owner.get(QUEUE, {'show': 'reported'})
+    assert [(s.text, s.open_reports) for s in reported.context['cl'].queryset] == [('Done already.', 2)]
     assert owner.get(f'{QUEUE}{done.pk}/change/').status_code == 200
 
 
