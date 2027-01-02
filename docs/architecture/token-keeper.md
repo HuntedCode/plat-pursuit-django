@@ -417,6 +417,10 @@ The dashboard used to show the refresh token's expiry, which reset on every logi
 
 A logged NPSSO is a working PSN login for anyone who can read the logs. Identify tokens with `token_fingerprint()` (`trophies/util_modules/cache.py`, SHA-256; the first 12 characters in log lines), which is also `APIAuditLog.token_id`. `tests/engine/test_npsso_age.py` fails if a `logger` call in `token_keeper.py` or `npsso_age.py` uses a `token`, `npsso` or `npsso_cookie` value anywhere in its arguments without wrapping it in `token_fingerprint()`. It cannot see a message built in a variable first, so keep log messages inline.
 
+### One Title, Several Trophy Lists
+
+A `title_stats` entry is matched to Games through `Game.title_ids`, and one title can carry several trophy lists (regional lists, for one). `PsnApiService.update_profile_game_with_title_stats` stores the play stats on every list the hunter owns and skips the rest: it never creates a ProfileGame and never saves an unowned list's Game. It returns True only when the hunter owns every list of the title and none of their concepts needs a refresh. An unowned list keeps the answer False on purpose: False sends the title through `trophy_titles_for_title`, and that is also what links an owned list whose `title_ids` lack the title id (a newly synced list, say). Until December 2026 the function returned at the first unowned list, so an owned list later in the loop never got its play time. Stats lost that way are not backfilled: a list gets them the next time a sync walks its title (a full walk, or a follow-up walk after the hunter plays it again). `tests/engine/test_title_stats_playtime.py` pins this.
+
 ### PSPC Platform Handling
 
 Several jobs contain the pattern: `game.title_platform[0] if not game.title_platform[0] == 'PSPC' else game.title_platform[1]`. PSPC (PlayStation PC) is not a valid platform for PSN API calls. When a game's first platform is PSPC, the code falls back to the second platform entry (typically PS4 or PS5).

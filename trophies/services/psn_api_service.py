@@ -444,18 +444,32 @@ class PsnApiService:
     
     @classmethod
     def update_profile_game_with_title_stats(cls, profile: Profile, title_stats: TitleStats):
+        """Store one title's play stats on every trophy list of that title the hunter owns.
+
+        A title can carry several trophy lists (regional lists, for one), and a hunter rarely owns all
+        of them. Lists they do not own are skipped: no ProfileGame is created and the list's Game is not
+        saved (only the title observation is recorded, as it is for every list).
+
+        Returns True only when the hunter owns every list carrying this title id and none of those lists'
+        concepts needs a refresh. False sends the title through PSN's `trophy_titles_for_title` in both
+        callers, and that is also what links an owned list whose `title_ids` lack this title id (a newly
+        synced list, say). So an unowned list still answers False, as it always has; it just no longer
+        stops the owned lists getting their stats.
+        """
         games = Game.objects.filter(title_ids__contains=title_stats.title_id)
         if games:
+            owned = {
+                pg.game_id: pg
+                for pg in ProfileGame.objects.filter(profile=profile, game__in=[g.id for g in games])
+            }
             needs_refresh = False
             for game in games:
-                # Ahead of the ProfileGame guard below: the observation is about the TITLE, and a
-                # missing ProfileGame row (the early return) is no reason to drop it.
+                # Ahead of the ownership check below: the observation is about the TITLE, so a list
+                # this hunter does not own is no reason to drop it.
                 capture_title_stats_observation(game, title_stats)
-                try:
-                    profile_game = ProfileGame.objects.get(profile=profile, game=game)
-                except ProfileGame.DoesNotExist:
-                    logger.error(f"Could not find ProfileGame entry for {profile} - {game}")
-                    return False
+                profile_game = owned.get(game.id)
+                if profile_game is None:
+                    continue
                 game.title_image = title_stats.image_url
                 game.save(update_fields=['title_image'])
                 profile_game.play_count = title_stats.play_count
@@ -478,6 +492,17 @@ class PsnApiService:
                     logger.warning(f"Game {title_stats.title_id} does not have an expected concept.")
                     needs_refresh = True
 
+            if not owned:
+                logger.warning(
+                    f"Could not find ProfileGame entry for profile {profile.id} on any list of {title_stats.title_id}"
+                )
+                return False
+            if len(owned) < len(games):
+                logger.info(
+                    f"Profile {profile.id} owns {len(owned)} of {len(games)} lists of {title_stats.title_id}; "
+                    f"resolving the title through PSN."
+                )
+                return False
             return not needs_refresh
         logger.warning(f"No games found for {title_stats.title_id}")
         return False
